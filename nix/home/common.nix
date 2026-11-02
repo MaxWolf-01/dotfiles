@@ -2,6 +2,7 @@
 {
   imports = [
     ./machines.nix
+    ./system-path.nix
     ./terminal-colors.nix
     ./tmux.nix
   ];

@@ -7,8 +7,8 @@
 #
 # The script is a uv PEP 723 script, so uv resolves its deps at run. jq because
 # bin/run-log, which it calls to record each outcome, builds its line with it.
-# /usr/bin for gdctl and gdbus: gdctl imports the system python3's GObject
-# bindings, which a nix-store python does not carry.
+# systemPath for gdctl and gdbus: Ubuntu's gdctl imports the system python3's
+# GObject bindings, which a nix-store python does not carry.
 { config, pkgs, lib, ... }:
 let
   scriptPath = lib.makeBinPath (with pkgs; [ bash coreutils uv jq ]);
@@ -23,7 +23,7 @@ in
     };
     Service = {
       ExecStart = "${dotfiles}/bin/display-layout watch";
-      Environment = [ "PATH=${scriptPath}:/usr/bin" ];
+      Environment = [ "PATH=${scriptPath}:${config.systemPath}" ];
       Restart = "on-failure";
       RestartSec = 5;
     };

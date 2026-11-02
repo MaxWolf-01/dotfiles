@@ -83,6 +83,32 @@
         ];
       };
 
+      # The laptop. Home Manager installs into ~/.nix-profile, as it did standalone
+      # under Ubuntu (useUserPackages off), so the PATHs the HM units and
+      # scripts name stay valid.
+      nixosConfigurations."zephylux" = nixpkgs.lib.nixosSystem {
+        inherit system;
+        specialArgs = { inherit self rime system; };
+        modules = [
+          ./nix/nixos/zephylux/configuration.nix
+          home-manager.nixosModules.home-manager
+          {
+            home-manager.useGlobalPkgs = true;
+            home-manager.useUserPackages = false;
+            home-manager.extraSpecialArgs = { inherit rime system; };
+            home-manager.users.max = {
+              imports = [
+                ./nix/home/common.nix
+                greyline.homeManagerModules.default
+                ./nix/home/hosts/zephyrus.nix
+              ];
+              targets.genericLinux.enable = false;
+            };
+            home-manager.backupFileExtension = "bak";
+          }
+        ];
+      };
+
       # Installer ISO (SSH + keys baked in, for nixos-anywhere)
       nixosConfigurations."installer" = nixpkgs.lib.nixosSystem {
         inherit system;

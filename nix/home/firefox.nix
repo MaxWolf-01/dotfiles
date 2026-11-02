@@ -17,13 +17,15 @@ let
     }];
   };
   firefoxBin = "${home}/.nix-profile/bin/firefox";
+  # firejail is setuid: Ubuntu's package under Ubuntu, NixOS's wrapper on NixOS.
+  firejail = if config.targets.genericLinux.enable then "/usr/bin/firejail" else "/run/wrappers/bin/firejail";
   # Pre-launch history maintenance — fresh starts only. When Firefox is already
   # running (link clicks from other apps), exec immediately: any delay here sits
   # between click and page.
   firefoxLaunch = pkgs.writeShellScript "firefox-launch" ''
     export PATH="${home}/.nix-profile/bin:$PATH"
     if pgrep firefox >/dev/null; then
-      exec /usr/bin/firejail ${firefoxBin} "$@"
+      exec ${firejail} ${firefoxBin} "$@"
     fi
     secrets=${home}/.dotfiles/secrets
     $secrets/scripts/browsing-archive || true
@@ -35,7 +37,7 @@ let
     done
     exec systemd-run --user --collect --quiet --same-dir \
       --unit="firefox-$(date +%s)" "''${env[@]}" \
-      /usr/bin/firejail ${firefoxBin} "$@"
+      ${firejail} ${firefoxBin} "$@"
   '';
 in
 {

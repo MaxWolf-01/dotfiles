@@ -181,11 +181,11 @@ in
           ++ lib.optionals (peers != { }) ([ "--peer" ] ++ lib.mapAttrsToList (name: _: "${name}=${peerSocket name}") peers)
           ++ lib.optionals (peers != { }) [ "--pull" "${config.systemd.user.systemctlPath} --user start session-copies.service" ]);
         # "-": the hub never waits on tailscale, so a laptop offline or with
-        # tailscaled stopped keeps its hub. tailscale is the Ubuntu system
-        # package in /usr/bin. max is its operator, which lets him proxy a port
-        # without sudo, though not serve a socket.
+        # tailscaled stopped keeps its hub. tailscale comes with the system,
+        # in the last directory of systemPath. max is its operator, which lets
+        # him proxy a port without sudo, though not serve a socket.
         ExecStartPost = lib.optional (cfg.tailnet != null)
-          "-/usr/bin/tailscale serve --bg --yes --https=${port} http://127.0.0.1:${port}";
+          "-${lib.last (lib.splitString ":" config.systemPath)}/tailscale serve --bg --yes --https=${port} http://127.0.0.1:${port}";
         Environment = [ "PATH=${scriptPath}" "TMUX_TMPDIR=%t" ];
         Restart = "always";
         RestartSec = 2;

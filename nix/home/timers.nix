@@ -45,7 +45,7 @@ let
   ownLogin = "CLAUDE_ACCOUNT_SWITCH=ignore";
 
   # The retros' units: claude for the retro's stages, uv for its scripts, jq for both run logs.
-  retroPath = "${home}/.nix-profile/bin:${home}/.claude/local:${home}/.local/bin:/usr/local/bin:/usr/bin:/bin";
+  retroPath = "${home}/.nix-profile/bin:${home}/.claude/local:${home}/.local/bin:${config.systemPath}:/bin";
 
   # The repos ./repo-retros lists, read when this module is built, so a change to the list reaches
   # the timeout on the next switch; bin/workflow-retro reads the list itself at each run.
@@ -225,7 +225,7 @@ in
       Type = "oneshot";
       TimeoutStartSec = "2h";
       Environment = [
-        "PATH=${backupPath}:${lib.makeBinPath [ pkgs.sshfs ]}:/usr/bin"
+        "PATH=${backupPath}:${lib.makeBinPath [ pkgs.sshfs ]}:${config.systemPath}"
         "SSH_AUTH_SOCK=${sshAuthSock}"
       ];
       ExecStart = "${dotfiles}/backup/sshfs_backup.sh ${secrets}/backup/restic/jarvis/rsyncnet.conf";
@@ -258,7 +258,7 @@ in
       Type = "oneshot";
       TimeoutStartSec = "2h";
       Environment = [
-        "PATH=${backupPath}:${lib.makeBinPath [ pkgs.sshfs ]}:/usr/bin"
+        "PATH=${backupPath}:${lib.makeBinPath [ pkgs.sshfs ]}:${config.systemPath}"
         "SSH_AUTH_SOCK=${sshAuthSock}"
       ];
       ExecStart = "${dotfiles}/backup/sshfs_backup.sh ${secrets}/backup/restic/jarvis/pc.conf";
@@ -288,7 +288,7 @@ in
       Type = "oneshot";
       TimeoutStartSec = "2h";
       Environment = [
-        "PATH=${backupPath}:${lib.makeBinPath [ pkgs.sshfs ]}:/usr/bin"
+        "PATH=${backupPath}:${lib.makeBinPath [ pkgs.sshfs ]}:${config.systemPath}"
         "SSH_AUTH_SOCK=${sshAuthSock}"
       ];
       ExecStart = "${dotfiles}/backup/sshfs_backup.sh ${secrets}/backup/restic/yapit/rsyncnet.conf";
@@ -399,7 +399,7 @@ in
       Nice = 10; # decoding a long video should not be felt at the keyboard
       TimeoutStartSec = "12h";
       Environment = [
-        "PATH=${home}/.nix-profile/bin:${home}/bin:${home}/.claude/local:${home}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+        "PATH=${home}/.nix-profile/bin:${home}/bin:${home}/.claude/local:${home}/.local/bin:${config.systemPath}:/bin"
         ownLogin
         "SSH_AUTH_SOCK=${sshAuthSock}"
       ];
@@ -429,7 +429,7 @@ in
       # ${home}/bin for run-log and alert-send: the script records each run and
       # mails what needs a person with them. mx/bin for model-runs, which the
       # analysis agent runs under.
-      Environment = [ "PATH=${home}/.nix-profile/bin:${home}/bin:${home}/repos/github/MaxWolf-01/agents/mx/bin:${home}/.claude/local:${home}/.local/bin:/usr/local/bin:/usr/bin:/bin" ownLogin ];
+      Environment = [ "PATH=${home}/.nix-profile/bin:${home}/bin:${home}/repos/github/MaxWolf-01/agents/mx/bin:${home}/.claude/local:${home}/.local/bin:${config.systemPath}:/bin" ownLogin ];
       ExecStart = "${home}/repos/code/yapit-tts/yapit/scripts/report.sh";
     };
   };
@@ -493,7 +493,7 @@ in
       TimeoutStartSec = "6h"; # every host's system builds twice, NVIDIA modules included
       Nice = 10;
       Environment = [
-        "PATH=${home}/.nix-profile/bin:${home}/.local/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/usr/bin:/bin"
+        "PATH=${home}/.nix-profile/bin:${home}/.local/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:${config.systemPath}:/bin"
         "SSH_AUTH_SOCK=${sshAuthSock}"
         ownLogin
       ];
@@ -569,7 +569,7 @@ in
     Unit.Description = "Append new Firefox visits to the browsing archive";
     Service = {
       Type = "oneshot";
-      Environment = [ "PATH=${home}/.nix-profile/bin:${home}/.local/bin:/usr/bin:/bin" ];
+      Environment = [ "PATH=${home}/.nix-profile/bin:${home}/.local/bin:${config.systemPath}:/bin" ];
       ExecStart = "${secrets}/scripts/browsing-archive --record";
     };
   };
@@ -779,8 +779,8 @@ in
       Wants = [ "network-online.target" ];
     };
     Service = {
-      # uv via nix-profile; tailscale is the Ubuntu system package in /usr/bin
-      Environment = [ "PATH=${home}/.nix-profile/bin:${home}/.local/bin:/usr/bin:/bin" ];
+      # uv via nix-profile; tailscale comes with the system (systemPath)
+      Environment = [ "PATH=${home}/.nix-profile/bin:${home}/.local/bin:${config.systemPath}:/bin" ];
       ExecStart = "${secrets}/scripts/browsing-dash";
       Restart = "on-failure";
       RestartSec = "30s";
@@ -798,7 +798,7 @@ in
     };
     Service = {
       Type = "oneshot";
-      Environment = [ "PATH=${home}/.nix-profile/bin:${home}/.local/bin:/usr/bin:/bin" ];
+      Environment = [ "PATH=${home}/.nix-profile/bin:${home}/.local/bin:${config.systemPath}:/bin" ];
       ExecStart = "${secrets}/scripts/yt-watch-collect --record";
     };
   };
@@ -855,8 +855,8 @@ in
     };
     Service = {
       Type = "oneshot";
-      # /usr/bin for systemctl, which asks whether Bridge is up
-      Environment = [ "PATH=${mailPath}:/usr/bin:/bin" ];
+      # systemPath for systemctl, which asks whether Bridge is up
+      Environment = [ "PATH=${mailPath}:${config.systemPath}:/bin" ];
       ExecStart = "${dotfiles}/bin/proton-mail-mirror";
       # The first run pulls the whole mailbox; later ones take seconds. oneshot
       # has no start timeout of its own, and a hung run would make every later
@@ -925,7 +925,7 @@ in
     };
     Service = {
       Type = "oneshot";
-      Environment = [ "PATH=${invoicePath}:/usr/bin:/bin" ];
+      Environment = [ "PATH=${invoicePath}:${config.systemPath}:/bin" ];
       ExecStart = "${dotfiles}/bin/officebuddy-invoice";
       # oneshot has no start timeout of its own; a hung run would make every
       # later firing a silent no-op.
@@ -1064,7 +1064,7 @@ in
   # --- Overdue watchdog ---
   # The only scheduled alerter; what it watches and why is in bin/overdue-check.
   # The offset makes pc alert first and this host stay quiet, so a healthy setup
-  # notifies once. /usr/bin for journalctl: this host's own, not a nix build, so
+  # notifies once. systemPath for journalctl: this host's own, not a nix build, so
   # it reads a journal written by the same systemd that wrote it. uv runs
   # bin/hosts, which says which host runs each backup.
 
@@ -1082,7 +1082,7 @@ in
       # "the watchdog is broken" to everyone who looks later.
       SuccessExitStatus = "1";
       Environment = [
-        "PATH=${backupPath}:${lib.makeBinPath [ pkgs.uv ]}:/usr/bin:/bin"
+        "PATH=${backupPath}:${lib.makeBinPath [ pkgs.uv ]}:${config.systemPath}:/bin"
         "SSH_AUTH_SOCK=${sshAuthSock}"
       ];
       ExecStart = "${dotfiles}/bin/overdue-check --extra-days 7";
@@ -1104,7 +1104,7 @@ in
   # ~/Documents — real, because firejailed Firefox sees that directory and a
   # symlink into ~/.dotfiles dangles inside the jail. --record is what tells the
   # collector to log the run, so only these timed runs reach the watchdog.
-  # openssh to read pc's run logs, /usr/bin for this host's own journalctl, jq
+  # openssh to read pc's run logs, systemPath for this host's own journalctl, jq
   # because bin/run-log builds its line with it.
 
   systemd.user.services.dashboard-backups = {
@@ -1116,7 +1116,7 @@ in
     Service = {
       Type = "oneshot";
       Environment = [
-        "PATH=${dashboardPath}:/usr/bin:/bin"
+        "PATH=${dashboardPath}:${config.systemPath}:/bin"
         "SSH_AUTH_SOCK=${sshAuthSock}"
       ];
       ExecStart = "${secrets}/scripts/dashboard-backups --record";
@@ -1138,7 +1138,7 @@ in
 
   # This one collects from no other host, unlike the backups dashboard: zephylux
   # is the only machine with the DNS archive and a Mullvad exit node, so there
-  # is nothing to reach over ssh. /usr/bin for tailscale, the Ubuntu system
+  # is nothing to reach over ssh. systemPath for tailscale, the system
   # package, which it asks for the node egress currently goes through.
 
   systemd.user.services.dashboard-dns-vpn = {
@@ -1149,7 +1149,7 @@ in
     };
     Service = {
       Type = "oneshot";
-      Environment = [ "PATH=${uvScriptPath}:/usr/bin:/bin" ];
+      Environment = [ "PATH=${uvScriptPath}:${config.systemPath}:/bin" ];
       ExecStart = "${secrets}/scripts/dashboard-dns-vpn --record";
       TimeoutStartSec = "10min";
     };
@@ -1168,7 +1168,7 @@ in
   };
 
   # Reads only files under ~/logs — the reports the yapit units save and the run
-  # logs they keep — so it needs neither the network nor anything from /usr/bin.
+  # logs they keep — so it needs neither the network nor anything from systemPath.
 
   systemd.user.services.dashboard-yapit = {
     Unit.Description = "Rebuild the yapit dashboard from the saved reports and the run logs";
@@ -1274,9 +1274,9 @@ in
   # (docs/zephyrus.md, Traps). The kernel logs it; this tells max to reboot.
   systemd.user.services.dgpu-wedge-watch = {
     Unit.Description = "Tell max when the dGPU has died";
-    Service.Environment = "PATH=${home}/.nix-profile/bin:/usr/bin:/bin"; # sops, curl for alert-send
+    Service.Environment = "PATH=${home}/.nix-profile/bin:${config.systemPath}:/bin"; # sops, curl for alert-send
     Service.ExecStart = pkgs.writeShellScript "dgpu-wedge-watch" ''
-      read -r line < <(/usr/bin/journalctl -k -b -f -n all -o cat |
+      read -r line < <(journalctl -k -b -f -n all -o cat |
         ${pkgs.gnugrep}/bin/grep --line-buffered -m1 -E \
           'GPU may be in a bad state|NVRM: Xid \(PCI:[^)]*\): (119|154),') || exit 1
       msg="Save your work, run 'sudo nvidia-bug-report.sh' and keep the file, then reboot.
@@ -1300,8 +1300,8 @@ Don't hibernate or suspend until then. The kernel logged: $line"
     };
     Service = {
       Type = "oneshot";
-      # tailscale is the Ubuntu system package in /usr/bin
-      Environment = [ "PATH=${lockSignPath}:/usr/bin:/bin" ];
+      # tailscale comes with the system (systemPath)
+      Environment = [ "PATH=${lockSignPath}:${config.systemPath}:/bin" ];
       ExecStart = "${dotfiles}/bin/tailnet-lock-sign";
     };
   };
@@ -1330,9 +1330,9 @@ Don't hibernate or suspend until then. The kernel logged: $line"
       Wants = [ "network-online.target" ];
     };
     Service = {
-      # tailscale is the Ubuntu system package in /usr/bin. Unbuffered, or the
+      # tailscale comes with the system (systemPath). Unbuffered, or the
       # watcher's lines reach the journal only when a buffer fills.
-      Environment = [ "PATH=${uvScriptPath}:/usr/bin:/bin" "PYTHONUNBUFFERED=1" ];
+      Environment = [ "PATH=${uvScriptPath}:${config.systemPath}:/bin" "PYTHONUNBUFFERED=1" ];
       ExecStart = "${dotfiles}/bin/vpn watch";
       # The state the watcher publishes goes with it, so the top-bar dot shows a
       # watcher that stopped, crashed included, instead of the state it last
@@ -1355,7 +1355,7 @@ Don't hibernate or suspend until then. The kernel logged: $line"
     Service = {
       Type = "oneshot";
       # ${home}/bin for dns-blocked, which dns-audit shells out to
-      Environment = [ "PATH=${uvScriptPath}:${home}/bin:/usr/bin:/bin" ];
+      Environment = [ "PATH=${uvScriptPath}:${home}/bin:${config.systemPath}:/bin" ];
       ExecStart = "${secrets}/scripts/dns-audit";
       # oneshot defaults to no timeout; without this a wedged run leaves the
       # unit activating forever and every later firing is a silent no-op.

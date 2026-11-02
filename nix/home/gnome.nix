@@ -1,8 +1,10 @@
 { pkgs, lib, config, ... }:
 {
+  # Ubuntu's own GNOME brings tray icons (ubuntu-appindicators); plain GNOME on
+  # NixOS needs the extension.
   home.packages = with pkgs; [
     gnomeExtensions.tiling-shell
-  ];
+  ] ++ lib.optional (!config.targets.genericLinux.enable) gnomeExtensions.appindicator;
 
   # GNOME doesn't see ~/.nix-profile in XDG_DATA_DIRS, so symlink extensions here
   xdg.dataFile."gnome-shell/extensions/tilingshell@ferrarodomenico.com".source =
@@ -41,7 +43,7 @@
         "tilingshell@ferrarodomenico.com"
         "vpn-dot@maxwolf-01"
         "update-dot@maxwolf-01"
-      ];
+      ] ++ lib.optional (!config.targets.genericLinux.enable) "appindicatorsupport@rgcjonas.gmail.com";
       # The order is what switch-to-application-N counts; Ghostty stays first.
       favorite-apps = [
         "com.mitchellh.ghostty.desktop"

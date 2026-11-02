@@ -6,8 +6,8 @@
 # overrides the module's sway-oriented defaults:
 #   - backend "command": GNOME sets its own wallpaper via gsettings.
 #   - target graphical-session.target: the generic GNOME session target.
-#   - /usr/bin/gsettings (absolute): Ubuntu's binary knows the GNOME schemas;
-#     a nix-store gsettings would not find org.gnome.desktop.background.
+#   - the system's gsettings, by absolute path: it knows the GNOME schemas,
+#     where a nix-store gsettings would not find org.gnome.desktop.background.
 #   - both light and dark keys are set so it shows in either colour scheme.
 #   - extraPackages = []: the default pulls in sway, which we don't need.
 #
@@ -22,7 +22,10 @@
 # module fuses `--font-family "<value>"` with `--command` (a stripped leading
 # space in its ExecStart) whenever the family has a space, producing a malformed
 # unit. Reading the command from config avoids the broken CLI concatenation.
-{ ... }:
+{ config, lib, ... }:
+let
+  gsettings = "${lib.last (lib.splitString ":" config.systemPath)}/gsettings";
+in
 {
   services.greyline = {
     enable = true;
@@ -33,8 +36,8 @@
 
     settings = {
       command =
-        ''/usr/bin/gsettings set org.gnome.desktop.background picture-uri "file://{path}" ''
-        + ''&& /usr/bin/gsettings set org.gnome.desktop.background picture-uri-dark "file://{path}"'';
+        ''${gsettings} set org.gnome.desktop.background picture-uri "file://{path}" ''
+        + ''&& ${gsettings} set org.gnome.desktop.background picture-uri-dark "file://{path}"'';
       map_style = "vector";
       theme = "dark";
       format = "hour";
