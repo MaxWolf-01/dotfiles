@@ -4,7 +4,7 @@
   # NixOS needs the extension.
   home.packages = with pkgs; [
     gnomeExtensions.tiling-shell
-  ] ++ lib.optional (!config.targets.genericLinux.enable) gnomeExtensions.appindicator;
+  ] ++ lib.optionals (!config.targets.genericLinux.enable) [ gnomeExtensions.appindicator yaru-theme ];
 
   # GNOME doesn't see ~/.nix-profile in XDG_DATA_DIRS, so symlink extensions here
   xdg.dataFile."gnome-shell/extensions/tilingshell@ferrarodomenico.com".source =
@@ -35,6 +35,16 @@
       switch-to-application-7 = [];
       switch-to-application-8 = [];
       switch-to-application-9 = [];
+    };
+
+    # Ubuntu's Yaru in its sage variant, as max set it under Ubuntu. Ubuntu
+    # ships the theme; on NixOS it comes from home.packages above. Apps built on
+    # libadwaita draw Adwaita whatever gtk-theme says, and follow the accent.
+    "org/gnome/desktop/interface" = {
+      gtk-theme = "Yaru-sage-dark";
+      icon-theme = "Yaru-sage-dark";
+      color-scheme = "prefer-dark";
+      accent-color = "slate";
     };
 
     "org/gnome/shell" = {
