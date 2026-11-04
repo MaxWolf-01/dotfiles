@@ -225,20 +225,6 @@
     options = "--delete-older-than 30d";
   };
 
-  # Applies the commit sitting in the laptop's own checkout, as on pc: the
-  # committed lock decides every input, and ?ref=HEAD keeps a half-edited
-  # working tree out of the running system. persistent runs a time missed with
-  # the lid closed at the next boot. A new kernel is built and made the default
-  # but not booted until the next reboot.
-  system.autoUpgrade = {
-    enable = true;
-    flake = "git+file:///home/max/.dotfiles?ref=HEAD";
-    upgrade = false;
-    dates = "12:30";
-    persistent = true;
-    allowReboot = false;
-  };
-
   system.configurationRevision = self.rev or self.dirtyRev or "unknown";
 
   system.stateVersion = "26.11";
