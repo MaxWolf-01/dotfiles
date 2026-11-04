@@ -106,20 +106,6 @@
     options = "--delete-older-than 30d";
   };
 
-  # Each night the server switches to what master on GitHub says, lock included,
-  # and reboots into a new kernel inside the window: under Ubuntu,
-  # unattended-upgrades did the same. A config that fails to build leaves the
-  # running system as it is.
-  system.autoUpgrade = {
-    enable = true;
-    flake = "github:MaxWolf-01/dotfiles";
-    upgrade = false;
-    dates = "03:40";
-    randomizedDelaySec = "30min";
-    allowReboot = true;
-    rebootWindow = { lower = "03:30"; upper = "05:30"; };
-  };
-
   system.configurationRevision = self.rev or self.dirtyRev or "unknown";
   system.stateVersion = "26.11";
 }
