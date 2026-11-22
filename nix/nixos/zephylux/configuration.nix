@@ -12,7 +12,7 @@
   # Boot. The 1G ESP holds every generation's kernel and initrd, hence the limit.
   boot.loader = {
     systemd-boot.enable = true;
-    systemd-boot.configurationLimit = 10;
+    systemd-boot.configurationLimit = 5;
     systemd-boot.memtest86.enable = true;
     efi.canTouchEfiVariables = true;
     efi.efiSysMountPoint = "/boot/efi";
