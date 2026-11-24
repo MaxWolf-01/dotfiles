@@ -27,6 +27,9 @@
       url = "github:MaxWolf-01/agents";
       flake = false;
     };
+    # Jarvis's runtime, which jarvis's host imports. Private: fetched over ssh.
+    # nixos-module until that branch merges; then master.
+    jarvis.url = "git+ssh://git@github.com/MaxWolf-01/jarvis?ref=nixos-module";
     catppuccin.url = "github:catppuccin/nix";
     greyline = {
       # Fork: upstream renders the lit hemisphere dark whenever the sun is south of
@@ -38,7 +41,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, home-manager, rime, disko, catppuccin, greyline, agents, ... }@inputs:
+  outputs = { self, nixpkgs, home-manager, rime, disko, catppuccin, greyline, agents, jarvis, ... }@inputs:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs {
@@ -92,7 +95,7 @@
       nixosConfigurations."jarvis" = nixpkgs.lib.nixosSystem {
         inherit system;
         specialArgs = { inherit self agents; };
-        modules = [ disko.nixosModules.disko ./nix/nixos/jarvis/configuration.nix ];
+        modules = [ disko.nixosModules.disko jarvis.nixosModules.default ./nix/nixos/jarvis/configuration.nix ];
       };
 
       nixosConfigurations."yapit-prod" = nixpkgs.lib.nixosSystem {
