@@ -22,12 +22,20 @@ let
   # between click and page.
   firefoxLaunch = pkgs.writeShellScript "firefox-launch" ''
     export PATH="${home}/.nix-profile/bin:$PATH"
-    if ! pgrep firefox >/dev/null; then
-      secrets=${home}/.dotfiles/secrets
-      $secrets/scripts/browsing-archive || true
-      $secrets/scripts/browsing-cleanup --quiet || true
+    if pgrep firefox >/dev/null; then
+      exec /usr/bin/firejail ${firefoxBin} "$@"
     fi
-    exec /usr/bin/firejail ${firefoxBin} "$@"
+    secrets=${home}/.dotfiles/secrets
+    $secrets/scripts/browsing-archive || true
+    $secrets/scripts/browsing-cleanup --quiet || true
+    # A fresh browser started inside a terminal's session and scope dies with it.
+    env=()
+    for var in WAYLAND_DISPLAY DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS XDG_ACTIVATION_TOKEN; do
+      [[ -n ''${!var-} ]] && env+=(--setenv="$var=''${!var}")
+    done
+    exec systemd-run --user --collect --quiet --same-dir \
+      --unit="firefox-$(date +%s)" "''${env[@]}" \
+      /usr/bin/firejail ${firefoxBin} "$@"
   '';
 in
 {
