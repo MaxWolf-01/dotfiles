@@ -120,6 +120,7 @@ return {
           limit = 10,
           icon = '',
           label = 'Recent Files',
+          cwd_only = true,
         },
         footer = {
           "",
