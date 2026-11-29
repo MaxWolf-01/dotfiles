@@ -43,6 +43,21 @@ goes black at once and the journal just stops. That happened three times
 between 2026-09-20 and 2026-09-26, each time during a CUDA job. GPU compute
 belongs on pc or a pod.
 
+## A reset with nothing in the journal
+
+When the journal just stops and the laptop boots again by itself, the last rows of `~/.local/state/host-recorder/<day>.csv` tell the ordinary causes apart: `ac` 0 with `bat_pct` near 0 is a flat battery, a hot `pkg_c` is heat.
+Neither means the chipset reset it, and the firmware left a crash record in the ACPI BERT table.
+The kernel only logs `BERT: [Hardware Error]: Skipped 1 error records`, because the firmware leaves the record's status field at 0.
+
+Intel's `iclg` ([intel/crashlog](https://github.com/intel/crashlog), built with `cargo build --release --manifest-path app/Cargo.toml`) decodes it, once the table's bytes carry a `BERR` prefix:
+
+    mkdir -p ~/logs/bert && { printf BERR; sudo cat /sys/firmware/acpi/tables/data/BERT; } > ~/logs/bert/$(date +%F).berr
+    iclg triage ~/logs/bert/*.berr
+
+On 2026-11-07, idle at 47 °C on AC, it read `CRASHLOG_REASON.PMC.21440010H`: a global reset by the PMC, the chipset's power controller, with no CPU core's error captured.
+`iclg` holds no decode tables for this chip (product `0x36`), so the reason code stays opaque.
+The laptop runs BIOS 310; ASUS's last for it is 311 (2023-02).
+
 ## The discrete GPU
 
 The NVIDIA driver powers the dGPU down to D3cold whenever nothing uses it, and
