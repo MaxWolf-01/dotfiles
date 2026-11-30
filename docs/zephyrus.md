@@ -58,6 +58,15 @@ On 2026-11-07, idle at 47 °C on AC, it read `CRASHLOG_REASON.PMC.21440010H`: a 
 `iclg` holds no decode tables for this chip (product `0x36`), so the reason code stays opaque.
 The laptop runs BIOS 310; ASUS's last for it is 311 (2023-02).
 
+## A kernel panic
+
+`kernel.panic` is 0, so a panic holds its message on screen until a hard reset, and nothing of it reaches the journal.
+kdump (`./setup kdump`) boots a spare kernel on a panic, which writes the kernel log and a filtered, compressed memory dump to `/var/crash/<timestamp>/` and reboots; it keeps the newest three.
+`dmesg.<timestamp>` there is the panic's log, the first thing to read.
+
+On 2026-11-30, before kdump was on, the laptop panicked with `Timeout: Not all CPUs entered broadcast exception handler`: a fatal machine check (a hardware error the CPU reports itself), where some cores never reached the handler that reads the error registers, so the error itself was never logged.
+It was on AC at 66 °C, the kernel log showed nothing before it, the firmware left no BERT record, and the reset cleared the error registers.
+
 ## The discrete GPU
 
 The NVIDIA driver powers the dGPU down to D3cold whenever nothing uses it, and
