@@ -22,6 +22,7 @@ import socketserver
 import sys
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -84,6 +85,23 @@ class Stub(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class Busy(http.server.BaseHTTPRequestHandler):
+    """A peer's hub that answers until it is stalled, then takes every request and answers none: one there, but busy
+    past the relay's wait."""
+    stalled = threading.Event()
+
+    def do_GET(self):
+        if Busy.stalled.is_set():
+            threading.Event().wait()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"host": "busy", "units": []}')
+
+    def log_message(self, *_):
+        pass
+
+
 class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
@@ -95,7 +113,9 @@ class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer)
 SECOND = "bbbbbbbb-0000-4000-8000-000000000002"  # a session of the laptop's whose unit no tab reads
 stub = UnixHTTPServer(str(SCRATCH / "stub.sock"), Stub)
 threading.Thread(target=stub.serve_forever, daemon=True).start()
-silent = socket.socket(socket.AF_UNIX)  # a hub that takes every request and answers none: one busy past the relay's wait
+busy = UnixHTTPServer(str(SCRATCH / "busy.sock"), Busy)
+threading.Thread(target=busy.serve_forever, daemon=True).start()
+silent = socket.socket(socket.AF_UNIX)  # a forward that takes every request to a host asleep, which answers none
 silent.bind(str(SCRATCH / "silent.sock"))
 silent.listen(16)
 gone = socket.socket(socket.AF_UNIX)  # a forward that is down: its socket refuses
@@ -103,7 +123,7 @@ gone.bind(str(SCRATCH / "gone.sock"))
 gone.close()
 laptop = fakes.Hub(SCRATCH, "laptop", "--url", "http://laptop.invalid")
 pc = fakes.Hub(SCRATCH, "pc", "--port", str(PORT), "--peer", f"laptop={laptop.socket}", f"stub={SCRATCH / 'stub.sock'}",
-               f"silent={SCRATCH / 'silent.sock'}", f"gone={SCRATCH / 'gone.sock'}")
+               f"silent={SCRATCH / 'silent.sock'}", f"gone={SCRATCH / 'gone.sock'}", f"busy={SCRATCH / 'busy.sock'}")
 processes = [laptop.running(session) for session in (SESSION, SECOND)]
 for entry in (laptop.home / ".claude/sessions").glob("*.json"):  # SECOND at work, so a state kept is told from one made up
     if (entry_said := json.loads(entry.read_text()))["sessionId"] == SECOND:
@@ -122,7 +142,7 @@ try:
 
     own = request("GET", "/api/hub")[2]
     check("pc's index names its host and the hosts it relays, and holds none of the laptop's units",
-          ("pc", ["gone", "laptop", "silent", "stub"], []), (own["host"], own["peers"], [u["unit"] for u in own["units"]]))
+          ("pc", ["busy", "gone", "laptop", "silent", "stub"], []), (own["host"], own["peers"], [u["unit"] for u in own["units"]]))
     status, _, index = request("GET", "/h/laptop/api/hub")
     check("the laptop's index answers under /h/laptop/, as the laptop's hub has it, its sessions units",
           (200, "laptop", {SESSION: "idle", SECOND: "busy"}),
@@ -197,10 +217,20 @@ try:
 
     # --- a peer that answers too slowly, told from one that is gone (P4)
 
-    told = {host: request("GET", f"/h/{host}/api/hub") for host in ("silent", "gone")}
-    check("a peer that takes the read and says nothing within the relay's wait is slow; one whose socket refuses is gone",
-          {"silent": (502, True, "silent answers too slowly"), "gone": (502, False, "gone does not answer")},
-          {host: (status, said["unreachable"]["slow"], said["error"].partition(":")[0]) for host, (status, _, said) in told.items()})
+    request("GET", "/h/busy/api/hub")  # heard of late
+    Busy.stalled.set()
+    silences = ("busy", "silent", "gone")
+    streams = {host: events(f"/h/{host}/events") for host in silences}
+    with ThreadPoolExecutor(len(silences)) as reads:  # each waits out the relay's wait, together
+        told = dict(zip(silences, reads.map(lambda host: request("GET", f"/h/{host}/api/hub"), silences)))
+    check("a peer heard of late that takes the read and says nothing within the relay's wait is slow, its last answer "
+          "served; one never heard of, as a host asleep behind its forward, or whose socket refuses, is gone",
+          {"busy": (200, True, "busy answers too slowly"), "silent": (502, False, "silent does not answer"),
+           "gone": (502, False, "gone does not answer")},
+          {host: (status, said["unreachable"]["slow"], said["unreachable"]["why"].partition(":")[0])
+           for host, (status, _, said) in told.items()})
+    settles("...and so says each one's event stream, for the tab", {"busy": True, "silent": False, "gone": False},
+            lambda: {host: heard[1].get("slow") for host, heard in streams.items() if len(heard) > 1})
 
     # --- a client gone before its answer, as a relay that stopped waiting is, costs the hub no traceback
 

@@ -223,7 +223,8 @@ origin, carrying the peer's own token, which the relay asks the peer for at /api
 under --state, and reads a unit's details itself where no tab has. Where the peer does not answer, those reads are
 answered from what it kept, marked "unreachable", so the tab shows the peer's units as they were last read and not
 as ended; anything else is refused, saying so. A peer that takes the request and says nothing for as long as the
-relay waits is slow, which the mark says, and the tab with it; one whose socket refuses or closes is gone. The peer's
+relay waits, though it answered within the last SILENT_STREAM seconds, is slow, which the mark says, and the tab with
+it; one silent for longer, or whose socket refuses or closes, is gone. The peer's
 event stream then sends one event, {"type": "unreachable", "slow"}, and ends, for the tab to open again in a few
 seconds; a stream that reaches the peer starts with {"type": "reached"}.
 
@@ -400,7 +401,7 @@ over the tab.
                               /u/<host>/<key>), its /api/token and its /api/serve. A read of /api/hub or /api/u/<key>
                               while the peer does not answer is what it last answered, and what its copy holds, with
                               "unreachable": {"at": when it was read, "why", "slow": whether the peer took the read
-                              and said nothing in time} and each unit its copy holds a "copy":
+                              and said nothing in time, though heard of late} and each unit its copy holds a "copy":
                               {"state", "at"}; a read of /api/sessions is what its copy holds, with "unreachable":
                               {"at": when the copy was pulled, "why"}; a file of its session page directories is its
                               copy's; anything else is 502, {"error", "unreachable"} for the API.
@@ -466,6 +467,7 @@ import html
 import http.client
 import importlib.machinery
 import importlib.util
+import itertools
 import json
 import math
 import mimetypes
@@ -747,24 +749,30 @@ running session's handoffs and pane, together."""
 ASK_WAIT = 120.0
 """Seconds a child process Behind runs has to answer, before its key's answer counts as failed rather than stale for
 good: git's log of a repo of tens of thousands of commits takes a few."""
+RETRY_FIRST, RETRY_LAST = 30.0, 900.0
+"""Seconds until an ask that failed is asked again for the same stamp, doubling at each failure from the first to the
+last: a failure no file tells the end of, such as a timeout under load or a ticket caught mid-write."""
 
 
 class Behind:
     """The answers reads take from child processes (`tracker data`, git, tmux), each given as it was last asked, and
     asked again in a thread of its own once the stamp of what it is asked from changes: no read waits on one, nor on
     another read's. An answer that comes in changed is heard by the disk watch as a change on disk is (WATCH.drain),
-    by every reader that asked for it. An ask that fails leaves the answer before it standing, and is asked again only
-    once its stamp changes; a stamp of None is asked again at every get, in turn. One ask per key runs at a time, and
-    of the gets that come while it runs, the last is asked next. Every table changes under `lock`."""
+    by every reader that asked for it. An ask that fails leaves the answer before it standing, and is asked again once
+    its stamp changes or its retry comes (RETRY_FIRST); a stamp of None is asked again at every get, in turn. One ask
+    per key runs at a time, and of the gets that come while it runs, the last is asked next; an answer that comes in
+    after a later ask's is dropped. Every table changes under `lock`."""
 
     def __init__(self):
         self.lock = threading.Condition()
         self.answers: dict = {}  # key -> (stamp, answer)
-        self.failed: dict = {}  # key -> the stamp its last ask failed at
+        self.failed: dict = {}  # key -> (the stamp its last ask failed at, when it is asked again, the wait before that)
+        self.order: dict = {}  # key -> the number of the ask the held answer or failure came from
         self.asking: dict = {}  # key -> the stamp of the ask under way
         self.next: dict = {}  # key -> (stamp, ask) got while one was under way
         self.changed: set = set()  # keys whose answer came in changed since the disk watch last took them
         self.asked: set = set()  # keys got since the last prune
+        self.count = itertools.count()
         self.wake = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)  # readable once `changed` holds a key
         self.slots = threading.BoundedSemaphore(ASKS_AT_ONCE)
         self.waits = False
@@ -773,12 +781,13 @@ class Behind:
 
     def get(self, key, stamp, ask, default=None, wait: bool = False):
         """ask()'s answer for `stamp`: the one it last gave, `default` where it gave none yet, and asked in the
-        background unless that one was for `stamp`. With `wait`, asked here, and given whatever it gave."""
+        background unless that one was for `stamp`. With `wait`, asked here, or the ask for `stamp` under way waited
+        on, and given whatever it gave."""
         WATCH.used(("behind", key))
         with self.lock:
             self.asked.add(key)
             held = self.answers.get(key)
-            if stamp is not None and (held and held[0] == stamp or self.failed.get(key, NONE_YET) == stamp):
+            if stamp is not None and (held and held[0] == stamp or self.retry_waits(key, stamp)):
                 return held[1] if held else default
             if not (wait or self.waits):
                 if key not in self.asking:
@@ -788,9 +797,21 @@ class Behind:
                 else:  # the one under way is the newest again
                     self.next.pop(key, None)
                 return held[1] if held else default
-        self.answer(key, stamp, ask, tell=False)  # the stamp moved with a file the disk watch hears of for every reader
+            if stamp is not None and self.asking.get(key) == stamp:
+                self.lock.wait_for(lambda: self.asking.get(key) != stamp)
+                return self.answers[key][1] if key in self.answers else default
+            n = next(self.count)
+        self.answer(key, stamp, ask, n, tell=False)  # the stamp moved with a file the disk watch hears of for every reader
         with self.lock:
             return self.answers[key][1] if key in self.answers else default
+
+    def retry_waits(self, key, stamp) -> bool:
+        """Whether the last ask for `stamp` failed and its retry has not come, which the read under way is told."""
+        failed = self.failed.get(key)
+        if not failed or failed[0] != stamp:
+            return False
+        looked_until(failed[1])
+        return time.time() < failed[1]
 
     def peek(self, key):
         """The stamp and the answer held for `key`, None where there is none."""
@@ -799,39 +820,45 @@ class Behind:
 
     def start(self, key, stamp, ask) -> None:
         self.asking[key] = stamp
-        threading.Thread(target=self.run, args=(key, stamp, ask), daemon=True).start()
+        threading.Thread(target=self.run, args=(key, stamp, ask, next(self.count)), daemon=True).start()
 
-    def run(self, key, stamp, ask) -> None:
+    def run(self, key, stamp, ask, n) -> None:
         with self.slots:
-            self.answer(key, stamp, ask)
+            self.answer(key, stamp, ask, n)
         with self.lock:
             del self.asking[key]
             if (queued := self.next.pop(key, None)) and (queued[0] != stamp or stamp is None):
                 self.start(key, *queued)
             self.lock.notify_all()
 
-    def answer(self, key, stamp, ask, tell: bool = True) -> None:
-        """Ask, and keep what it gives, a failure said once for each stamp it fails at; `tell` the disk watch where
-        the answer changed."""
+    def answer(self, key, stamp, ask, n, tell: bool = True) -> None:
+        """Ask, and keep what it gives unless a later ask's answer came in first, a failure said once for each stamp it
+        fails at; `tell` the disk watch where the answer changed."""
         try:
-            got = ask()
+            got, failure = ask(), None
         except Exception as e:  # what it read changing under it, or a refusal: the answer before stands
-            with self.lock:
-                again = key in self.failed and self.failed[key] == stamp
-                self.failed[key] = stamp
-            if not again:
-                print(f"{' '.join(map(str, key))}: {e}", file=sys.stderr, flush=True)
-            return
+            got, failure = None, e
         with self.lock:
-            held = self.answers.get(key)
-            self.failed.pop(key, None)
-            if held is not None and held[1] == got:  # the same answer, as the readers that kept it have it
-                self.answers[key] = stamp, held[1]
+            if self.order.get(key, -1) > n:
                 return
-            self.answers[key] = stamp, got
-            if tell:
+            self.order[key] = n
+            if failure is not None:
+                before = self.failed.get(key)
+                again = before is not None and before[0] == stamp
+                wait = min(2 * before[2], RETRY_LAST) if again else RETRY_FIRST
+                self.failed[key] = stamp, time.time() + wait, wait
+            else:
+                held = self.answers.get(key)
+                self.failed.pop(key, None)
+                same = held is not None and held[1] == got  # the same answer, as the readers that kept it have it
+                self.answers[key] = stamp, held[1] if same else got
+                if same or not tell:
+                    return
                 self.changed.add(key)
                 os.eventfd_write(self.wake, 1)
+                return
+        if not again:
+            print(f"{' '.join(map(str, key))}: {failure}", file=sys.stderr, flush=True)
 
     def take(self) -> set:
         """The keys whose answer came in changed since the last take."""
@@ -856,6 +883,7 @@ class Behind:
             for key in gone:
                 self.answers.pop(key, None)
                 self.failed.pop(key, None)
+                self.order.pop(key, None)
             self.asked = set()
             return gone
 
@@ -897,26 +925,31 @@ def tracker_of(agent: Path, memo: dict) -> Tracker | None:
 TICKET_PATH = re.compile(r"(?:tickets/([^/]+)\.md|(?:show|prototypes)/([^/]+)/.*|diffviews/([^/]+)\.html)$")
 
 
-def git(cwd: Path, *args: str, timeout: float | None = None) -> str:
+def git(cwd: Path, *args: str, timeout: float | None = None, strict: bool = False) -> str:
+    """git's output, "" where it fails; `strict`, a failure raised instead, for an answer "" would read as empty."""
     run = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=False, timeout=timeout)
+    if strict and run.returncode != 0:
+        raise RuntimeError(f"git {args[0]} in {cwd} failed: {run.stderr.strip()[:300]}")
     return run.stdout if run.returncode == 0 else ""
 
 
 def session_log(agent: Path, memo: dict, wait: bool = False) -> tuple[str, dict[str, list[str]]]:
     """The refs of an agent repo, as `git for-each-ref` lists them, and the tickets each session's commits there
     touched, the most recent first, from the `Session:` trailers on every branch: once per read of the hub, as git last
-    gave them (BEHIND), asked again once a file git keeps the refs in has changed."""
-    return once(memo, (agent, "log"), lambda: BEHIND.get(("log", agent), refs_stamp(agent), lambda: read_log(agent), ("", {}), wait))
+    gave them (BEHIND), asked again once a file git keeps the refs in has changed. One repo's worktrees share it."""
+    repo = git_dir(agent) or agent
+    return once(memo, (repo, "log"), lambda: BEHIND.get(("log", repo), refs_stamp(agent), lambda: read_log(agent, repo), ("", {}), wait))
 
 
-def read_log(agent: Path) -> tuple[str, dict[str, list[str]]]:
-    refs = git(agent, "for-each-ref", "--format=%(objectname)", timeout=ASK_WAIT)
+def read_log(agent: Path, repo: Path) -> tuple[str, dict[str, list[str]]]:
+    refs = git(agent, "for-each-ref", "--format=%(objectname)", timeout=ASK_WAIT, strict=True)
     if not refs:
         return "", {}
-    if (held := BEHIND.peek(("log", agent))) and held[1][0] == refs:  # packed by a gc, or in a repo no stamp tells of
+    if (held := BEHIND.peek(("log", repo))) and held[1][0] == refs:  # packed by a gc, or in a repo no stamp tells of
         return held[1]
     by: dict[str, list[tuple[int, str]]] = {}
-    out = git(agent, "log", "--all", "--format=%x1e%ct%x1f%(trailers:key=Session,valueonly,separator=%x20)", "--name-only", timeout=ASK_WAIT)
+    out = git(agent, "log", "--all", "--format=%x1e%ct%x1f%(trailers:key=Session,valueonly,separator=%x20)", "--name-only",
+              timeout=ASK_WAIT, strict=True)
     for record in out.split("\x1e")[1:]:
         head, _, names = record.partition("\n")
         when, _, sids = head.partition("\x1f")
@@ -3513,10 +3546,10 @@ REQUESTS = {
 """What a click types into a session with no fresh handoff, by what the box offered. The request is itself a prompt,
 so a handoff is fresh again only once a commit after it touches the file."""
 handing_off = threading.Lock()  # one at a time: a second click would type a second /clear into the new session
-PANES_HELD: dict[tuple, tuple[int, float, float]] = {}
-"""How often tmux was asked whether a session's registry entry runs in the tmux pane it names, by that entry's pane and
-process, with when it was last asked and how long until it is asked again: never, once it does, a pane holding its
-process for the process's life; twice as long each time while it does not, from PACE to ten minutes."""
+PANES_HELD: dict[tuple, tuple[float, float]] = {}
+"""When tmux was last asked whether a session's registry entry runs in the tmux pane it names, by that entry's pane and
+process, and how long until it is asked again: never, once it does, a pane holding its process for the process's life;
+twice as long each time while it does not, from PACE to ten minutes."""
 
 
 def handoff_offer(entry: dict | None, memo: dict) -> dict | None:
@@ -3611,10 +3644,10 @@ def pane_held(entry: dict) -> bool:
     """The session runs in the pane its registry entry names, as `pane_in` checks it, which a click checks again: the
     rail's reads ask tmux as PANES_HELD says."""
     key = (entry.get("tmux"), entry.get("pid"), entry.get("procStart"))
-    asks, at, wait = PANES_HELD.get(key, (0, -math.inf, 0.0))
+    at, wait = PANES_HELD.get(key, (-math.inf, 0.0))
     if not ((held := BEHIND.peek(("pane", key))) and held[1]) and time.time() >= at + wait:
-        asks, at, wait = PANES_HELD[key] = asks + 1, time.time(), min(max(2 * wait, PACE), 600.0)
-    held = BEHIND.get(("pane", key), asks, lambda: in_its_pane(entry), False)
+        at, wait = PANES_HELD[key] = time.time(), min(max(2 * wait, PACE), 600.0)
+    held = BEHIND.get(("pane", key), at, lambda: in_its_pane(entry), False)
     if not held:
         looked_until(at + wait)
     return held
@@ -4839,8 +4872,9 @@ RELAY = "/h/"
 ONE_ADDRESS = "https://hub.mwolf.dev"
 """The page that opens whichever hub is up (bin/container-hub-address), which reads /.health to tell one that answers."""
 READ_WAIT = 5.0
-"""Seconds a peer has to answer a read before it counts as unreachable. A peer asleep behind a forward that does not
-know it yet takes this long; one whose forward is down refuses at once."""
+"""Seconds a peer has to answer a read before it counts as unreachable: slow where it was heard within SILENT_STREAM,
+gone otherwise, as a peer asleep behind a forward that does not know it yet is. One whose forward is down refuses at
+once."""
 FORK_ASKS, FORK_GAP = 3, 2.0
 """How often a fork asks whether the peer answers, and the seconds between: a hub's restart takes its unit's RestartSec
 and uv's start (nix/home/container-hub.nix)."""
@@ -4849,6 +4883,8 @@ LONG_WAIT = 330.0
 diff renders on its first open in up to 300."""
 SILENT_STREAM = 45.0
 """Seconds of silence after which a peer's event stream counts as gone: a hub sends a keepalive every 15."""
+PEER_HEARD: dict[str, float] = {}
+"""When each peer last answered anything, its event stream included, by time.monotonic()."""
 LAST_READS: dict[str, dict[str, dict]] = {}
 """What each peer last answered to a read of its rail's index (/api/hub) or of one of its units (/api/u/<key>), by
 host and path, as {"at", "body"}: what the hub tab shows of the peer while it does not answer. Kept in
@@ -4879,9 +4915,21 @@ def peer_request(host: str, method: str, target: str, headers: dict[str, str], b
     try:
         conn.request(method, target, body=body, headers=headers)
         answer = conn.getresponse()
+        PEER_HEARD[host] = time.monotonic()
         return answer.status, answer.headers, answer.read()
     finally:
         conn.close()
+
+
+def slow(host: str, failed: Exception) -> bool:
+    """Whether a peer that failed to answer is slow, there but too busy: it took the request and said nothing in time,
+    and was heard within SILENT_STREAM. Otherwise it is gone."""
+    return isinstance(failed, TimeoutError) and time.monotonic() - PEER_HEARD.get(host, -math.inf) < SILENT_STREAM
+
+
+def silent(host: str, is_slow: bool) -> str:
+    """What a peer that does not answer is said to do."""
+    return f"{host} answers too slowly" if is_slow else f"{host} does not answer"
 
 
 def peer_answers(host: str) -> bool:
@@ -5003,12 +5051,12 @@ def unreachable_page(host: str, read: float | None, why: str, slow: bool) -> byt
     when the relay last read it, in the reader's own clock. The hub tab knows it by its `hub-unreachable` meta, and
     loads it again once the peer answers."""
     when = (f"The hub last read {html.escape(host)} at {local_time(read)}." if read else f"The hub has not read {html.escape(host)} yet.")
-    return (UNREACHABLE_PAGE.replace("__SILENT__", "answers too slowly" if slow else "does not answer").replace("__HOST__", html.escape(host))
+    return (UNREACHABLE_PAGE.replace("__SILENT__", html.escape(silent(host, slow))).replace("__HOST__", html.escape(host))
             .replace("__WHEN__", when).replace("__WHY__", html.escape(why)).encode())
 
 
 UNREACHABLE_PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="hub-unreachable" content="__HOST__"><title>__HOST__ __SILENT__</title>
+<meta name="hub-unreachable" content="__HOST__"><title>__SILENT__</title>
 <style>
   :root { color-scheme: light dark; --ground: light-dark(#f4e4cd, #1a1714); --body: light-dark(#37261d, #ede3d2);
     --muted: light-dark(#5e5650, #b0a89e); --strong: light-dark(#22140b, #faf2dc); }
@@ -5020,7 +5068,7 @@ UNREACHABLE_PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport"
   p { margin: 0 0 0.5rem; }
   .why { font: 12px/1.5 "IBM Plex Mono", ui-monospace, monospace; color: var(--muted); overflow-wrap: anywhere; }
 </style>
-<main><h1>__HOST__ __SILENT__</h1>
+<main><h1>__SILENT__</h1>
 <p>Its pages show here once it does. __WHEN__</p>
 <p class="why">__WHY__</p></main>
 """ + LOCAL_TIMES
@@ -5341,18 +5389,18 @@ class Handler(BaseHTTPRequestHandler):
         headers["Accept-Encoding"] = "gzip"  # compressed from the peer too, held here decompressed, for send() to compress again
         target = path + (f"?{parts.query}" if parts.query else "")
         tokened = method == "POST" and asked in TOKENED
+        wait = READ_WAIT if kept_read(asked) or asked == "/api/sessions" else LONG_WAIT
         try:
             for again in (False, True):
                 if tokened:
                     headers["X-Hub-Token"] = peer_token(host, again)
-                status, got, answer = peer_request(host, method, target, headers, body,
-                                                   READ_WAIT if kept_read(asked) or asked == "/api/sessions" else LONG_WAIT)
+                status, got, answer = peer_request(host, method, target, headers, body, wait)
                 if not (tokened and status == 403):  # a token the peer made anew since it was asked
                     break
             if got.get("Content-Encoding") == "gzip":
                 answer = gzip.decompress(answer)
         except (OSError, http.client.HTTPException, ValueError, KeyError, EOFError) as e:
-            return self.unreachable(host, asked, method, e, READ_WAIT if kept_read(asked) or asked == "/api/sessions" else LONG_WAIT)
+            return self.unreachable(host, asked, method, e, wait)
         if method == "GET" and status == 200 and kept_read(asked):
             remember(host, asked, answer)
             try:
@@ -5366,23 +5414,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def unreachable(self, host: str, path: str, method: str, failed: Exception, wait: float) -> None:
         """A peer that does not answer: a read the relay keeps is answered with what the peer last answered to it,
-        marked unreachable; anything else is refused, saying so. A peer that took the request and said nothing for
-        `wait` seconds is slow, there but too busy to answer; one whose socket refused or closed is gone."""
-        slow = isinstance(failed, TimeoutError)
-        why = f"nothing within {wait:g} s" if slow else str(failed) or type(failed).__name__
-        said = f"{host} {'answers too slowly' if slow else 'does not answer'}: {why}"
+        marked unreachable; anything else is refused, saying so, slow or gone as slow() tells."""
+        is_slow = slow(host, failed)
+        why = f"nothing within {wait:g} s" if isinstance(failed, TimeoutError) else str(failed) or type(failed).__name__
+        said = f"{silent(host, is_slow)}: {why}"
         last = last_reads(host).get(path) if method == "GET" and kept_read(path) else None
         if method == "GET" and kept_read(path) and (body := with_copies(host, last and last["body"], path)):
-            return self.send_json({**marked(host, body), "unreachable": {"at": last and last["at"], "why": said, "slow": slow}})
+            return self.send_json({**marked(host, body), "unreachable": {"at": last and last["at"], "why": said, "slow": is_slow}})
         if method == "GET" and path == "/api/sessions" and (c := copy_of(host)):
-            return self.send_json({**copied_sessions(c), "unreachable": {"at": c.at, "why": said, "slow": slow}})
+            return self.send_json({**copied_sessions(c), "unreachable": {"at": c.at, "why": said, "slow": is_slow}})
         if method == "GET" and path.startswith("/f/") and (local := copy_of_path(host, path.removeprefix("/f"))) and local.exists():
             return self.send_copy(host, local)
         if method == "POST" or path.startswith("/api/"):
-            return self.send_json({"error": said, "unreachable": {"at": None, "why": said, "slow": slow}}, 502)
+            return self.send_json({"error": said, "unreachable": {"at": None, "why": said, "slow": is_slow}}, 502)
         if self.headers.get("Sec-Fetch-Dest") in ("document", "iframe", "frame"):  # a page, in the tab or a tab of its own
             read = last_reads(host).get("/api/hub", {}).get("at")
-            return self.send(502, with_links_caught(unreachable_page(host, read, why, slow)), "text/html; charset=utf-8")
+            return self.send(502, with_links_caught(unreachable_page(host, read, why, is_slow)), "text/html; charset=utf-8")
         self.send(502, f"{said}; its pages show once it does".encode(), "text/plain; charset=utf-8")
 
     def send_copy(self, host: str, local: Path) -> None:
@@ -5427,13 +5474,13 @@ class Handler(BaseHTTPRequestHandler):
                 if head.split(b" ", 2)[1:2] != [b"200"]:
                     raise ConnectionError(head.split(b"\r\n", 1)[0].decode(errors="replace"))
             except (OSError, IndexError) as e:
-                slow = isinstance(e, TimeoutError)
-                why = f"{host} answers too slowly: nothing within {READ_WAIT:g} s" if slow else f"{host} does not answer: {e}"
-                self.wfile.write(f"retry: 5000\ndata: {json.dumps({'type': 'unreachable', 'why': why, 'slow': slow})}\n\n".encode())
+                is_slow = slow(host, e)
+                why = f"{silent(host, is_slow)}: " + (f"nothing within {READ_WAIT:g} s" if isinstance(e, TimeoutError) else str(e))
+                self.wfile.write(f"retry: 5000\ndata: {json.dumps({'type': 'unreachable', 'why': why, 'slow': is_slow})}\n\n".encode())
                 return
             self.wfile.write(b'data: {"type": "reached"}\n\n' + rest)
             self.wfile.flush()
-            heard = time.monotonic()
+            heard = PEER_HEARD[host] = time.monotonic()
             while not RESTARTING.is_set():
                 ready = select.select([peer, self.connection], [], [], 1)[0]
                 if self.connection in ready and self.peer_gone():
@@ -5443,7 +5490,7 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     self.wfile.write(got)
                     self.wfile.flush()
-                    heard = time.monotonic()
+                    heard = PEER_HEARD[host] = time.monotonic()
                 elif time.monotonic() - heard > SILENT_STREAM:  # a peer gone to sleep behind a forward that holds
                     return
         except OSError:
