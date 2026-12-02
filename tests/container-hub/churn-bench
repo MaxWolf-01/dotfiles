@@ -1,0 +1,487 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["tyro", "pyyaml", "markdown-it-py[linkify]"]  # the hub's own, whose module `build` loads
+# ///
+"""Time a hub's /api/hub and /api/u/<key> on a world the size of a laptop's: at rest, then while one agent repo there
+takes a commit every few seconds, then at rest again. A tab listens on /events throughout, so the disk watch reads as
+it does with a hub tab open. Requests ask for gzip, as a browser does.
+
+`build` makes the world once, in a directory of its own: a HOME of agent repos, one of them several thousand commits on
+a pack of a few hundred MB, sessions with transcripts and session pages, and the hub's state, a unit for each session.
+`run` starts the hub given on a copy of that state, the big agent repo set back to its built commit, with the first
+`--live` sessions running, and prints what it timed. `profile` loads the hub into this process instead, times each
+kind of read, prints each one's cProfile to stderr, then samples where /api/hub's slowest answers spend their time
+while the big agent repo takes commits.
+
+JSON schema (run), seconds throughout; an answer that is no 200 or lists fewer units than the first counts as an error:
+
+    {"hub": "str", "first": float, "units": int, "commits": int, "commit_seconds": {"p50": float, "max": float},
+     "phases": {"rest|churn|after": {"hub": {"n": int, "p50": float, "p95": float, "max": float, "errors": int},
+                                     "unit": {...as hub}, "cpu": float, "seconds": float}}}
+
+JSON schema (profile):
+
+    {"hub": "str", "reads": {"cold|whole|rest|served|unit": {"median": float, "min": float, "max": float, "runs": int},
+                             "churn": {"median": float, "p95": float, "max": float, "runs": int}}}
+
+Examples:
+
+    tests/container-hub/churn-bench build --world /tmp/hub-world
+    tests/container-hub/churn-bench run --world /tmp/hub-world > after.json
+    tests/container-hub/churn-bench run --world /tmp/hub-world --hub ../base/bin/container-hub --churn 60 > before.json
+    tests/container-hub/churn-bench profile --world /tmp/hub-world --times 7 2> profile.txt
+"""
+
+import cProfile
+import gzip
+import http.client
+import importlib.util
+import io
+import json
+import os
+import pstats
+import random
+import shutil
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from contextlib import contextmanager
+from dataclasses import dataclass
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+import tyro
+
+HERE = Path(__file__).resolve().parent
+
+
+@dataclass
+class Build:
+    """Make the world, in a directory that must not exist yet."""
+
+    world: Path
+    """Directory to make the world in."""
+    sessions: int = 440
+    """Sessions, each with a transcript, a session page and a unit."""
+    commits: int = 6000
+    """Commits in the big agent repo."""
+    tickets: int = 800
+    """Tickets in the big agent repo."""
+    pack_mb: int = 360
+    """MB of incompressible files in the big agent repo's history."""
+    seed: int = 1
+
+
+@dataclass
+class Run:
+    """Start a hub on the world and time it."""
+
+    world: Path
+    """A directory `build` made."""
+    hub: Path = HERE.parents[1] / "bin" / "container-hub"
+    """The hub to run."""
+    live: int = 80
+    """Sessions with a running process."""
+    rest: float = 30.0
+    """Seconds timed before the commits start, after the first read."""
+    churn: float = 60.0
+    """Seconds the big agent repo takes commits for."""
+    after: float = 20.0
+    """Seconds timed after the commits stop."""
+    every: float = 2.0
+    """Seconds from one commit to the next."""
+    gap: float = 0.25
+    """Seconds from one answer to the next request."""
+    timeout: float = 30.0
+    """Seconds a request may take before it counts as an error."""
+
+
+@dataclass
+class Profile:
+    """Read the world in this process, timing each kind of read and profiling one of each."""
+
+    world: Path
+    """A directory `build` made."""
+    hub: Path = HERE.parents[1] / "bin" / "container-hub"
+    """The hub to load."""
+    live: int = 80
+    """Sessions with a running process."""
+    times: int = 7
+    """Timed runs of each read."""
+    top: int = 15
+    """Functions listed for each read, by their own time."""
+    churn: float = 60.0
+    """Seconds of commits the sampled requests run under."""
+
+
+def sid(i: int) -> str:
+    return f"{i:08x}-0000-4000-8000-{i:012x}"
+
+
+def git(cwd: Path, *args: str, env: dict | None = None, input: bytes | None = None) -> str:
+    run = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=cwd, env=env,
+                         input=input, capture_output=True, check=True)
+    return run.stdout.decode()
+
+
+def ticket_text(slug: str, status: str, comment: str = "") -> str:
+    return (f"---\nstatus: {status}\npriority: 2\nsize: S\n---\n\n# {slug}\n\n## Brief\n\n{slug}, in a world built to"
+            f" time the hub.\n\n## Acceptance criteria\n\n## Comments\n{comment}")
+
+
+def build(b: Build) -> None:
+    rnd = random.Random(b.seed)
+    b.world.mkdir(parents=True)
+    home = (b.world / "home").resolve()
+    home.mkdir()
+    os.environ.update(HOME=str(home), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    sys.path[:0] = [str(HERE), str(HERE.parent)]
+    import fakes  # noqa: E402  (what Claude Code and the tracker leave on disk, as the tests write it)
+
+    fakes.with_reader(home)
+    slugs = [f"ticket-{i:04d}" for i in range(b.tickets)]
+    big = home / "repos" / "big"
+    repos = {"big": big, **{f"small{i}": home / "repos" / f"small{i}" for i in range(3)}}
+    for name, code in repos.items():
+        (code / "agent" / "tickets").mkdir(parents=True)
+        git(code, "init", "-q")
+        (code / ".git" / "info" / "exclude").write_text("agent/\n")
+        (code / "README.md").write_text(name)
+        git(code, "add", "README.md")
+        git(code, "commit", "-q", "-m", "init")
+        git(code / "agent", "init", "-q")
+
+    # the big agent repo's history, by fast-import: each commit a session's, touching a ticket and now and then a page
+    agent = big / "agent"
+    t0 = int(time.time()) - b.commits * 600
+    blob_every = max(1, b.commits // max(1, b.pack_mb // 12))
+    stream, status = bytearray(), {s: "open" for s in slugs}
+
+    def data(body: bytes) -> bytes:
+        return b"data %d\n" % len(body) + body + b"\n"
+
+    for c in range(b.commits):
+        session = sid(rnd.randrange(b.sessions))
+        touched = [rnd.choice(slugs) for _ in range(rnd.randint(1, 3))]
+        when = t0 + c * 600
+        stream += f"commit refs/heads/master\ncommitter t <t@example.com> {when} +0000\n".encode()
+        stream += data(f"work {c}\n\nSession: {session}\n".encode())
+        for slug in touched:
+            status[slug] = rnd.choice(("open", "claimed", "review", "done"))
+            stream += b"M 100644 inline " + f"tickets/{slug}.md\n".encode() + data(ticket_text(slug, status[slug], f"\nc{c}\n").encode())
+            if rnd.random() < 0.3:
+                stream += b"M 100644 inline " + f"show/{slug}/p{c}.html\n".encode() + data(f"<!doctype html><p>{c}</p>".encode())
+        if c % blob_every == 0 and c // blob_every < b.pack_mb // 12:
+            stream += b"M 100644 inline " + f"prototypes/data/blob-{c}.bin\n".encode() + data(rnd.randbytes(12 << 20))
+    subprocess.run(["git", "fast-import", "--quiet"], cwd=agent, input=bytes(stream), check=True)
+    git(agent, "checkout", "-q", "-f", "master")
+    git(agent, "repack", "-adq")
+    for name in ("small0", "small1", "small2"):
+        sub = repos[name] / "agent"
+        for i in range(60):
+            (sub / "tickets" / f"{name}-{i:02d}.md").write_text(ticket_text(f"{name}-{i:02d}", "open"))
+            git(sub, "add", "tickets")
+            git(sub, "commit", "-q", "-m", f"file {i}", "-m", f"Session: {sid(rnd.randrange(b.sessions))}")
+
+    # each session: a transcript, a session page whose column links two pages of its tickets, and its unit
+    hub = fakes.load(fakes.Clock(time.time()), (b.world / "state").resolve())
+    hub.STATE.mkdir()
+    origins = ("http://127.0.0.1:18377",)
+    hub.URL = origins[0]
+    pages = home / ".claude" / "session-pages"
+    for i in range(b.sessions):
+        s = sid(i)
+        repo = "big" if i % 4 else f"small{i % 3}"
+        code = repos[repo]
+        theirs = [rnd.choice(slugs) for _ in range(2)] if repo == "big" else [f"{repo}-{rnd.randrange(60):02d}" for _ in range(2)]
+        shown = [fakes.page(code / "agent" / "show" / t / f"s{i}.html") for t in theirs]
+        column = "".join(f'<li><a data-artefact="{p}" href="{p}">{p.name}</a></li>' for p in shown)
+        d = pages / s
+        fakes.page(d / "index.html", f'<!doctype html><h1>session {i}</h1><aside class="column" id="artefacts"><ol>{column}</ol></aside>')
+        fakes.page(d / "session.md", f"---\nsession: {s}\n---\n\n# session {i}\n")
+        for n in range(1, 4):
+            fakes.page(d / "turns" / f"{n:02d}.md", f"---\ndate: 2026-10-07\n---\n\n# turn {n} of session {i}\n")
+        lines = [{"type": "user", "sessionId": s, "cwd": str(code), "gitBranch": "master", "entrypoint": "cli",
+                  "timestamp": "2026-11-01T09:00:00.000Z", "message": {"role": "user", "content": "go"}}]
+        lines += [{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "x" * 400}]}}
+                  for _ in range(200 if i < 100 else 20)]
+        lines += [{"type": "ai-title", "aiTitle": f"session {i}"}, fakes.TURN_END]
+        fakes.page(home / ".claude" / "projects" / f"-{repo}" / f"{s}.jsonl", "".join(json.dumps(x) + "\n" for x in lines))
+        for p in (d / "index.html", *shown):
+            hub.open_page({"target": str(p), "session": s}, origins, from_page=False)
+    (b.world / "world.json").write_text(json.dumps({"agent": str(agent), "base": git(agent, "rev-parse", "HEAD").strip(),
+                                                    "sessions": b.sessions, "slugs": slugs}))
+    print(f"built {b.world}: {b.sessions} units, {b.commits} commits, pack "
+          f"{sum(f.stat().st_size for f in (agent / '.git/objects/pack').glob('*.pack')) >> 20} MB", file=sys.stderr)
+
+
+class Unix(http.client.HTTPConnection):
+    def __init__(self, path: Path, timeout: float):
+        super().__init__("hub", timeout=timeout)
+        self.socket_path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(str(self.socket_path))
+
+
+def timed(sock: Path, path: str, timeout: float) -> tuple[float, bool, bytes]:
+    start = time.monotonic()
+    try:
+        conn = Unix(sock, timeout)
+        conn.request("GET", path, headers={"Accept-Encoding": "gzip, deflate, br"})  # as a browser asks
+        r = conn.getresponse()
+        body = r.read()
+        conn.close()
+        took = time.monotonic() - start
+        return took, r.status == 200, gzip.decompress(body) if r.headers.get("Content-Encoding") == "gzip" else body
+    except (OSError, http.client.HTTPException):
+        return time.monotonic() - start, False, b""
+
+
+def cpu_of(session: int) -> float:
+    """CPU seconds of every process in the session the hub leads, `uv run` and its python."""
+    total = 0
+    for p in Path("/proc").iterdir():
+        if p.name.isdigit():
+            try:
+                fields = (p / "stat").read_text().rsplit(")", 1)[1].split()
+            except OSError:
+                continue
+            if int(fields[3]) == session:
+                total += int(fields[11]) + int(fields[12])
+    return total / os.sysconf("SC_CLK_TCK")
+
+
+def summary(lat: list[tuple[float, bool]]) -> dict:
+    ok = sorted(t for t, good in lat if good)
+    q = lambda f: round(ok[min(len(ok) - 1, int(f * len(ok)))], 4) if ok else None
+    return {"n": len(lat), "p50": q(0.5), "p95": q(0.95), "max": round(ok[-1], 4) if ok else None,
+            "errors": sum(not good for _, good in lat)}
+
+
+@contextmanager
+def staged(world: Path, live: int):
+    """The world as a hub starts on it: a fresh copy of its state, the big agent repo at its built commit, and the
+    first `live` sessions running, each with a statusline file. Yields the copy's directory, the hub's environment
+    and what `build` recorded."""
+    meta = json.loads((world / "world.json").read_text())
+    home, agent = world / "home", Path(meta["agent"])
+    scratch = world / "run"
+    shutil.rmtree(scratch, ignore_errors=True)
+    shutil.copytree(world / "state", scratch / "state", symlinks=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "MX_", "GIT_", "XDG_", "CONTAINER_HUB", "TMUX", "JOB_", "DISPATCH_"))}
+    env.update(HOME=str(home), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    git(agent, "reset", "-q", "--hard", meta["base"], env=env)
+    sleepers = []
+    try:
+        registry = home / ".claude" / "sessions"
+        shutil.rmtree(registry, ignore_errors=True)
+        registry.mkdir(parents=True)
+        for i in range(live):
+            p = subprocess.Popen(["sleep", "3600"])
+            sleepers.append(p)
+            start = Path(f"/proc/{p.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+            (registry / f"{p.pid}.json").write_text(json.dumps({
+                "pid": p.pid, "procStart": start, "sessionId": sid(i), "status": "idle", "statusUpdatedAt": int(time.time() * 1000),
+                "cwd": str(home / "repos" / ("big" if i % 4 else f"small{i % 3}"))}))
+            status = home / ".cache/claude-statusline" / f"{sid(i)}.json"
+            status.parent.mkdir(parents=True, exist_ok=True)
+            status.write_text(json.dumps({"session_id": sid(i), "config_dir": str(home / ".claude"), "written_at": time.time(),
+                                          "context_window": {"used_percentage": 40, "total_input_tokens": 80000, "context_window_size": 200000}}))
+        yield scratch, env, meta
+    finally:
+        for p in sleepers:
+            p.kill()
+            p.wait()
+
+
+def run(r: Run) -> None:
+    world = r.world.resolve()
+    with staged(world, r.live) as (scratch, env, meta):
+        agent, procs = Path(meta["agent"]), None
+        try:
+            sock = scratch / "hub.sock"
+            procs = subprocess.Popen([str(r.hub.resolve()), "--socket", str(sock), "--state", str(scratch / "state"), "--host", "bench",
+                                      "--url", "http://127.0.0.1:18377", "--tmux-socket", str(scratch / "no-tmux.sock")],
+                                     env=env, stdout=subprocess.DEVNULL, stderr=(scratch / "hub.log").open("w"), start_new_session=True)
+            while not sock.exists():
+                if procs.poll() is not None:
+                    sys.exit(f"the hub exited: {(scratch / 'hub.log').read_text()}")
+                time.sleep(0.1)
+            measure(r, sock, procs, agent, meta, env)
+        finally:
+            if procs and procs.poll() is None:
+                os.killpg(procs.pid, signal.SIGKILL)
+                procs.wait()
+
+
+def measure(r: Run, sock: Path, procs: subprocess.Popen, agent: Path, meta: dict, env: dict) -> None:
+    first, ok, body = timed(sock, "/api/hub", 600)
+    units = [u["unit"] for u in json.loads(body)["units"]] if ok else []
+
+    listening = socket.socket(socket.AF_UNIX)  # a hub tab's event stream, read and dropped
+    listening.connect(str(sock))
+    listening.sendall(b"GET /events HTTP/1.1\r\nHost: hub\r\n\r\n")
+    threading.Thread(target=lambda: [None for _ in iter(lambda: listening.recv(65536), b"")], daemon=True).start()
+
+    phases, committing, commits = {}, threading.Event(), []
+
+    def churn():
+        rnd, n = random.Random(7), 0
+        next_at = time.monotonic()
+        while committing.is_set():
+            slug, n = rnd.choice(meta["slugs"][:200]), n + 1
+            (agent / "tickets" / f"{slug}.md").write_text(ticket_text(slug, rnd.choice(("open", "claimed", "review")), f"\nchurn {n}\n"))
+            start = time.monotonic()
+            git(agent, "add", "tickets", env=env)
+            git(agent, "commit", "-q", "-m", f"triage {n}", "-m", f"Session: {sid(rnd.randrange(r.live))}", env=env)
+            commits.append(time.monotonic() - start)
+            next_at += r.every
+            time.sleep(max(0.0, next_at - time.monotonic()))
+
+    churner = threading.Thread(target=churn)
+    for name, seconds in (("rest", r.rest), ("churn", r.churn), ("after", r.after)):
+        if name == "churn":
+            committing.set()
+            churner.start()
+        if name == "after":
+            committing.clear()
+            churner.join()
+        hub_lat, unit_lat, n = [], [], 0
+        cpu, start = cpu_of(procs.pid), time.monotonic()
+        while time.monotonic() - start < seconds:
+            took, ok, body = timed(sock, "/api/hub", r.timeout)
+            hub_lat.append((took, ok and len(json.loads(body)["units"]) == len(units)))  # every unit, or an error
+            if units and n % 2 == 0:
+                unit_lat.append(timed(sock, "/api/u/" + random.choice(units), r.timeout)[:2])
+            n += 1
+            time.sleep(r.gap)
+        phases[name] = {"hub": summary(hub_lat), "unit": summary(unit_lat), "cpu": round(cpu_of(procs.pid) - cpu, 2),
+                        "seconds": round(time.monotonic() - start, 1)}
+    print(json.dumps({"hub": str(r.hub), "phases": phases, "first": round(first, 3), "units": len(units), "commits": len(commits),
+                      "commit_seconds": {"p50": round(statistics.median(commits), 3) if commits else None,
+                                         "max": round(max(commits), 3) if commits else None}}))
+
+
+def profile(p: Profile) -> None:
+    """Each read of the hub timed, then run once more under cProfile, in this process, on a copy of the world's state."""
+    world = p.world.resolve()
+    with staged(world, p.live) as (scratch, env, meta):
+        os.environ.clear()
+        os.environ.update(env)
+        loader = SourceFileLoader("container_hub", str(p.hub.resolve()))
+        hub = sys.modules["container_hub"] = importlib.util.module_from_spec(importlib.util.spec_from_loader("container_hub", loader))
+        sys.dont_write_bytecode = True
+        loader.exec_module(hub)
+        hub.STATE, hub.URL, hub.TMUX_SOCKET = (scratch / "state").resolve(), "http://127.0.0.1:18377", scratch / "no-tmux.sock"
+        hub.WATCH.start()
+        keys = sorted(hub.unit_names())[:: max(1, len(hub.unit_names()) // 20)]
+
+        def whole():
+            hub.WATCH.whole = True
+            return hub.hub_read()
+
+        served = lambda: gzip.compress(json.dumps({**hub.rail_index(hub.hub_view()), "host": "bench", "peers": []}).encode(), 6, mtime=0)
+        reads = {"cold": whole, "whole": whole, "rest": hub.hub_read, "served": served,
+                 "unit": lambda: [hub.unit_read(urllib.parse.unquote(k.removesuffix(".json"))) for k in keys]}
+        found = {}
+        for name, read in reads.items():
+            times = []
+            for _ in range(1 if name == "cold" else p.times):
+                start = time.perf_counter()
+                read()
+                times.append(time.perf_counter() - start)
+                if name == "cold":
+                    time.sleep(5)  # what the cold read set going in the background, done before the next
+            if name == "unit":
+                times = [t / len(keys) for t in times]
+            stats = io.StringIO()
+            profiler = cProfile.Profile()
+            profiler.runcall(read)
+            pstats.Stats(profiler, stream=stats).sort_stats("tottime").print_stats(p.top)
+            found[name] = {"median": round(statistics.median(times), 4), "min": round(min(times), 4), "max": round(max(times), 4),
+                           "runs": len(times)}
+            print(f"== {name}: {found[name]}", file=sys.stderr)
+            print(stats.getvalue().split("ncalls", 1)[-1], file=sys.stderr)
+        found["churn"] = sampled(hub, served, Path(meta["agent"]), meta, env, p)
+        print(json.dumps({"hub": str(p.hub), "reads": found}))
+
+
+def sampled(hub, served, agent: Path, meta: dict, env: dict, p: "Profile") -> dict:
+    """/api/hub's answer, timed while the big agent repo takes a commit every 2 s and the disk watch runs its rounds for
+    a listening tab, with the stacks of this thread sampled every 2 ms: where the slowest requests spent their time,
+    by the share of their samples each function was on the stack for."""
+    import collections
+    import queue
+
+    hub.join(tab := queue.Queue())
+    stop, me, busy, slow = threading.Event(), threading.get_ident(), threading.Event(), collections.Counter()
+    samples: list = []
+
+    def watching():
+        while not stop.is_set():
+            hub.watch_step()
+            while not tab.empty():
+                tab.get()
+
+    def committing():
+        n = 0
+        while not stop.wait(2.0):
+            n += 1
+            slug = meta["slugs"][n % 200]
+            (agent / "tickets" / f"{slug}.md").write_text(ticket_text(slug, ("open", "claimed", "review")[n % 3], f"\nsampled {n}\n"))
+            git(agent, "add", "tickets", env=env)
+            git(agent, "commit", "-q", "-m", f"triage {n}", "-m", f"Session: {sid(n % 80)}", env=env)
+
+    def sampling():
+        while not stop.wait(0.002):
+            if busy.is_set() and (frame := sys._current_frames().get(me)):
+                stack = []
+                while frame:
+                    stack.append(f"{Path(frame.f_code.co_filename).name}:{frame.f_code.co_name}")
+                    frame = frame.f_back
+                samples.append(stack)
+
+    threads = [threading.Thread(target=t, daemon=True) for t in (watching, committing, sampling)]
+    for t in threads:
+        t.start()
+    times, deadline = [], time.monotonic() + p.churn
+    while time.monotonic() < deadline:
+        mark = len(samples)
+        busy.set()
+        start = time.perf_counter()
+        served()
+        took = time.perf_counter() - start
+        busy.clear()
+        times.append(took)
+        if took > 0.1:
+            for stack in samples[mark:]:
+                slow.update(set(stack))
+        time.sleep(0.25)
+    stop.set()
+    times.sort()
+    total = max(1, sum(1 for t in times if t > 0.1) and sum(slow.values()) and max(slow.values()))
+    print(f"== churn: {len(times)} requests, {sum(t > 0.1 for t in times)} over 100 ms; on the stack, by share of their samples:",
+          file=sys.stderr)
+    for name, n in slow.most_common(p.top):
+        print(f"  {n / total:5.0%}  {name}", file=sys.stderr)
+    return {"median": round(times[len(times) // 2], 4), "p95": round(times[int(0.95 * len(times))], 4), "max": round(times[-1], 4),
+            "runs": len(times)}
+
+
+if __name__ == "__main__":
+    match tyro.extras.subcommand_cli_from_dict({"build": Build, "run": Run, "profile": Profile}, description=__doc__):
+        case Build() as b:
+            build(b)
+        case Run() as r:
+            run(r)
+        case Profile() as p:
+            profile(p)
