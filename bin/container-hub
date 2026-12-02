@@ -222,9 +222,10 @@ guards (the Host, the Origin, the token) apply first. The peer then sees the req
 origin, carrying the peer's own token, which the relay asks the peer for at /api/token, as a local tool may. The relay keeps what the peer last answered to its rail's index and to each of its units' details, on disk
 under --state, and reads a unit's details itself where no tab has. Where the peer does not answer, those reads are
 answered from what it kept, marked "unreachable", so the tab shows the peer's units as they were last read and not
-as ended; anything else is refused, saying so. The peer's event stream then sends one event, {"type":
-"unreachable"}, and ends, for the tab to open again in a few seconds; a stream that reaches the peer starts with
-{"type": "reached"}.
+as ended; anything else is refused, saying so. A peer that takes the request and says nothing for as long as the
+relay waits is slow, which the mark says, and the tab with it; one whose socket refuses or closes is gone. The peer's
+event stream then sends one event, {"type": "unreachable", "slow"}, and ends, for the tab to open again in a few
+seconds; a stream that reaches the peer starts with {"type": "reached"}.
 
 A peer that does not answer is read from its session copies too, which bin/session-copies pulls to this host (--copies):
 the copy of the peer's sessions run by this hub's own user, as the pull recorded it. Each unit whose session the copy
@@ -398,7 +399,8 @@ over the tab.
     *    /h/<host>/<path>     a peer's /<path>, relayed, but for its hub tab (/ and /u/<key> go to this hub's tab at
                               /u/<host>/<key>), its /api/token and its /api/serve. A read of /api/hub or /api/u/<key>
                               while the peer does not answer is what it last answered, and what its copy holds, with
-                              "unreachable": {"at": when it was read, "why"} and each unit its copy holds a "copy":
+                              "unreachable": {"at": when it was read, "why", "slow": whether the peer took the read
+                              and said nothing in time} and each unit its copy holds a "copy":
                               {"state", "at"}; a read of /api/sessions is what its copy holds, with "unreachable":
                               {"at": when the copy was pulled, "why"}; a file of its session page directories is its
                               copy's; anything else is 502, {"error", "unreachable"} for the API.
@@ -4968,17 +4970,17 @@ LOCAL_TIMES = """<script>for (const t of document.querySelectorAll("time[data-at
 """
 
 
-def unreachable_page(host: str, read: float | None, why: str) -> bytes:
-    """What a page of a peer that does not answer shows in its place: that it does not, and when the relay last read
-    it, in the reader's own clock. The hub tab knows it by its `hub-unreachable` meta, and loads it again once the peer
-    answers."""
+def unreachable_page(host: str, read: float | None, why: str, slow: bool) -> bytes:
+    """What a page of a peer that does not answer shows in its place: that it does not, or answers too slowly, and
+    when the relay last read it, in the reader's own clock. The hub tab knows it by its `hub-unreachable` meta, and
+    loads it again once the peer answers."""
     when = (f"The hub last read {html.escape(host)} at {local_time(read)}." if read else f"The hub has not read {html.escape(host)} yet.")
-    return (UNREACHABLE_PAGE.replace("__HOST__", html.escape(host)).replace("__WHEN__", when)
-            .replace("__WHY__", html.escape(why)).encode())
+    return (UNREACHABLE_PAGE.replace("__SILENT__", "answers too slowly" if slow else "does not answer").replace("__HOST__", html.escape(host))
+            .replace("__WHEN__", when).replace("__WHY__", html.escape(why)).encode())
 
 
 UNREACHABLE_PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="hub-unreachable" content="__HOST__"><title>__HOST__ does not answer</title>
+<meta name="hub-unreachable" content="__HOST__"><title>__HOST__ __SILENT__</title>
 <style>
   :root { color-scheme: light dark; --ground: light-dark(#f4e4cd, #1a1714); --body: light-dark(#37261d, #ede3d2);
     --muted: light-dark(#5e5650, #b0a89e); --strong: light-dark(#22140b, #faf2dc); }
@@ -4990,7 +4992,7 @@ UNREACHABLE_PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport"
   p { margin: 0 0 0.5rem; }
   .why { font: 12px/1.5 "IBM Plex Mono", ui-monospace, monospace; color: var(--muted); overflow-wrap: anywhere; }
 </style>
-<main><h1>__HOST__ does not answer</h1>
+<main><h1>__HOST__ __SILENT__</h1>
 <p>Its pages show here once it does. __WHEN__</p>
 <p class="why">__WHY__</p></main>
 """ + LOCAL_TIMES
@@ -5076,6 +5078,8 @@ class Handler(BaseHTTPRequestHandler):
             answering += 1
         try:
             super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError):  # the client went before its answer: a relay done waiting, a tab closed
+            self.close_connection = True
         finally:
             with answered:
                 answering -= 1
@@ -5319,7 +5323,7 @@ class Handler(BaseHTTPRequestHandler):
             if got.get("Content-Encoding") == "gzip":
                 answer = gzip.decompress(answer)
         except (OSError, http.client.HTTPException, ValueError, KeyError, EOFError) as e:
-            return self.unreachable(host, asked, method, str(e) or type(e).__name__)
+            return self.unreachable(host, asked, method, e, READ_WAIT if kept_read(asked) or asked == "/api/sessions" else LONG_WAIT)
         if method == "GET" and status == 200 and kept_read(asked):
             remember(host, asked, answer)
             try:
@@ -5331,22 +5335,25 @@ class Handler(BaseHTTPRequestHandler):
             extra["Location"] = relayed_location(host, location)
         self.send(status, answer, got.get("Content-Type") or "application/octet-stream", extra)
 
-    def unreachable(self, host: str, path: str, method: str, why: str) -> None:
+    def unreachable(self, host: str, path: str, method: str, failed: Exception, wait: float) -> None:
         """A peer that does not answer: a read the relay keeps is answered with what the peer last answered to it,
-        marked unreachable; anything else is refused, saying so."""
-        said = f"{host} does not answer: {why}"
+        marked unreachable; anything else is refused, saying so. A peer that took the request and said nothing for
+        `wait` seconds is slow, there but too busy to answer; one whose socket refused or closed is gone."""
+        slow = isinstance(failed, TimeoutError)
+        why = f"nothing within {wait:g} s" if slow else str(failed) or type(failed).__name__
+        said = f"{host} {'answers too slowly' if slow else 'does not answer'}: {why}"
         last = last_reads(host).get(path) if method == "GET" and kept_read(path) else None
         if method == "GET" and kept_read(path) and (body := with_copies(host, last and last["body"], path)):
-            return self.send_json({**marked(host, body), "unreachable": {"at": last and last["at"], "why": said}})
+            return self.send_json({**marked(host, body), "unreachable": {"at": last and last["at"], "why": said, "slow": slow}})
         if method == "GET" and path == "/api/sessions" and (c := copy_of(host)):
-            return self.send_json({**copied_sessions(c), "unreachable": {"at": c.at, "why": said}})
+            return self.send_json({**copied_sessions(c), "unreachable": {"at": c.at, "why": said, "slow": slow}})
         if method == "GET" and path.startswith("/f/") and (local := copy_of_path(host, path.removeprefix("/f"))) and local.exists():
             return self.send_copy(host, local)
         if method == "POST" or path.startswith("/api/"):
-            return self.send_json({"error": said, "unreachable": {"at": None, "why": said}}, 502)
+            return self.send_json({"error": said, "unreachable": {"at": None, "why": said, "slow": slow}}, 502)
         if self.headers.get("Sec-Fetch-Dest") in ("document", "iframe", "frame"):  # a page, in the tab or a tab of its own
             read = last_reads(host).get("/api/hub", {}).get("at")
-            return self.send(502, with_links_caught(unreachable_page(host, read, why)), "text/html; charset=utf-8")
+            return self.send(502, with_links_caught(unreachable_page(host, read, why, slow)), "text/html; charset=utf-8")
         self.send(502, f"{said}; its pages show once it does".encode(), "text/plain; charset=utf-8")
 
     def send_copy(self, host: str, local: Path) -> None:
@@ -5391,7 +5398,9 @@ class Handler(BaseHTTPRequestHandler):
                 if head.split(b" ", 2)[1:2] != [b"200"]:
                     raise ConnectionError(head.split(b"\r\n", 1)[0].decode(errors="replace"))
             except (OSError, IndexError) as e:
-                self.wfile.write(f"retry: 5000\ndata: {json.dumps({'type': 'unreachable', 'why': f'{host} does not answer: {e}'})}\n\n".encode())
+                slow = isinstance(e, TimeoutError)
+                why = f"{host} answers too slowly: nothing within {READ_WAIT:g} s" if slow else f"{host} does not answer: {e}"
+                self.wfile.write(f"retry: 5000\ndata: {json.dumps({'type': 'unreachable', 'why': why, 'slow': slow})}\n\n".encode())
                 return
             self.wfile.write(b'data: {"type": "reached"}\n\n' + rest)
             self.wfile.flush()
