@@ -486,7 +486,6 @@ import time
 import urllib.parse
 import uuid
 import weakref
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Literal, NamedTuple
@@ -584,7 +583,6 @@ class Tracker:
     root: Path
     """`agent/tickets` in the repo's main checkout, whichever worktree asked."""
     tickets: dict[str, dict]
-    signature: tuple
 
     @property
     def agent(self) -> Path:
@@ -607,7 +605,6 @@ class Tracker:
 
 
 ROOTS: dict[Path, Path] = {}  # an agent directory -> the root of its tracker, which does not move
-TRACKERS: dict[Path, Tracker] = {}
 
 
 def tracker_command() -> str | None:
@@ -735,38 +732,154 @@ def is_file(path: Path | str) -> bool:
     return os.path.isfile(path)
 
 
-REFUSED: dict[Path, tuple] = {}
-"""The agent directories whose tracker refused to be read, with the command and ticket files it refused: asked again
-only once either has changed. A failure that clears on its own stays until then."""
+# --------------------------------------------------------------------------
+# what a child process gives a read: asked in a thread of its own, its last answer served meanwhile (BEHIND)
+# --------------------------------------------------------------------------
+
+NONE_YET = object()
+"""What Behind.get gives for an answer it has none of yet, where the caller gives no default."""
 
 
-def tracker_at(agent: Path | None) -> Tracker | None:
-    """The tracker an agent directory belongs to, read again only once a ticket file has changed. None when
-    there is none, or `tracker` refuses to read it."""
+class Refused(Exception):
+    """A child process refused what it was asked, saying why."""
+
+
+class Behind:
+    """The answers reads take from child processes (`tracker data`, git, tmux), each given as it was last asked, and
+    asked again in a thread of its own once the stamp of what it is asked from changes: no read waits on one, nor on
+    another read's. An answer that comes in changed is heard by the disk watch as a change on disk is (WATCH.drain),
+    by every reader that asked for it. An ask that fails leaves the answer before it standing, and is asked again only
+    once its stamp changes; a stamp of None is asked again at every get, in turn. One ask per key runs at a time, and
+    of the gets that come while it runs, the last is asked next. Every table changes under `lock`."""
+
+    def __init__(self):
+        self.lock = threading.Condition()
+        self.answers: dict = {}  # key -> (stamp, answer)
+        self.failed: dict = {}  # key -> the stamp its last ask failed at
+        self.asking: dict = {}  # key -> the stamp of the ask under way
+        self.next: dict = {}  # key -> (stamp, ask) got while one was under way
+        self.changed: set = set()  # keys whose answer came in changed since the disk watch last took them
+        self.asked: set = set()  # keys got since the last prune
+        self.wake = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)  # readable once `changed` holds a key
+        self.waits = False
+        """Each get waits on its answer, as an action does: set by a test's world, whose checks read right after a
+        write."""
+
+    def get(self, key, stamp, ask, default=None, wait: bool = False):
+        """ask()'s answer for `stamp`: the one it last gave, `default` where it gave none yet, and asked in the
+        background unless that one was for `stamp`. With `wait`, asked here, and given whatever it gave."""
+        WATCH.used(("behind", key))
+        with self.lock:
+            self.asked.add(key)
+            held = self.answers.get(key)
+            if stamp is not None and held and held[0] == stamp or stamp is not None and self.failed.get(key, NONE_YET) == stamp:
+                return held[1] if held else default
+            if not (wait or self.waits):
+                if key not in self.asking:
+                    self.start(key, stamp, ask)
+                elif self.asking[key] != stamp or stamp is None:
+                    self.next[key] = stamp, ask
+                else:  # the one under way is the newest again
+                    self.next.pop(key, None)
+                return held[1] if held else default
+        self.answer(key, stamp, ask, tell=False)  # the stamp moved with a file the disk watch hears of for every reader
+        with self.lock:
+            return self.answers[key][1] if key in self.answers else default
+
+    def peek(self, key):
+        """The stamp and the answer held for `key`, None where there is none."""
+        with self.lock:
+            return self.answers.get(key)
+
+    def start(self, key, stamp, ask) -> None:
+        self.asking[key] = stamp
+        threading.Thread(target=self.run, args=(key, stamp, ask), daemon=True).start()
+
+    def run(self, key, stamp, ask) -> None:
+        self.answer(key, stamp, ask)
+        with self.lock:
+            del self.asking[key]
+            if (queued := self.next.pop(key, None)) and (queued[0] != stamp or stamp is None):
+                self.start(key, *queued)
+            self.lock.notify_all()
+
+    def answer(self, key, stamp, ask, tell: bool = True) -> None:
+        """Ask, and keep what it gives, a failure said once for each stamp it fails at; `tell` the disk watch where
+        the answer changed."""
+        try:
+            got = ask()
+        except Exception as e:  # what it read changing under it, or a refusal: the answer before stands
+            with self.lock:
+                again = key in self.failed and self.failed[key] == stamp
+                self.failed[key] = stamp
+            if not again:
+                print(f"{e}" if isinstance(e, Refused) else f"{key}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            return
+        with self.lock:
+            held = self.answers.get(key)
+            self.failed.pop(key, None)
+            if held is not None and held[1] == got:  # the same answer, as the readers that kept it have it
+                self.answers[key] = stamp, held[1]
+                return
+            self.answers[key] = stamp, got
+            if tell:
+                self.changed.add(key)
+                os.eventfd_write(self.wake, 1)
+
+    def take(self) -> set:
+        """The keys whose answer came in changed since the last take."""
+        with self.lock:
+            try:
+                os.eventfd_read(self.wake)
+            except BlockingIOError:
+                pass
+            taken, self.changed = self.changed, set()
+            return taken
+
+    def settled(self, timeout: float | None = None) -> bool:
+        """Wait until no ask is under way; False where one still is at the timeout."""
+        with self.lock:
+            return self.lock.wait_for(lambda: not self.asking, timeout)
+
+    def prune(self) -> set:
+        """Let go of the answers no get asked for since the last prune, and return their keys: the hub's every read
+        asks for all it still uses."""
+        with self.lock:
+            gone = {k for k in self.answers.keys() | self.failed.keys() if k not in self.asked and k not in self.asking}
+            for key in gone:
+                self.answers.pop(key, None)
+                self.failed.pop(key, None)
+            self.asked = set()
+            return gone
+
+
+BEHIND = Behind()
+
+
+def tracker_at(agent: Path | None, wait: bool = False) -> Tracker | None:
+    """The tracker an agent directory belongs to, as `tracker data` last read it (BEHIND), read again once a ticket
+    file has changed; one that refuses to read keeps the read before. None where there is none, or none was read yet."""
     if agent is None:
         return None
-    if (root := ROOTS.get(agent)) and (hit := TRACKERS.get(root)) and hit.signature == signature(root):
-        return hit
     command = tracker_command()
     looked(agent.parent)
     if not command or not agent.parent.is_dir():
         return None
-    tried = (command, signature(agent / "tickets"), root and signature(root))
-    if REFUSED.get(agent) == tried:
-        return None
+    root = ROOTS.get(agent)
+    stamp = (command, signature(agent / "tickets"), signature(root) if root and root != agent / "tickets" else None)
+    return BEHIND.get(("tracker", agent), stamp, lambda: read_tracker(agent, command), wait=wait)
+
+
+def read_tracker(agent: Path, command: str) -> Tracker:
     run = subprocess.run([command, "data"], cwd=agent.parent, capture_output=True, text=True, check=False)
     if run.returncode != 0:
-        print(f"tracker data in {agent.parent} failed: {run.stderr.strip()[:300]}", file=sys.stderr, flush=True)
-        REFUSED[agent] = tried
-        return None
-    REFUSED.pop(agent, None)
+        raise Refused(f"tracker data in {agent.parent} failed: {run.stderr.strip()[:300]}")
     data = json.loads(run.stdout)
     root = Path(data["root"]).resolve()
     tickets = {t["slug"]: {"status": t["status"], "parent": t.get("parent"), "title": t.get("title") or t["slug"],
                            "diff": t.get("diff") or []} for t in data["tickets"]}
     ROOTS[agent] = root
-    TRACKERS[root] = Tracker(root, tickets, signature(root))
-    return TRACKERS[root]
+    return Tracker(root, tickets)
 
 
 def tracker_of(agent: Path, memo: dict) -> Tracker | None:
@@ -774,7 +887,6 @@ def tracker_of(agent: Path, memo: dict) -> Tracker | None:
     return once(memo, (agent, "tracker"), lambda: tracker_at(agent))
 
 
-SESSION_LOGS: dict[Path, tuple[str, dict[str, list[str]]]] = {}
 TICKET_PATH = re.compile(r"(?:tickets/([^/]+)\.md|(?:show|prototypes)/([^/]+)/.*|diffviews/([^/]+)\.html)$")
 
 
@@ -783,24 +895,28 @@ def git(cwd: Path, *args: str) -> str:
     return run.stdout if run.returncode == 0 else ""
 
 
-REFS: dict[Path, tuple[tuple | None, str, Path]] = {}
-"""refs_of's last answer for each agent directory, with refs_stamp then."""
+def session_log(agent: Path, memo: dict, wait: bool = False) -> tuple[str, dict[str, list[str]]]:
+    """The refs of an agent repo, as `git for-each-ref` lists them, and the tickets each session's commits there
+    touched, the most recent first, from the `Session:` trailers on every branch: once per read of the hub, as git last
+    gave them (BEHIND), asked again once a file git keeps the refs in has changed."""
+    return once(memo, (agent, "log"), lambda: BEHIND.get(("log", agent), refs_stamp(agent), lambda: read_log(agent), ("", {}), wait))
 
 
-def refs_of(agent: Path, memo: dict) -> tuple[str, Path]:
-    """The refs of an agent repo, as `git for-each-ref` lists them, and its common git dir: once per read of the hub,
-    and asked of git only once a file git keeps the refs in has changed."""
-    return once(memo, (agent, "refs"), lambda: refs_at(agent))
-
-
-def refs_at(agent: Path) -> tuple[str, Path]:
-    seen = refs_stamp(agent)
-    if seen is not None and (hit := REFS.get(agent)) and hit[0] == seen:
-        return hit[1:]
+def read_log(agent: Path) -> tuple[str, dict[str, list[str]]]:
     refs = git(agent, "for-each-ref", "--format=%(objectname)")
-    common = Path(git(agent, "rev-parse", "--path-format=absolute", "--git-common-dir").strip() or agent) if refs else agent
-    REFS[agent] = seen, refs, common
-    return refs, common
+    if not refs:
+        return "", {}
+    if (held := BEHIND.peek(("log", agent))) and held[1][0] == refs:  # a repo whose refs no stamp tells of
+        return held[1]
+    by: dict[str, list[tuple[int, str]]] = {}
+    out = git(agent, "log", "--all", "--format=%x1e%ct%x1f%(trailers:key=Session,valueonly,separator=%x20)", "--name-only")
+    for record in out.split("\x1e")[1:]:
+        head, _, names = record.partition("\n")
+        when, _, sids = head.partition("\x1f")
+        slugs = [next(g for g in m.groups() if g) for n in names.split("\n") if (m := TICKET_PATH.match(n.strip()))]
+        for sid in sids.split():
+            by.setdefault(sid, []).extend((int(when), s) for s in slugs)
+    return refs, {sid: list(dict.fromkeys(s for _, s in sorted(pairs, key=lambda p: -p[0]))) for sid, pairs in by.items()}
 
 
 def refs_stamp(agent: Path) -> tuple | None:
@@ -836,25 +952,9 @@ def git_dir(agent: Path) -> Path | None:
         return named
 
 
-def session_tickets(agent: Path, session: str, memo: dict | None = None) -> list[str]:
-    """The tickets a session's commits in an agent repo touched, the most recent first, from the `Session:`
-    trailers on every branch."""
-    refs, common = refs_of(agent, {} if memo is None else memo)
-    if not refs:
-        return []
-    cached = SESSION_LOGS.get(common)
-    if not cached or cached[0] != refs:
-        by: dict[str, list[tuple[int, str]]] = {}
-        out = git(agent, "log", "--all", "--format=%x1e%ct%x1f%(trailers:key=Session,valueonly,separator=%x20)", "--name-only")
-        for record in out.split("\x1e")[1:]:
-            head, _, names = record.partition("\n")
-            when, _, sids = head.partition("\x1f")
-            slugs = [next(g for g in m.groups() if g) for n in names.split("\n") if (m := TICKET_PATH.match(n.strip()))]
-            for sid in sids.split():
-                by.setdefault(sid, []).extend((int(when), s) for s in slugs)
-        ordered = {sid: list(dict.fromkeys(s for _, s in sorted(pairs, key=lambda p: -p[0]))) for sid, pairs in by.items()}
-        SESSION_LOGS[common] = cached = (refs, ordered)
-    return cached[1].get(session, [])
+def session_tickets(agent: Path, session: str, memo: dict, wait: bool = False) -> list[str]:
+    """The tickets a session's commits in an agent repo touched, the most recent first (session_log)."""
+    return session_log(agent, memo, wait)[1].get(session, [])
 
 
 RUNNING = ("busy", "shell")
@@ -1513,11 +1613,11 @@ def ticket_of(page: Page, session: str | None, cwd: str | None) -> tuple[str | N
     """The ticket a page is of: the one its path names; else the one its session last committed on. And the
     tracker of the repo the page or its opener sits in. Read from files alone."""
     opener = agent_of(Path(cwd).resolve() if cwd else None)[0]
-    tracker = tracker_at(page.agent) or tracker_at(opener)
+    tracker = tracker_at(page.agent, wait=True) or tracker_at(opener, wait=True)
     if tracker and page.slug in tracker.tickets:
         return page.slug, tracker
     if session and tracker:
-        for slug in session_tickets(tracker.agent, session):
+        for slug in session_tickets(tracker.agent, session, {}, wait=True):
             if slug in tracker.tickets:
                 return slug, tracker
     return None, tracker
@@ -2410,7 +2510,6 @@ def read_changed(heard: set | None) -> tuple[dict, dict[str, str]]:
     if rows is not None:
         WATCH.checked = time.monotonic()
     again = set(keys) if heard is None else (again | heard | (set(keys) - ROWS.keys())) & set(keys)
-    read_ahead([k for k in keys if k in again], live, memo)
     units, details = [], {}
     for key in keys:
         if key in again:
@@ -2430,8 +2529,12 @@ def read_changed(heard: set | None) -> tuple[dict, dict[str, str]]:
             units.append(dict(row))
             details[key] = digest
     gone = (KEPT.keys() | ROWS.keys()) - set(keys)
-    if heard is None:  # and what units shared that none reads any more
+    if heard is None:  # and what units shared that none reads any more, and the answers none asked for
         gone |= {r for r in WATCH.held if type(r) is tuple and r[0] == "shared" and r[1] not in memo}
+        for key in BEHIND.prune():
+            WATCH.users.pop(("behind", key), None)
+            if key[0] == "pane":
+                PANES_HELD.pop(key[1], None)
     for key in gone:
         KEPT.pop(key, None)
         STATES.pop(key, None)
@@ -2448,38 +2551,6 @@ def unit_names() -> list[str]:
         return sorted(n for n in os.listdir(STATE / "units") if n.endswith(".json") and not n.startswith("."))
     except FileNotFoundError:
         return []
-
-
-def read_ahead(keys: list[str], live: dict[str, dict], memo: dict) -> None:
-    """Run at once the commands a read of these units runs for each agent repo it has not yet read (`tracker data`,
-    git's refs and log) and for the directory of each of their sessions that runs (the handoff hooks' look for its
-    agent repo): each takes a few tenths of a second, so a hub's first read would otherwise wait on them all in turn.
-    They fill the caches the read then finds them in; one that fails is run again by the read, which says why."""
-    agents = {}
-    for key in keys:
-        try:
-            plan = unit_plan(key)[2]
-        except OSError:  # the read lists it, and says why
-            continue
-        for root, agent, _ in plan[1] if plan else ():
-            if agent not in ROOTS and agent not in REFUSED and os.path.isdir(root):
-                agents.setdefault(agent, plan[0])
-    hooks = handoff_hooks(memo)
-    cwds = {str(live[k]["cwd"]) for k in keys if live.get(k, {}).get("cwd")} if hooks else set()
-    cwds = {c for c in cwds if (hooks.__file__, c) not in HANDOFFS}
-    if not agents and not cwds:
-        return
-
-    def ahead(look) -> None:
-        try:
-            look()
-        except Exception:
-            pass
-
-    looks = [*(lambda a=a: tracker_at(a) for a in agents), *(lambda a=a, s=s: s and session_tickets(a, s) for a, s in agents.items()),
-             *(lambda c=c: handoffs_dir(hooks, c) for c in cwds)]
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        list(pool.map(ahead, looks))
 
 
 def unit_read(key: str) -> dict | None:
@@ -2529,7 +2600,7 @@ STATES: dict[str, tuple] = {}
 
 def unit_inputs(key: str, live: dict[str, dict], memo: dict) -> tuple:
     """Everything unit_view reads a unit from, as cheaply as a change shows: a stamp for each file, and the value of
-    what the units share (the registry, the trackers, the agent repos' refs). It may hold more than unit_view reads,
+    what the units share (the registry, the trackers, the tickets the session committed on). It may hold more than unit_view reads,
     which costs a build too many, but never less, which would keep a view gone stale."""
     at, data, plan = unit_plan(key)
     if data is None:
@@ -2537,13 +2608,23 @@ def unit_inputs(key: str, live: dict[str, dict], memo: dict) -> tuple:
     session, roots, files, dirs = plan
     reader = page_reader(memo)
     return (at,
-            tuple((root, is_dir(root), getattr(tracker_of(agent, memo), "signature", None),
-                   session and refs_of(agent, memo)[0], is_file(board)) for root, agent, board in roots),
+            tuple((root, is_dir(root), tracker_reads(tracker_of(agent, memo), session and session_tickets(agent, session, memo), root, data),
+                   is_file(board)) for root, agent, board in roots),
             tuple((stamp_once(f, memo), watched(record)) for f, record in files),
             tuple(page_dir_inputs(*d, memo) for d in dirs),
             live.get(session) if session else None,
             session and transcript_inputs(session, memo),
             reader and reader.__file__)
+
+
+def tracker_reads(tracker: Tracker | None, committed: list[str] | None, root: str, data: dict) -> tuple | None:
+    """What a unit's view reads of a tracker: where it is, and of each ticket the unit may show or be retired by (its
+    session committed on it, a page of it sits under it, its tree was it), the ticket and its tree. A ticket changed
+    elsewhere in the tracker builds no unit again."""
+    if tracker is None:
+        return None
+    slugs = {*(committed or ()), *data.get("roots", {}).values(), *(m["ticket"] for m in data["members"] if m.get("tracker") == root and m.get("ticket"))}
+    return str(tracker.root), committed, tuple((s, tracker.tickets.get(s), s in tracker.tickets and tracker.tree(s)) for s in sorted(slugs))
 
 
 def unit_plan(key: str) -> tuple:
@@ -3414,17 +3495,10 @@ REQUESTS = {
 """What a click types into a session with no fresh handoff, by what the box offered. The request is itself a prompt,
 so a handoff is fresh again only once a commit after it touches the file."""
 handing_off = threading.Lock()  # one at a time: a second click would type a second /clear into the new session
-HANDOFFS: dict[tuple[str, str], tuple[Path | None, tuple]] = {}
-"""The handoffs directory of a session's working directory, by the hook module that found it and that directory. A
-working directory's agent repo does not move; one in none is looked for again once one may have appeared
-(agent_marks)."""
-COMMITS: dict[Path, tuple[tuple, float | None]] = {}
-"""When a handoff was last committed, None where it is not committed or is edited since, by its path, with the stat of
-it and of its repo's index then."""
-PANES_HELD: dict[tuple, tuple[bool, float, float]] = {}
-"""Whether a session's registry entry runs in the tmux pane it names, by that entry's pane and process, with when tmux
-was last asked and how long until it is asked again: never, once it does, a pane holding its process for the
-process's life; twice as long each time while it does not, from PACE to ten minutes."""
+PANES_HELD: dict[tuple, tuple[int, float, float]] = {}
+"""How often tmux was asked whether a session's registry entry runs in the tmux pane it names, by that entry's pane and
+process, with when it was last asked and how long until it is asked again: never, once it does, a pane holding its
+process for the process's life; twice as long each time while it does not, from PACE to ten minutes."""
 
 
 def handoff_offer(entry: dict | None, memo: dict) -> dict | None:
@@ -3437,7 +3511,7 @@ def handoff_offer(entry: dict | None, memo: dict) -> dict | None:
     try:
         offer = handoff_state(entry, memo)
         return offer if offer and pane_held(entry) else None
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError:
         return None
 
 
@@ -3452,6 +3526,8 @@ def handoff_state(entry: dict, memo: dict) -> dict | None:
         return None
     session = str(entry["sessionId"])
     handoffs, read = handoffs_dir(hooks, str(entry["cwd"])), transcript_read(session, memo)
+    if handoffs is NONE_YET:  # the box offers nothing until it is looked for
+        return None
     if not handoffs and not read["handoffs"]:
         return None
     try:
@@ -3464,23 +3540,28 @@ def handoff_state(entry: dict, memo: dict) -> dict | None:
     if not newest:
         return {"offer": "write"}
     at, prompted = committed_at(newest), read["prompted"]
+    if at is NONE_YET:
+        return None
     if at is None:
         return {"offer": "update", "path": str(newest), "url": page_of_path(newest).url, "at": at}
     return {"offer": "hand-off", "path": str(newest), "url": page_of_path(newest).url, "at": at,
             "behind": prompted is not None and prompted >= at}
 
 
-def handoffs_dir(hooks, cwd: str) -> Path | None:
-    key = (hooks.__file__, cwd)
-    hit = HANDOFFS.get(key)
-    if hit and (hit[0] or hit[1] == agent_marks(cwd)):
-        return hit[0]
+def handoffs_dir(hooks, cwd: str):
+    """The handoffs directory of a session's working directory, as the hook module last found it (`tracker root`),
+    NONE_YET before it has. A working directory's agent repo does not move; one in none is looked for again once one
+    may have appeared (agent_marks)."""
+    key = ("handoffs", hooks.__file__, cwd)
+    held = BEHIND.peek(key)
+    return BEHIND.get(key, held[0] if held and held[1] else agent_marks(cwd), lambda: found_handoffs(hooks, cwd), NONE_YET)
+
+
+def found_handoffs(hooks, cwd: str) -> Path | None:
     try:
-        found = hooks.handoffs_of(Path(cwd))
+        return hooks.handoffs_of(Path(cwd))
     except OSError:  # the working directory is gone
-        found = None
-    HANDOFFS[key] = found, () if found else agent_marks(cwd)
-    return found
+        return None
 
 
 def agent_marks(cwd: str) -> tuple:
@@ -3489,10 +3570,10 @@ def agent_marks(cwd: str) -> tuple:
     return tuple(stamp(d / name) for d in (Path(cwd), *Path(cwd).parents) for name in (".git", "agent/tickets"))
 
 
-def committed_at(handoff: Path) -> float | None:
-    """When the handoff was last committed in its agent repo; None where it never was, or is edited since, which
-    `pickup.py` refuses. Asked of git again only once the file or the repo's index has changed, so a handoff left
-    standing costs the rail's reads no git."""
+def committed_at(handoff: Path):
+    """When the handoff was last committed in its agent repo, as git last said (BEHIND), NONE_YET before it has; None
+    where it never was, or is edited since, which `pickup.py` refuses. Asked of git again only once the file or the
+    repo's index has changed, so a handoff left standing costs the rail's reads no git."""
     agent = handoff.parent.parent
     looked(handoff)
     looked(agent / ".git" / "index")
@@ -3500,26 +3581,32 @@ def committed_at(handoff: Path) -> float | None:
         key = tuple((s.st_mtime_ns, s.st_size) for s in (handoff.stat(), (agent / ".git" / "index").stat()))
     except OSError:  # no index of its own to watch (a worktree's agent repo): asked every time
         key = None
-    if key and (hit := COMMITS.get(handoff)) and hit[0] == key:
-        return hit[1]
-    name = f"handoffs/{handoff.name}"
+    return BEHIND.get(("committed", handoff), key, lambda: asked_committed(agent, f"handoffs/{handoff.name}"), NONE_YET)
+
+
+def asked_committed(agent: Path, name: str) -> float | None:
     when = git(agent, "log", "-1", "--format=%ct", "--", name).strip()
-    at = float(when) if when.isdigit() and not git(agent, "status", "--porcelain", "--", name).strip() else None
-    if key:
-        COMMITS[handoff] = key, at
-    return at
+    return float(when) if when.isdigit() and not git(agent, "status", "--porcelain", "--", name).strip() else None
 
 
 def pane_held(entry: dict) -> bool:
     """The session runs in the pane its registry entry names, as `pane_in` checks it, which a click checks again: the
     rail's reads ask tmux as PANES_HELD says."""
     key = (entry.get("tmux"), entry.get("pid"), entry.get("procStart"))
-    held, at, wait = PANES_HELD.get(key, (False, -math.inf, 0.0))
-    if not held and time.time() >= at + wait:
-        held, at, wait = PANES_HELD[key] = bool(pane_in(entry)[0]), time.time(), min(max(2 * wait, PACE), 600.0)
+    asks, at, wait = PANES_HELD.get(key, (0, -math.inf, 0.0))
+    if not ((held := BEHIND.peek(("pane", key))) and held[1]) and time.time() >= at + wait:
+        asks, at, wait = PANES_HELD[key] = asks + 1, time.time(), min(max(2 * wait, PACE), 600.0)
+    held = BEHIND.get(("pane", key), asks, lambda: in_its_pane(entry), False)
     if not held:
         looked_until(at + wait)
     return held
+
+
+def in_its_pane(entry: dict) -> bool:
+    try:
+        return bool(pane_in(entry)[0])
+    except (OSError, subprocess.TimeoutExpired):  # no tmux on PATH, or a server that does not answer
+        return False
 
 
 def hand_off(body: dict) -> tuple[int, dict]:
@@ -4585,7 +4672,7 @@ def code_ranges(tracker: Tracker, ticket: str) -> list[str]:
 
 def render_diff(tracker_root: Path, ticket: str) -> tuple[Path | None, int, str]:
     """The page of a ticket's recorded code ranges, rendered on first use; else None, the status to answer, and why."""
-    tracker = tracker_at(tracker_root.parent)
+    tracker = tracker_at(tracker_root.parent, wait=True)
     ranges = code_ranges(tracker, ticket) if tracker else []
     if not ranges:
         return None, 404, "no code range recorded for this ticket"
@@ -5772,8 +5859,10 @@ class Watch:
                 return self.off(f"pidfd: {e}")
 
     def drain(self) -> None:
-        """Take the kernel's notices, the processes that exited and what went stale by the clock: who read what they
-        name is read again, and every reader once a notice was lost (IN_Q_OVERFLOW)."""
+        """Take the kernel's notices, the processes that exited, what went stale by the clock and the answers of child
+        processes that came in changed (BEHIND): who read what they name is read again, and every reader once a notice
+        was lost (IN_Q_OVERFLOW)."""
+        self.dirty |= {("behind", key) for key in BEHIND.take()}
         for wd, mask, name in self.notices.read() if self.on else ():
             self.whole |= bool(mask & IN_Q_OVERFLOW)
             if mask & IN_Q_OVERFLOW:
@@ -5829,12 +5918,13 @@ class Watch:
         return max(self.since + SETTLE, self.last + PACE)
 
     def wait(self, timeout: float) -> bool:
-        """Wait at most `timeout` seconds for the kernel's notices; True where some are waiting. poll(), since
-        select() refuses a descriptor past 1023."""
+        """Wait at most `timeout` seconds for the kernel's notices, or an answer of a child process (BEHIND); True where
+        some are waiting. poll(), since select() refuses a descriptor past 1023."""
         notices, waiting = self.notices, select.poll()
         if notices is None:  # a read turned the watch off meanwhile
             return False
         waiting.register(notices.fd, select.POLLIN)
+        waiting.register(BEHIND.wake, select.POLLIN)
         return bool(waiting.poll(math.ceil(timeout * 1000)))
 
 WATCH = Watch()
