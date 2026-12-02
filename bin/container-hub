@@ -741,6 +741,12 @@ def is_file(path: Path | str) -> bool:
 
 NONE_YET = object()
 """What Behind.get gives for an answer it has none of yet, where the caller gives no default."""
+ASKS_AT_ONCE = 8
+"""Child processes Behind runs at once: a hub's first read asks for every agent repo's tracker and log, and every
+running session's handoffs and pane, together."""
+ASK_WAIT = 120.0
+"""Seconds a child process Behind runs has to answer, before its key's answer counts as failed rather than stale for
+good: git's log of a repo of tens of thousands of commits takes a few."""
 
 
 class Refused(Exception):
@@ -764,6 +770,7 @@ class Behind:
         self.changed: set = set()  # keys whose answer came in changed since the disk watch last took them
         self.asked: set = set()  # keys got since the last prune
         self.wake = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)  # readable once `changed` holds a key
+        self.slots = threading.BoundedSemaphore(ASKS_AT_ONCE)
         self.waits = False
         """Each get waits on its answer, as an action does: set by a test's world, whose checks read right after a
         write."""
@@ -799,7 +806,8 @@ class Behind:
         threading.Thread(target=self.run, args=(key, stamp, ask), daemon=True).start()
 
     def run(self, key, stamp, ask) -> None:
-        self.answer(key, stamp, ask)
+        with self.slots:
+            self.answer(key, stamp, ask)
         with self.lock:
             del self.asking[key]
             if (queued := self.next.pop(key, None)) and (queued[0] != stamp or stamp is None):
@@ -874,7 +882,7 @@ def tracker_at(agent: Path | None, wait: bool = False) -> Tracker | None:
 
 
 def read_tracker(agent: Path, command: str) -> Tracker:
-    run = subprocess.run([command, "data"], cwd=agent.parent, capture_output=True, text=True, check=False)
+    run = subprocess.run([command, "data"], cwd=agent.parent, capture_output=True, text=True, check=False, timeout=ASK_WAIT)
     if run.returncode != 0:
         raise Refused(f"tracker data in {agent.parent} failed: {run.stderr.strip()[:300]}")
     data = json.loads(run.stdout)
@@ -893,8 +901,8 @@ def tracker_of(agent: Path, memo: dict) -> Tracker | None:
 TICKET_PATH = re.compile(r"(?:tickets/([^/]+)\.md|(?:show|prototypes)/([^/]+)/.*|diffviews/([^/]+)\.html)$")
 
 
-def git(cwd: Path, *args: str) -> str:
-    run = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=False)
+def git(cwd: Path, *args: str, timeout: float | None = None) -> str:
+    run = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=False, timeout=timeout)
     return run.stdout if run.returncode == 0 else ""
 
 
@@ -906,13 +914,13 @@ def session_log(agent: Path, memo: dict, wait: bool = False) -> tuple[str, dict[
 
 
 def read_log(agent: Path) -> tuple[str, dict[str, list[str]]]:
-    refs = git(agent, "for-each-ref", "--format=%(objectname)")
+    refs = git(agent, "for-each-ref", "--format=%(objectname)", timeout=ASK_WAIT)
     if not refs:
         return "", {}
     if (held := BEHIND.peek(("log", agent))) and held[1][0] == refs:  # a repo whose refs no stamp tells of
         return held[1]
     by: dict[str, list[tuple[int, str]]] = {}
-    out = git(agent, "log", "--all", "--format=%x1e%ct%x1f%(trailers:key=Session,valueonly,separator=%x20)", "--name-only")
+    out = git(agent, "log", "--all", "--format=%x1e%ct%x1f%(trailers:key=Session,valueonly,separator=%x20)", "--name-only", timeout=ASK_WAIT)
     for record in out.split("\x1e")[1:]:
         head, _, names = record.partition("\n")
         when, _, sids = head.partition("\x1f")
@@ -3599,8 +3607,8 @@ def committed_at(handoff: Path):
 
 
 def asked_committed(agent: Path, name: str) -> float | None:
-    when = git(agent, "log", "-1", "--format=%ct", "--", name).strip()
-    return float(when) if when.isdigit() and not git(agent, "status", "--porcelain", "--", name).strip() else None
+    when = git(agent, "log", "-1", "--format=%ct", "--", name, timeout=ASK_WAIT).strip()
+    return float(when) if when.isdigit() and not git(agent, "status", "--porcelain", "--", name, timeout=ASK_WAIT).strip() else None
 
 
 def pane_held(entry: dict) -> bool:
@@ -4948,19 +4956,31 @@ def remember(host: str, path: str, body: bytes) -> None:
                 KEPT_READS_WRITTEN[host] = now
             except OSError as e:
                 print(f"keeping what {host} answered: {e}", file=sys.stderr, flush=True)
-    if unread:  # a unit no tab has read yet still has its details while the peer sleeps
-        threading.Thread(target=read_units, args=(host, unread), daemon=True).start()
+    with relay_lock:  # a unit no tab has read yet still has its details while the peer sleeps
+        if not unread or host in READING_UNITS:
+            return
+        READING_UNITS.add(host)
+    threading.Thread(target=read_units, args=(host, unread), daemon=True).start()
+
+
+READING_UNITS: set[str] = set()
+"""The peers whose unread units read_units reads now: one thread a peer, or a peer slow to answer is asked for the
+same units again at every read of its index, each ask waiting out READ_WAIT."""
 
 
 def read_units(host: str, paths: list[str]) -> None:
     """The peer's units read once, as the hub tab would read them, for the relay to keep."""
-    for path in paths:
-        try:
-            status, _, body = peer_request(host, "GET", urllib.parse.quote(path), {}, None, READ_WAIT)
-        except (OSError, http.client.HTTPException):
-            return
-        if status == 200:
-            remember(host, path, body)
+    try:
+        for path in paths:
+            try:
+                status, _, body = peer_request(host, "GET", urllib.parse.quote(path), {}, None, READ_WAIT)
+            except (OSError, http.client.HTTPException):
+                return
+            if status == 200:
+                remember(host, path, body)
+    finally:
+        with relay_lock:
+            READING_UNITS.discard(host)
 
 
 def kept_read(path: str) -> bool:
