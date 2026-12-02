@@ -224,7 +224,8 @@ under --state, and reads a unit's details itself where no tab has. Where the pee
 answered from what it kept, marked "unreachable", so the tab shows the peer's units as they were last read and not
 as ended; anything else is refused, saying so. A peer that takes the request and says nothing for as long as the
 relay waits, though it answered within the last SILENT_STREAM seconds, is slow, which the mark says, and the tab with
-it; one silent for longer, or whose socket refuses or closes, is gone. The peer's
+it, and is waited on longer until it answers in time again; one silent for longer, or whose socket refuses or closes,
+is gone. The peer's
 event stream then sends one event, {"type": "unreachable", "slow"}, and ends, for the tab to open again in a few
 seconds; a stream that reaches the peer starts with {"type": "reached"}.
 
@@ -4875,6 +4876,8 @@ READ_WAIT = 5.0
 """Seconds a peer has to answer a read before it counts as unreachable: slow where it was heard within SILENT_STREAM,
 gone otherwise, as a peer asleep behind a forward that does not know it yet is. One whose forward is down refuses at
 once."""
+SLOW_READ_WAIT = 15.0
+"""Seconds a slow peer has to answer a read, until it answers one within READ_WAIT again (SLOW_PEERS)."""
 FORK_ASKS, FORK_GAP = 3, 2.0
 """How often a fork asks whether the peer answers, and the seconds between: a hub's restart takes its unit's RestartSec
 and uv's start (nix/home/container-hub.nix)."""
@@ -4885,6 +4888,9 @@ SILENT_STREAM = 45.0
 """Seconds of silence after which a peer's event stream counts as gone: a hub sends a keepalive every 15."""
 PEER_HEARD: dict[str, float] = {}
 """When each peer last answered anything, its event stream included, by time.monotonic()."""
+SLOW_PEERS: set[str] = set()
+"""The peers whose last request timed out while they were slow, and that have not answered one within READ_WAIT
+since."""
 LAST_READS: dict[str, dict[str, dict]] = {}
 """What each peer last answered to a read of its rail's index (/api/hub) or of one of its units (/api/u/<key>), by
 host and path, as {"at", "body"}: what the hub tab shows of the peer while it does not answer. Kept in
@@ -4911,14 +4917,38 @@ class PeerConnection(http.client.HTTPConnection):
 def peer_request(host: str, method: str, target: str, headers: dict[str, str], body: bytes | None,
                  timeout: float) -> tuple[int, http.client.HTTPMessage, bytes]:
     """The peer's answer, whole. Raises OSError or HTTPException where it does not answer."""
-    conn = PeerConnection(PEERS[host], timeout)
+    conn, asked_at = PeerConnection(PEERS[host], timeout), time.monotonic()
     try:
-        conn.request(method, target, body=body, headers=headers)
-        answer = conn.getresponse()
-        PEER_HEARD[host] = time.monotonic()
+        try:
+            conn.request(method, target, body=body, headers=headers)
+            answer = conn.getresponse()
+        except (OSError, http.client.HTTPException) as e:
+            heard(host, asked_at, e)
+            raise
+        heard(host, asked_at)
         return answer.status, answer.headers, answer.read()
     finally:
         conn.close()
+
+
+def heard(host: str, asked_at: float, failed: Exception | None = None) -> bool:
+    """Note how the peer met a request sent at `asked_at`, by time.monotonic(): with an answer, or `failed`. Whether
+    it is slow now."""
+    now = time.monotonic()
+    if failed is None:
+        PEER_HEARD[host] = now
+        if now - asked_at <= READ_WAIT:
+            SLOW_PEERS.discard(host)
+    elif slow(host, failed):
+        SLOW_PEERS.add(host)
+    else:
+        SLOW_PEERS.discard(host)
+    return host in SLOW_PEERS
+
+
+def read_wait(host: str) -> float:
+    """Seconds the peer has to answer a read."""
+    return SLOW_READ_WAIT if host in SLOW_PEERS else READ_WAIT
 
 
 def slow(host: str, failed: Exception) -> bool:
@@ -4941,7 +4971,7 @@ def peer_answers(host: str) -> bool:
         if ask:
             time.sleep(FORK_GAP)
         try:
-            peer_request(host, "GET", "/.health", {}, None, READ_WAIT)
+            peer_request(host, "GET", "/.health", {}, None, read_wait(host))
             return True
         except (ConnectionRefusedError, FileNotFoundError):
             return False
@@ -4953,7 +4983,7 @@ def peer_answers(host: str) -> bool:
 def peer_token(host: str, again: bool = False) -> str:
     """The peer's token, asked of it as a local tool asks for the hub tab, which is what this hub is to it."""
     if again or host not in PEER_TOKENS:
-        status, _, body = peer_request(host, "GET", "/api/token", {}, None, READ_WAIT)
+        status, _, body = peer_request(host, "GET", "/api/token", {}, None, read_wait(host))
         if status != 200:
             raise http.client.HTTPException(f"its hub would not give its token ({status})")
         PEER_TOKENS[host] = json.loads(body)["token"]
@@ -5009,7 +5039,7 @@ def remember(host: str, path: str, body: bytes) -> None:
 
 READING_UNITS: set[str] = set()
 """The peers whose unread units read_units reads now: one thread a peer, or a peer slow to answer is asked for the
-same units again at every read of its index, each ask waiting out READ_WAIT."""
+same units again at every read of its index, each ask waiting out its read_wait."""
 
 
 def read_units(host: str, paths: list[str]) -> None:
@@ -5017,7 +5047,7 @@ def read_units(host: str, paths: list[str]) -> None:
     try:
         for path in paths:
             try:
-                status, _, body = peer_request(host, "GET", urllib.parse.quote(path), {}, None, READ_WAIT)
+                status, _, body = peer_request(host, "GET", urllib.parse.quote(path), {}, None, read_wait(host))
             except (OSError, http.client.HTTPException):
                 return
             if status == 200:
@@ -5389,7 +5419,7 @@ class Handler(BaseHTTPRequestHandler):
         headers["Accept-Encoding"] = "gzip"  # compressed from the peer too, held here decompressed, for send() to compress again
         target = path + (f"?{parts.query}" if parts.query else "")
         tokened = method == "POST" and asked in TOKENED
-        wait = READ_WAIT if kept_read(asked) or asked == "/api/sessions" else LONG_WAIT
+        wait = read_wait(host) if kept_read(asked) or asked == "/api/sessions" else LONG_WAIT
         try:
             for again in (False, True):
                 if tokened:
@@ -5458,9 +5488,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        peer, wait, asked_at = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM), read_wait(host), time.monotonic()
         try:
-            peer.settimeout(READ_WAIT)
+            peer.settimeout(wait)
             try:
                 peer.connect(str(PEERS[host]))
                 peer.sendall(f"GET {path} HTTP/1.0\r\nHost: hub\r\n".encode() + b"".join(f"{k}: {v}\r\n".encode() for k, v in headers.items())
@@ -5474,13 +5504,14 @@ class Handler(BaseHTTPRequestHandler):
                 if head.split(b" ", 2)[1:2] != [b"200"]:
                     raise ConnectionError(head.split(b"\r\n", 1)[0].decode(errors="replace"))
             except (OSError, IndexError) as e:
-                is_slow = slow(host, e)
-                why = f"{silent(host, is_slow)}: " + (f"nothing within {READ_WAIT:g} s" if isinstance(e, TimeoutError) else str(e))
+                is_slow = heard(host, asked_at, e)
+                why = f"{silent(host, is_slow)}: " + (f"nothing within {wait:g} s" if isinstance(e, TimeoutError) else str(e))
                 self.wfile.write(f"retry: 5000\ndata: {json.dumps({'type': 'unreachable', 'why': why, 'slow': is_slow})}\n\n".encode())
                 return
+            heard(host, asked_at)
             self.wfile.write(b'data: {"type": "reached"}\n\n' + rest)
             self.wfile.flush()
-            heard = PEER_HEARD[host] = time.monotonic()
+            last = PEER_HEARD[host]
             while not RESTARTING.is_set():
                 ready = select.select([peer, self.connection], [], [], 1)[0]
                 if self.connection in ready and self.peer_gone():
@@ -5490,8 +5521,8 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     self.wfile.write(got)
                     self.wfile.flush()
-                    heard = PEER_HEARD[host] = time.monotonic()
-                elif time.monotonic() - heard > SILENT_STREAM:  # a peer gone to sleep behind a forward that holds
+                    last = PEER_HEARD[host] = time.monotonic()
+                elif time.monotonic() - last > SILENT_STREAM:  # a peer gone to sleep behind a forward that holds
                     return
         except OSError:
             pass  # the hub tab went
