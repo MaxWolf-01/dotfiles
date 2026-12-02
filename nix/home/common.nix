@@ -425,6 +425,7 @@
     # sops encrypts every secret to the YubiKeys' age recipients too, which needs
     # the plugin wherever a secret is written; decrypting with a key needs pcscd.
     age-plugin-yubikey
+    antigravity-cli # agy
     ast-grep
     cargo
     csvlens
