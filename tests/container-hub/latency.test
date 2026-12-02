@@ -1,0 +1,210 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: fast
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["tyro", "pyyaml", "markdown-it-py[linkify]"]  # the hub's own, whose module this loads
+# ///
+"""Check that no read of the hub waits on a child process, and what it serves while one runs: the last answer, caught
+up once the commits stop, and the last good one while a ticket file is malformed. Run it directly; no framework.
+
+The hub's module is loaded in this process (fakes.World), its reads not waiting on what they ask (BEHIND.waits off), as
+the hub runs them. `git` and `tracker` reach it through stubs on PATH that wait at a gate while the test holds it,
+so a read that waits on either waits until the deadline the test gives it, and fails there. The disk watch runs as
+watch.test steps it, for a hub tab that listens.
+"""
+
+import fcntl
+import os
+import queue
+import shutil
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import fakes  # noqa: E402  (the hub's module in this process, and the world it reads)
+from check import check, finish  # noqa: E402
+
+READER = "aaaaaaaa-0000-4000-8000-000000000001"  # an orchestrator with a page open, its process this one
+TRIAGE = "bbbbbbbb-0000-4000-8000-000000000002"  # a session committing in the same agent repo
+DEADLINE = 30.0  # seconds a read has before it counts as waiting on the gate, which only the test opens
+
+hub_said = (fakes.RUN / "module.log").open("w")
+sys.stderr = hub_said  # what the hub prints, as its journal would hold it
+
+
+def said() -> str:
+    hub_said.flush()
+    return (fakes.RUN / "module.log").read_text()
+
+
+class Gate:
+    """`git` and `tracker` on PATH as stubs that note each call, then wait for the gate before running the real one:
+    shut while the test holds its lock. git's next log of every branch fails once the test says so."""
+
+    def __init__(self, scratch: Path, tracker: str):
+        self.dir, self.lock, self.log = scratch / "gate", scratch / "gate.lock", scratch / "gate.calls"
+        self.failing = scratch / "gate.fail"
+        self.dir.mkdir()
+        self.lock.touch()
+        for name, real in (("git", shutil.which("git")), ("tracker", tracker)):
+            stub = self.dir / name
+            stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"{name} $*\" >> {self.log}\n"
+                            f"if [ \"$3 $4\" = 'log --all' ] && rm {self.failing} 2>/dev/null; then exit 128; fi\n"
+                            f"flock -s {self.lock} true\nexec {real} \"$@\"\n")
+            stub.chmod(0o755)
+        self.held = None
+
+    def __enter__(self) -> "Gate":
+        self.held = self.lock.open()
+        fcntl.flock(self.held, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.held.close()
+
+    def calls(self) -> tuple[int, int]:
+        """How often the tracker and git's log of the refs were asked for since the last time this was asked."""
+        lines = self.log.read_text().splitlines() if self.log.exists() else []
+        self.log.unlink(missing_ok=True)
+        return sum("tracker data" in line for line in lines), sum("for-each-ref" in line for line in lines)
+
+
+def answered(read):
+    """What read() returns, or "waited" where it has not by the deadline: a read that waits on the gate."""
+    got = []
+    reader = threading.Thread(target=lambda: got.append(read()), daemon=True)
+    reader.start()
+    reader.join(DEADLINE)
+    return got[0] if got else "waited"
+
+
+def shown(view) -> tuple:
+    """A unit's tree and its tickets' statuses, as the rail shows them."""
+    return "waited" if view == "waited" else (view["tree"], {t["slug"]: t["status"] for t in view["tickets"]})
+
+
+try:
+    w = fakes.World()
+    hub = w.hub
+    hub.BEHIND.waits = False
+    hub.PACE, hub.SETTLE = 0.05, 0.01
+    alpha = w.repo("alpha", [("map-columns", None, READER), ("csv-import", None, TRIAGE)])
+    agent = alpha / "agent"
+    w.opened(fakes.page(agent / "show/map-columns/index.html"), READER)
+    w.registered(READER)
+    gate = Gate(Path(tempfile.mkdtemp(dir=fakes.RUN)), hub.tracker_command())
+    os.environ["PATH"] = f"{gate.dir}:{os.environ['PATH']}"  # the hub's children; the world's own git is the real one
+    assert hub.WATCH.start()
+    tab = queue.Queue()
+    hub.seen_by[tab] = hub.view_digest()
+    hub.join(tab)
+
+    def told() -> list[dict]:
+        """What the tab is told over the watch's next waits, until it is told anything."""
+        for _ in range(200):
+            hub.watch_step(longest=0.05)
+            if not tab.empty():
+                return [tab.get() for _ in range(tab.qsize())]
+        return []
+
+    # --- P1: a read serves what it has while git and the tracker run
+
+    hub.BEHIND.settled()
+    told()
+    check("the unit as the hub reads it once git and the tracker have answered", ("map-columns", {"map-columns": "open"}),
+          shown(w.view(READER)))
+    gate.calls()
+    with gate:
+        for n, status in enumerate(("claimed", "review", "claimed", "review", "done")):
+            w.committed(agent, "csv-import", TRIAGE, status)  # a triage committing in the unit's agent repo
+            w.committed(agent, "map-columns", READER, status)
+            rail = answered(w.rail)
+            unit = answered(lambda: hub.unit_read(READER))
+            round_ = answered(lambda: hub.watch_step(longest=0.05))  # the disk watch's own read, for the listening tab
+            if "waited" in (rail, unit, round_):
+                break
+        check("while an agent repo takes commit after commit and git and the tracker are held, the rail, a unit and the "
+              "disk watch's round each answer, with what the tracker last said", (5, {"map-columns": "open"}, {"map-columns": "open"}, False),
+              (n + 1, rail if rail == "waited" else shown(next(u for u in rail if u["unit"] == READER))[1], shown(unit)[1], round_))
+        check("...the tracker and git asked once each meanwhile, the newest change waiting its turn", (1, 1), gate.calls())
+
+    # --- P2: caught up within one ask once the commits stop, and the tab told without a change on disk
+
+    hub.BEHIND.settled()
+    check("the gate opened, the hub asks the tracker and git once more, for the newest change", (1, 1), gate.calls())
+    check("...and the listening tab is told of the unit, with nothing more written", True,
+          any(e.get("units") and READER in e["units"] for e in told()))
+    check("...which reads as the last commit left it", ("map-columns", {"map-columns": "done"}), shown(w.view(READER)))
+    for slug, parent in (("imports", None), ("map-columns", "imports"), ("data", None), ("imports", "data"),
+                         ("archive", None), ("imports", "archive")):
+        w.committed(agent, slug, TRIAGE, "done" if slug == "map-columns" else "open", parent)  # another session regroups
+        w.view(READER)
+        hub.BEHIND.settled()
+        told()
+    check("...and on the tree another session's commits put its ticket under, a parent of its parent's included",
+          ("archive", {"map-columns": "done"}), shown(w.view(READER)))
+
+    # --- P3: one malformed ticket file costs the tracker's freshness, not its tickets
+
+    (agent / "tickets/broken.md").write_text("no frontmatter, no heading\n")
+    w.committed(agent, "map-columns", READER, "review", parent="imports")
+    w.view(READER)
+    hub.BEHIND.settled()
+    told()
+    check("with a malformed ticket beside it, the unit keeps its tree and its ticket as the tracker last read them",
+          ("archive", {"map-columns": "done"}), shown(w.view(READER)))
+    check("...and the hub says once why the tracker refuses", 1, said().count(f"tracker data in {alpha} failed"))
+    gate.calls()
+    hub.unit_read(READER)
+    hub.BEHIND.settled()
+    check("...without asking it again until a ticket file changes", 0, gate.calls()[0])
+    w.clock.tick(hub.RETRY_FIRST)
+    hub.unit_read(READER)
+    hub.BEHIND.settled()
+    check("...or its retry comes, which asks it once more and says nothing new", (1, 1),
+          (gate.calls()[0], said().count(f"tracker data in {alpha} failed")))
+    (agent / "tickets/broken.md").unlink()
+    w.view(READER)
+    hub.BEHIND.settled()
+    told()
+    check("the ticket mended, the tracker reads again, and the unit shows the change it held back",
+          ("archive", {"map-columns": "review"}), shown(w.view(READER)))
+
+    # --- P2: a log of the sessions' commits git fails to give is asked again, not taken for an empty one
+
+    w.committed(agent, "csv-import", READER, "review")  # the session's last commit is on another tree now
+    w.view(READER)
+    hub.BEHIND.settled()
+    told()
+    check("the unit reads on the tree its session committed on last", ("csv-import", {"csv-import": "review", "map-columns": "review"}), shown(w.view(READER)))
+    gate.failing.touch()
+    w.committed(agent, "data", TRIAGE, "claimed")
+    w.view(READER)
+    hub.BEHIND.settled()
+    told()
+    check("with git failing to give the log, the unit keeps the tree its session committed on, as git last gave it",
+          "csv-import", shown(w.view(READER))[0])
+    gate.calls()
+    w.clock.tick(hub.RETRY_FIRST)
+    w.view(READER)
+    hub.BEHIND.settled()
+    check("...and asks git again once its retry comes", 1, gate.calls()[1])
+
+    # --- a hub with no answer yet serves the unit without one
+
+    with gate:
+        restarted = fakes.load(w.clock, hub.STATE)
+        restarted.BEHIND.waits = False
+        first = answered(lambda: next((u for u in restarted.hub_view()["units"] if u["unit"] == READER), None))
+        check("a hub started while git and the tracker are held answers its first read, the unit there without its tree "
+              "or tickets until they answer", (None, {}), shown(first))
+    restarted.BEHIND.settled()
+    check("...and with them once they have", ("csv-import", {"csv-import": "review", "map-columns": "review"}),
+          shown(next(u for u in restarted.hub_view()["units"] if u["unit"] == READER)))
+finally:
+    hub.WATCH.off("the test is done with it")
+
+finish()
