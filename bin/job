@@ -8,6 +8,7 @@
 # command line and loops forever. `job wait` is that predicate, written once.
 #
 # Usage: job run  <name> [--cwd DIR] [--awake] [--tty] -- <command> [args...]
+#        job call <name> [--within SECS] -- <command> [args...]
 #        job wait <name> [wait-flags]
 #        job wait --status FILE --log FILE [--pid PID] [wait-flags]
 #        job probe
@@ -43,6 +44,15 @@
 #          max, naming it and its command, with a button that switches his
 #          tmux client to its session (`notify`, where it is on PATH and a
 #          notification service answers).
+#   call   starts <command> as `run` does and waits up to --within SECS
+#          (default 30) for it to end. A command that ends in time reads as
+#          if it had run in place: `call` prints its whole log, unredacted,
+#          forgets the job and exits with the command's own code. One still
+#          running is left running: `call` prints its log so far, then a last
+#          line `job <name> is still running after <SECS>s: ...`, and exits 0;
+#          `job probe` lists it as running. A call that is interrupted
+#          (INT, TERM, HUP) inside the window stops the job and exits 130; one
+#          whose runner dies there without a status line exits 4.
 #   wait   blocks until the job ends, or until one of the flags below says to
 #          stop waiting. Nothing here ever touches the job: a wait that ends
 #          is a wait that ended, and killing is `job stop` or `job rm`. It
@@ -112,6 +122,7 @@ state_root=${JOB_STATE_DIR:-$HOME/.local/state/jobs}
 
 die() { echo "job: $1" >&2; exit 64; }
 now() { date +%s; }
+usecs() { echo "${EPOCHREALTIME//[.,]/}"; }
 iso() { date -Iseconds; }
 
 # One place derives everything a name implies, so `wait` and `stop` cannot
@@ -165,6 +176,65 @@ cmd_run() {
         esac
     done
     [ $# -ge 1 ] || die "run needs a command after --"
+    start "$@"
+    # A command that dies at once, as a server on a taken port does, is a
+    # failed start, not a started job: the caller would otherwise go on to
+    # measure whatever already holds the port.
+    for _ in $(seq 10); do
+        [ -f "$status" ] && break
+        sleep 0.1
+    done
+    if [ -f "$status" ]; then
+        if [ "$(exit_of "$status")" != 0 ]; then
+            echo "job: $name failed at once  $(cat "$status")" >&2
+            echo "-- log, last line: $(tail -n 1 "$log" | redact)" >&2
+            exit 1
+        fi
+        echo "done $name  $(cat "$status")"
+        return
+    fi
+    echo "started $name  pid=$(metaval pid "$meta")  (tmux attach -t $session)"
+}
+
+cmd_call() {
+    [ $# -ge 1 ] || die "call needs a name"
+    paths "$1"; shift
+    cwd=$PWD awake=0 tty=0 within=30
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --within)    within=${2:-}; shift 2 || die "--within needs seconds" ;;
+            --)          shift; break ;;
+            *)           die "call: unexpected argument '$1' (the command goes after --)" ;;
+        esac
+    done
+    [[ $within =~ ^[0-9]+$ ]] || die "--within takes whole seconds, not '$within'"
+    [ $# -ge 1 ] || die "call needs a command after --"
+    start "$@"
+    pid=$(metaval pid "$meta")
+    # Interrupting the call stops the command, as interrupting it run in place would.
+    trap '( cmd_stop "$name" ) >/dev/null 2>&1; exit 130' INT TERM HUP
+    ends=$(( $(usecs) + within * 1000000 ))
+    while [ ! -f "$status" ] && [ "$(usecs)" -lt "$ends" ]; do
+        if [ "$(job_state "$status" "$pid")" = gone ]; then
+            cat "$log"
+            echo "job: $name's runner $pid died without a status line" >&2
+            exit 4
+        fi
+        sleep 0.1
+    done
+    trap - INT TERM HUP
+    cat "$log"
+    if [ -f "$status" ]; then
+        rc=$(exit_of "$status")
+        forget
+        exit "${rc:-1}"
+    fi
+    echo "job $name is still running after ${within}s: \`job log $name\` reads its output, \`job stop $name\` ends it"
+}
+
+# The half of run and call that starts <command> under $name, returning once
+# its runner has written meta.
+start() {
     [ -d "$cwd" ] || die "no such directory: $cwd"
     command -v tmux >/dev/null || die "tmux is not installed"
     [ -e "$dir" ] && retire
@@ -187,9 +257,9 @@ cmd_run() {
 
     # The runner writes meta within its first moments; its absence means the
     # line never ran, after a dead shell, a bad path, or the wrong pane.
-    for _ in $(seq 40); do
+    for _ in $(seq 200); do
         [ -s "$meta" ] && break
-        sleep 0.25
+        sleep 0.05
     done
     if [ ! -s "$meta" ]; then
         tmux capture-pane -p -J -t "=$session:" -S -15 >&2
@@ -197,23 +267,6 @@ cmd_run() {
         rmdir "$dir" 2>/dev/null
         die "$name wrote no meta in 10s; the pane's last lines are above"
     fi
-    # A command that dies at once, as a server on a taken port does, is a
-    # failed start, not a started job: the caller would otherwise go on to
-    # measure whatever already holds the port.
-    for _ in $(seq 10); do
-        [ -f "$status" ] && break
-        sleep 0.1
-    done
-    if [ -f "$status" ]; then
-        if [ "$(exit_of "$status")" != 0 ]; then
-            echo "job: $name failed at once  $(cat "$status")" >&2
-            echo "-- log, last line: $(tail -n 1 "$log" | redact)" >&2
-            exit 1
-        fi
-        echo "done $name  $(cat "$status")"
-        return
-    fi
-    echo "started $name  pid=$(metaval pid "$meta")  (tmux attach -t $session)"
 }
 
 # Moves the ended run under <name> to prev/, over the one there before. A
@@ -464,13 +517,18 @@ cmd_stop() {
 cmd_rm() {
     paths "${1:-}"
     [ -d "$dir" ] || die "no job '$name'"
+    forget
+    echo "removed $name"
+}
+
+forget() {
     tmux has-session -t "=$session" 2>/dev/null && tmux kill-session -t "=$session"
     rm -rf "$dir"
-    echo "removed $name"
 }
 
 case ${1:-} in
     run)    shift; cmd_run "$@" ;;
+    call)   shift; cmd_call "$@" ;;
     wait)   shift; cmd_wait "$@" ;;
     probe)  shift; cmd_probe "$@" ;;
     log)    shift; cmd_log "$@" ;;
