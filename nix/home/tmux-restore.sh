@@ -2,11 +2,10 @@
 # Restore the last tmux save, its Claude Code sessions resumed, unless a server runs.
 # Usage: tmux-restore.sh <real-tmux-binary> <resurrect-dir> <columns> <lines>
 #
-# Reads tmux-resurrect's save format (nix/home/tmux-save.sh) and replaces its
-# restore.sh, which starts a tmux client for every step and takes ~90 s for 250
-# panes. This writes every step into one command file and sources it, so the tmux
-# side takes a constant handful of clients whatever the pane count. It names
-# every target, and never switches a client.
+# Reads tmux-resurrect's save format (nix/home/tmux-save.sh), writes every step
+# into one command file and sources it, so the tmux side takes a constant
+# handful of clients whatever the pane count. It names every target, and never
+# switches a client.
 #
 # Where it deliberately differs from restore.sh:
 # - a pane whose command is on the restore list has that command typed once its
@@ -26,9 +25,10 @@ lock=tmux-restore
 
 wait_for_restore() {
     "$tmux" has-session -t =0 2>/dev/null || return 0
-    # The deadline covers a restore killed before it could unlock.
-    timeout 30 "$tmux" wait-for -L "$lock" \; wait-for -U "$lock" ||
-        echo "tmux-restore: the restore holding session 0 did not finish within 30 s" >&2
+    timeout 30 "$tmux" wait-for -L "$lock" \; wait-for -U "$lock" && return 0
+    # A restore killed before its exit trap leaves session 0 and the lock behind, which would hold up every window.
+    echo "tmux-restore: the restore holding session 0 did not finish within 30 s; removed its session 0 and lock" >&2
+    "$tmux" kill-session -t =0 \; wait-for -U "$lock" 2>/dev/null
 }
 
 if "$tmux" list-sessions &>/dev/null; then
@@ -79,6 +79,7 @@ if [ "$capture" = on ] && [ -f "$dir/pane_contents.tar.gz" ]; then
 fi
 
 # The restore list, as restore.sh reads it: the defaults, then @resurrect-processes.
+# The defaults are resurrect's default_proc_list (scripts/variables.sh).
 [ -n "$default_processes" ] || default_processes='vi vim view nvim emacs man less more tail top htop irssi weechat mutt'
 eval "restore_list=($default_processes $processes)"
 on_restore_list() {
@@ -165,15 +166,14 @@ for line in "${panes[@]}"; do
         block[$sess]+="set-hook -p -t $pane pane-shell-prompt { set-hook -pu pane-shell-prompt ; send-keys -l $typed ; send-keys Enter }"$'\n'
     fi
 done
-# Grouped sessions follow every original, so they come after the rest whatever their rank.
-groups=''
+# A grouped session is created right after its original, the only session it needs.
 for line in "${grouped[@]}"; do
     IFS=$u read -r _ sess original alternate active <<<"$line"
     tq s "$sess"
     tq o "$original"
-    groups+="new-session -d -s $s -t $o"$'\n'
+    block[$original]+="new-session -d -s $s -t $o"$'\n'
     for w in "${alternate#:}" "${active#:}"; do
-        [ -n "$w" ] && tq t "$sess:$w" && groups+="select-window -t $t"$'\n'
+        [ -n "$w" ] && tq t "$sess:$w" && block[$original]+="select-window -t $t"$'\n'
     done
 done
 
@@ -186,7 +186,6 @@ for want in 0 1 2; do
         [ "$r" = "$want" ] && printf '%s' "${block[$sess]}" >>"$cmds"
     done
 done
-printf '%s' "$groups" >>"$cmds"
 
 # Windows: layout, name, then which pane and which windows are active.
 alternates=() actives=()
