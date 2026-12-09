@@ -60,7 +60,7 @@ from datetime import datetime
 from itertools import zip_longest
 from pathlib import Path
 from statistics import median
-from typing import Annotated, Literal, TypeGuard, get_args
+from typing import Annotated, Literal, TypeGuard, TypeVar, get_args
 
 import tyro
 from tyro.extras import SubcommandApp
@@ -153,12 +153,16 @@ past the exit node too."""
 PINGS = 20
 """The pings of one loss measurement on each path, so one lost is 5 %."""
 PING_GAP_SECS = 0.05
-PING_WAIT_SECS = 1.0
-"""How long the loss measurement waits for replies after its last ping. A later reply counts as lost."""
+PING_REPLY_SECS = 5.0
+"""How long each ping of a loss measurement waits for its reply, from when it went out; one with none by then is
+lost. Delay is the slow verdict's to judge, so this is well past any round trip a line that still carries traffic
+has: twice the 2.8 s a congested hotel line took past the exit node. A measurement that lost a ping takes this
+long after its last one."""
 LOSS_SAMPLES = 3
 """How many loss measurements the lossy verdict rests on: the last ones whose pings went out on both paths."""
-LOSSY_PCT = 15
-"""The median extra loss above which the exit node counts as lossy: four pings of twenty or more."""
+LOSSY_PCT = 20
+"""The median extra loss above which the exit node counts as lossy: five pings of twenty more than past it. At
+fifteen, a line that itself lost one ping in ten read as a lossy node a few times a day, by chance alone."""
 LOSSLESS_PCT = 10
 """The median extra loss below which a lossy exit node counts as lossless again: one ping of twenty or none."""
 STATUS_DELAYS = 3
@@ -2116,39 +2120,67 @@ def measure_loss() -> Loss:
 
 
 def ping_replies(socks: list[socket.socket], target: str) -> dict[socket.socket, set[int]]:
-    """Send PINGS echo requests to `target` on each of `socks`, all of them at once, PING_GAP_SECS apart, and
-    return the sequence numbers each got a reply to within PING_WAIT_SECS of its last. A socket that could not
-    send is missing."""
+    """Send PINGS echo requests to `target` on each of `socks`, and return the sequence numbers each got a reply
+    to, as `count_replies` counts them. A socket that could not send is missing."""
     selector = selectors.DefaultSelector()
-    got: dict[socket.socket, set[int]] = {}
     for sock in socks:
         sock.setblocking(False)
         selector.register(sock, selectors.EVENT_READ)
-        got[sock] = set()
 
-    def receive(until: float) -> None:
-        while (left := until - time.monotonic()) > 0 and any(len(seqs) < PINGS for seqs in got.values()):
-            for key, _ in selector.select(left):
-                sock = key.fileobj
-                assert isinstance(sock, socket.socket)
-                with suppress(OSError):
-                    reply = sock.recv(64)
-                    if reply[0] == 0 and sock in got:  # ICMP echo reply; the kernel matched its id to the socket
-                        got[sock].add(struct.unpack("!H", reply[6:8])[0])
+    def send(seq: int, paths: list[socket.socket]) -> list[socket.socket]:
+        sent = []
+        for sock in paths:
+            with suppress(OSError):
+                sock.sendto(struct.pack("!BBHHH", 8, 0, 0, 0, seq), (target, 0))  # checksum and id: the kernel's
+                sent.append(sock)
+        return sent
+
+    def receive(until: float) -> list[tuple[socket.socket, int]]:
+        replies = []
+        for key, _ in selector.select(max(until - time.monotonic(), 0)):
+            sock = key.fileobj
+            assert isinstance(sock, socket.socket)
+            with suppress(OSError):
+                reply = sock.recv(64)
+                if reply[0] == 0:  # ICMP echo reply; the kernel matched its id to the socket
+                    replies.append((sock, struct.unpack("!H", reply[6:8])[0]))
+        return replies
 
     try:
-        began = time.monotonic()
-        for seq in range(PINGS):
-            receive(began + seq * PING_GAP_SECS)
-            for sock in list(got):
-                try:
-                    sock.sendto(struct.pack("!BBHHH", 8, 0, 0, 0, seq), (target, 0))  # checksum and id: the kernel's
-                except OSError:
-                    del got[sock]
-        receive(time.monotonic() + PING_WAIT_SECS)
-        return got
+        return count_replies(socks, send, receive, time.monotonic)
     finally:
         selector.close()
+
+
+P = TypeVar("P")
+"""A path `count_replies` pings on."""
+
+
+def count_replies(paths: list[P], send: Callable[[int, list[P]], list[P]],
+                     receive: Callable[[float], list[tuple[P, int]]], now: Callable[[], float]) -> dict[P, set[int]]:
+    """Send PINGS pings on every path at once, PING_GAP_SECS apart, and return the sequence numbers each path got
+    a reply to within PING_REPLY_SECS of sending it; a path the first send it failed drops is missing.
+
+    `send(seq, paths)` sends ping `seq` on `paths` and returns those it went out on. `receive(until)` returns the
+    replies that arrived, as (path, seq), once some have or `until` has come."""
+    sent: dict[int, float] = {}
+    got: dict[P, set[int]] = {path: set() for path in paths}
+
+    def take(until: float) -> None:
+        for path, seq in receive(until):
+            if path in got and seq in sent and now() - sent[seq] <= PING_REPLY_SECS:
+                got[path].add(seq)
+
+    began = now()
+    for seq in range(PINGS):
+        while now() < (until := began + seq * PING_GAP_SECS):
+            take(until)
+        sent[seq] = now()
+        got = {path: got[path] for path in send(seq, list(got))}
+    while ((unanswered := [seq for seq in sent if any(seq not in seqs for seqs in got.values())])
+           and now() < (until := sent[unanswered[-1]] + PING_REPLY_SECS)):
+        take(until)
+    return got
 
 
 def main_interface(routes: str) -> str | None:
@@ -2592,7 +2624,7 @@ def watch() -> None:
     - While Vesktop runs: it runs the Discord check on every new node and every 10 minutes. When a 403 persists past the confirmation wait, or the check gets no answer and the node fails the traffic proof, it moves off the node.
     - The exit node goes silent (traffic went into its tunnel 20 s ago and nothing has come back since): it moves off it. When no node answers that move's probe, it stays, the dot says no Mullvad node answers, and it probes again every 30 s until the silence ends or a probe finds a node. A gap between engine updates longer than 20 s, a suspend for one, starts the count over, and while the stream is closed no node counts as silent.
     - The exit node is slow: it stays on it, and the dot turns amber. At the first look a minute after the last, it measures the delay the node adds, as `vpn --help` describes, and a new node at its first look. A measurement with a connect that failed, or took over 2 s, says nothing, and none is taken while the node is silent or reports itself offline. The node turns slow once the median of its last 5 measurements that said something exceeds 150 ms, and fast again once it falls below 100 ms; with fewer than 5 the verdict stays as it was. When a node turns slow and when it is fast again, the node log gets a line, event `slow`, whose stats carry the verdict (`slow`) and the median extra delay (`delay_ms`).
-    - The exit node is lossy: it stays on it, and the dot turns amber, its reason naming the loss. With each delay measurement it measures the loss the node adds, as `vpn --help` describes. The pings of a path that could not send them say nothing; a reply more than 1 s after the last ping counts as lost. The node turns lossy once the median of its last 3 measurements that said something exceeds 15 % (four pings of 20), and lossless again once it falls below 10 %; with fewer than 3 the verdict stays as it was. A lossy episode, from turning lossy to turning lossless again or leaving the node, is two lines in the node log, event `lossy`: at its start the verdict (`lossy`), the median extra loss (`loss_pct`) and the median loss through the node and past it (`through_pct`, `past_pct`); at its end the same, plus how long it lasted (`secs`) and the highest extra loss one of its measurements found (`worst_pct`). Each measurement that lost a ping on either path is a line in ~/logs/runs/vpn-loss.jsonl, with the node, the pings sent on each path (`pings`), and the share lost through it and past it (`through_pct`, `past_pct`, null for a path that sent none).
+    - The exit node is lossy: it stays on it, and the dot turns amber, its reason naming the loss. With each delay measurement it measures the loss the node adds, as `vpn --help` describes. The pings of a path that could not send them say nothing; a ping with no reply within 5 s of going out counts as lost, so a slow line reads as slow, not lossy. The node turns lossy once the median of its last 3 measurements that said something exceeds 20 % (five pings of 20), and lossless again once it falls below 10 %; with fewer than 3 the verdict stays as it was. A lossy episode, from turning lossy to turning lossless again or leaving the node, is two lines in the node log, event `lossy`: at its start the verdict (`lossy`), the median extra loss (`loss_pct`) and the median loss through the node and past it (`through_pct`, `past_pct`); at its end the same, plus how long it lasted (`secs`) and the highest extra loss one of its measurements found (`worst_pct`). Each measurement that lost a ping on either path is a line in ~/logs/runs/vpn-loss.jsonl, with the node, the pings sent on each path (`pings`), and the share lost through it and past it (`through_pct`, `past_pct`, null for a path that sent none).
 
     After a move of its own that pinned nothing, other than one off a silent node that no node answered, it starts no other for 5 minutes. It records every exit-node change it did not make itself, once, and writes an hourly heartbeat, which fails when an exit node is set and no engine update has come for 60 seconds.
 

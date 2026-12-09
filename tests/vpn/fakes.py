@@ -654,8 +654,8 @@ class World:
     def loss(self) -> Any:
         """The Network port's loss measurement. A ping through the exit node is lost where one past it is, and
         then where the node loses it; all are lost through a node that carries nothing, and none go out without a
-        network. It takes no time, though the real one takes a second or two, so that the minutes the
-        watcher measures at stay round."""
+        network. It takes no time, though the real one takes a second, or six when a ping
+        is lost, so that the minutes the watcher measures at stay round."""
         past = self.past_loss_pct
         host = self.hosts.get(self.exit or "")
         through = self.exit is None or self.carries(self.exit)
