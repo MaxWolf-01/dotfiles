@@ -29,13 +29,15 @@ if [ -x "$unlock" ]; then
 fi
 
 list=$(sessions)
-case $? in
-    0) ;;
-    124) fallback "the tmux server did not answer within 3 s" ;;
-    # Started any other way, the server would come up empty and tmux-restore.sh would then skip the save for good.
-    *) "$restore" "$(tput cols)" "$(tput lines)"
-       list=$(sessions) ;;
-esac
+status=$?
+[ "$status" = 124 ] && fallback "the tmux server did not answer within 3 s"
+# No server: started any other way, it would come up empty and tmux-restore.sh would then skip the save for good.
+# Session "0": a restore still builds the server, and tmux-restore.sh waits for it, so no session the save holds is
+# taken before the restore makes it.
+if [ "$status" != 0 ] || grep -qx '[0-9]* 0' <<<"$list"; then
+    "$restore" "$(tput cols)" "$(tput lines)"
+    list=$(sessions)
+fi
 
 # "0" is the restore's own session (tmux-restore.sh), never a window's.
 numbered=$(awk '$2 ~ /^[1-9][0-9]*$/' <<<"$list" | sort -k2n)

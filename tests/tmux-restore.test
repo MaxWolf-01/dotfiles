@@ -47,8 +47,9 @@ export SHELL=$work/sh
 S() { "$tmux" -L saved "$@"; }
 T() { "$tmux" "$@"; }
 name=tmux-restore-test-$$
-trap 'systemctl --user stop "$name" 2>/dev/null; S kill-server 2>/dev/null; T kill-server 2>/dev/null; rm -rf "$work"' EXIT
-restore() { bash "$repo/nix/home/tmux-restore.sh" "$tmux" "$dir" 120 30; }
+O() { "$tmux" -f /dev/null -L outer "$@"; }
+trap 'systemctl --user stop "$name" 2>/dev/null; for s in saved outer default; do "$tmux" -L "$s" kill-server 2>/dev/null; done; rm -rf "$work"' EXIT
+restore() { bash "$repo/nix/home/tmux-restore.sh" "${2:-$tmux}" "${1:-$dir}" 120 30; }
 resume_restored() { bash "$repo/nix/home/tmux-resume-restored.sh" "$tmux" "$dir"; }
 sessions() { T list-sessions -F '#{session_name}' 2>/dev/null | paste -sd' '; }
 stop() {  # the server killed, and gone: a client started while it shuts down meets it exiting
@@ -56,6 +57,16 @@ stop() {  # the server killed, and gone: a client started while it shuts down me
     pid=$(T display -p '#{pid}')
     T kill-server
     for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
+}
+shown() {  # <pane> <line>: whether the pane shows that line, waiting for it a while
+    for _ in $(seq 50); do T capture-pane -p -S - -t "$1" 2>/dev/null | grep -qE "(^|\\$ )$2\$" && break; sleep 0.1; done
+    T capture-pane -p -S - -t "$1" 2>/dev/null | grep -cE "(^|\\$ )$2\$"
+}
+saving() {  # <server> <dir>: tmux-save.sh run against that server's socket
+    printf '#!/bin/sh\nexec %s -L %s "$@"\n' "$tmux" "$1" >"$work/$1-tmux"
+    chmod +x "$work/$1-tmux"
+    mkdir -p "$2"
+    bash "$repo/nix/home/tmux-save.sh" "$work/$1-tmux" "$2"
 }
 resumed() {  # [window]: what the Claude Code stand-in printed there, agents:1 by default
     local at=${1:-agents:1}
@@ -92,7 +103,9 @@ check "the save's session comes back, session 0 gone" agents "$(sessions)"
 check "the Claude Code session is resumed in its directory" "resumed in $work/project: --resume a-session" "$(resumed)"
 check "...and so is one the container hub started as its window's command" "resumed in $work/project: --resume a-hub-session" \
     "$(resumed agents:3)"
-check "a pane's text comes back" 1 "$(T capture-pane -p -S - -t agents:2 | grep -cE '(^|\$ )before-the-reboot$')"
+check "a pane's text comes back" 1 "$(shown agents:2 before-the-reboot)"
+check "a resume is typed after the pane's saved text, not echoed above it" 1 \
+    "$(T capture-pane -pJ -S - -t agents:1 | awk '/sleep 600$/ { text = NR } /claude --resume/ && !typed { typed = NR } END { print (text && typed > text) }')"
 check "with the sessions running, a resume after the restore types nothing" "" "$(resume_restored)"
 stop
 
@@ -126,7 +139,113 @@ rm "$dir/pane_contents.tar.gz"
 : >"$dir/pane_contents.tar.gz"
 restore 2>/dev/null
 check "an empty last save falls back to the newest non-empty one" "$saved" "$(readlink "$dir/last")"
-check "the fallback brings back that save's pane text" 1 "$(T capture-pane -p -S - -t agents:2 2>/dev/null | grep -cE '(^|\$ )before-the-reboot$')"
+check "the fallback brings back that save's pane text" 1 "$(shown agents:2 before-the-reboot)"
+stop
+
+# --- What a restore brings back: a save of the restored server is the save it came from ---
+L() { "$tmux" -L layout "$@"; }
+mkdir -p "$work/a  dir"
+L new-session -d -s 1 -x 120 -y 30 -c "$work/a  dir"
+L split-window -h -t 1:1 -c /tmp
+L split-window -v -t 1:1.2 -c /tmp
+L resize-pane -t 1:1.1 -R 7
+L select-pane -t 1:1.2
+L new-window -t 1: -c /tmp
+L split-window -t 1:2 -c /tmp
+L select-pane -t 1:2.1
+L resize-pane -Z -t 1:2.1
+L new-window -t 1: -n named -c /tmp
+L select-window -t 1:3
+L select-window -t 1:1
+L new-session -d -s notes -x 120 -y 30 -c /tmp
+L new-window -t notes:5 -c /tmp
+L send-keys -t notes:5 'echo in-notes' Enter
+for _ in $(seq 50); do L capture-pane -p -t notes:5 | grep -qE '(^|\$ )in-notes$' && break; sleep 0.1; done
+layout=$work/layout
+saving layout "$layout"
+L kill-server
+comparable() {  # <state file>: what a restore has to bring back: less the pane ids a layout names, and the name
+    # of a window tmux names itself, which it does again once the restored pane runs
+    sed -E 's/"I":"%[0-9]+"//g' "$1" | awk -F'\t' -v OFS='\t' '$1 == "window" && $NF == ":" { $4 = ":" } 1'
+}
+
+# A restore that waits, once its session 0 and lock are up, until $work/gate is opened for writing.
+mkdir -p "$work/slow"
+mkfifo "$work/gate"
+printf '#!/bin/sh\ncat %s >/dev/null\nexec %s "$@"\n' "$work/gate" "$(command -v gzip)" >"$work/slow/gzip"
+printf '#!/bin/sh\nexec bash %s %s %s "$@"\n' "$repo/nix/home/tmux-restore.sh" "$tmux" "$layout" >"$work/restore-layout"
+chmod +x "$work/slow/gzip" "$work/restore-layout"
+PATH=$work/slow:$PATH restore "$layout" &
+restoring=$!
+for _ in $(seq 50); do T has-session -t =0 2>/dev/null && break; sleep 0.1; done
+check "while the restore runs, session 0 exists" 0 "$(sessions)"
+# A client attached before the restore builds anything, and a Ghostty window opened while it runs.
+T new-session -d -s watch -c /tmp
+O new-session -d -s outer -x 120 -y 31 "TMUX= $tmux attach -t watch"
+O new-window -t outer "bash $repo/nix/home/tmux-window.sh $tmux $work/restore-layout $work/no-unlock"
+for _ in $(seq 50); do pgrep -u "$(id -u)" -f '^timeout 30 .*wait-for -L tmux-restore' >/dev/null && break; sleep 0.1; done
+check "the window waits for the restore" watch "$(T list-clients -F '#{client_session}' | paste -sd' ')"
+: >"$work/gate"
+wait "$restoring"
+for _ in $(seq 50); do [ "$(T list-clients | wc -l)" = 2 ] && break; sleep 0.1; done
+check "once it is done, the window takes the save's session 1 and the attached client stays where it was" "1 watch" \
+    "$(T list-clients -F '#{client_session}' | sort | paste -sd' ')"
+check "...the session 1 the restore built" "$work/a  dir" "$(T display -p -t =1:1.1 '#{pane_current_path}')"
+check "session 0 is gone once the restore is done" "1 notes watch" "$(sessions)"
+O kill-server
+stop
+
+restore "$layout"
+check "a restore brings back every session, window and pane, their layouts, and which window and pane are active" \
+    "$(comparable "$layout/last")" "$(saving default "$work/resaved" && comparable "$work/resaved/last")"
+check "...and a pane's text" 1 "$(shown notes:5 in-notes)"
+stop
+
+# --- A restore's tmux side takes as many tmux clients for ~250 panes as for a few ---
+printf '#!/bin/sh\necho >>"$0.calls"\nexec %s "$@"\n' "$tmux" >"$work/counted"
+chmod +x "$work/counted"
+restore "$dir" "$work/counted"
+few=$(wc -l <"$work/counted.calls")
+stop
+B() { "$tmux" -L big "$@"; }
+big=$work/big
+: >"$work/big.tmux"
+for s in $(seq 25); do
+    for w in 1 2 3 4; do
+        panes=$((2 + (s + w) % 2))
+        for p in $(seq "$panes"); do
+            cmd="new-window -d -t s$s:$w -c /tmp"
+            [ "$w" = 1 ] && cmd="new-session -d -s s$s -x 120 -y 30 -c /tmp"
+            [ "$p" -gt 1 ] && cmd="split-window -t s$s:$w -c /tmp"
+            echo "$cmd 'echo text-$s-$w-$p; exec \$SHELL'" >>"$work/big.tmux"
+        done
+    done
+done
+B new-session -d -s scratch \; source-file "$work/big.tmux" \; kill-session -t scratch
+for _ in $(seq 50); do B capture-pane -p -t s25:4.3 | grep -q text-25-4-3 && break; sleep 0.1; done
+saving big "$big"
+B kill-server
+# Every third pane a Claude Code session, as tmux-save.sh saves one; one pane a command on resurrect's default restore
+# list, and the rest of every second a command on no list.
+awk -F'\t' -v OFS='\t' '$1 == "pane" { n++ } $1 == "pane" && n % 3 == 0 { $NF = ":claude --resume big-" n }
+    $1 == "pane" && n == 2 { $NF = ":tail -f /dev/null" } $1 == "pane" && n % 3 == 1 { $NF = ":true not-on-the-list" } 1' \
+    "$big/last" >"$big/edited"
+mv "$big/edited" "$big/$(readlink "$big/last")"
+: >"$work/counted.calls"
+started=$EPOCHREALTIME
+restore "$big" "$work/counted"
+took=$(awk -v a="$started" -v b="$EPOCHREALTIME" 'BEGIN { printf "%.2f", b - a }')
+check "a restore of $(T list-panes -a | wc -l) panes takes as many tmux clients as one of three" "$few" "$(wc -l <"$work/counted.calls")"
+for _ in $(seq 100); do
+    [ "$(T list-panes -a -F '#{pane_id}' | xargs -I{} "$tmux" capture-pane -p -t {} | grep -cE '(^|\$ )resumed')" = 83 ] && break
+    sleep 0.1
+done
+check "...and resumes all 83 of its Claude Code sessions" 83 \
+    "$(T list-panes -a -F '#{pane_id}' | xargs -I{} "$tmux" capture-pane -p -t {} | grep -cE '(^|\$ )resumed')"
+check "...types the command on resurrect's default list" tail \
+    "$(T list-panes -a -F '#{pane_current_command}' | grep -x tail)"
+check "...and none on no list" 0 "$(T list-panes -a -F '#{pane_id}' | xargs -I{} "$tmux" capture-pane -p -t {} | grep -c not-on-the-list)"
+echo "info the restore of 250 panes returned after $took s, every resume typed after $(awk -v a="$started" -v b="$EPOCHREALTIME" 'BEGIN { printf "%.2f", b - a }') s"
 stop
 
 # --- pc at boot: the unit, as the unit file says to run it ---

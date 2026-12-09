@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Save every tmux session in tmux-resurrect's format, for resurrect's own
-# restore.sh (and `tms`, which runs it) to bring back unchanged.
+# Save every tmux session in tmux-resurrect's format, which tmux-restore.sh
+# (and resurrect's own restore.sh) brings back.
 #
 # Usage: tmux-save.sh <real-tmux-binary> <resurrect-dir>
 #
@@ -27,7 +27,7 @@
 #   caller.
 # - a pane running a Claude Code session is saved with the command that resumes
 #   it, read from the session's registry file (~/.claude*/sessions/<pid>.json),
-#   so restore.sh brings the session back rather than a fresh one. That command
+#   so the restore brings the session back rather than a fresh one. That command
 #   names the session's directory and its config dir, ~/.claude by unsetting
 #   CLAUDE_CONFIG_DIR: a restored pane's shell may hold another account's.
 #   It resumes nothing once the session's transcript has a release beside it
