@@ -7,13 +7,12 @@
 # handful of clients whatever the pane count. It names every target, and never
 # switches a client.
 #
-# Where it deliberately differs from restore.sh:
-# - a pane whose command is on the restore list has that command typed once its
-#   saved contents are shown (the hook below), not whenever the loop gets to it.
-# - process strategies (@resurrect-strategy-*) and inline strategies (`->`) are
-#   not supported: a matching command is typed as it was saved.
-# - a saved session named "0" is not restored: "0" is this restore's own.
-# - resurrect's restore hooks are not run.
+# What it restores is what this setup uses, less than restore.sh does: no grouped
+# sessions, active or alternate session, pane titles, process strategies, or
+# resurrect options besides @resurrect-processes; a session's first window comes
+# back at base-index, and a pane's contents whenever the save has them. A
+# command on the restore list is typed once the pane's saved contents are shown
+# (the hook below), not whenever a loop gets to it.
 #
 # A server that runs while session "0" exists is one a restore is still
 # building: this waits for that restore to finish, so its caller never takes a
@@ -56,39 +55,26 @@ ln -sfn "$(readlink "$last")" "$dir/restored"
 
 # Session "0" exists only during restore; the save skips while it is present. It
 # and the lock come up in one client call, so a server with "0" always has the lock held.
-u=$'\x1f'
 options=$("$tmux" new-session -d -s 0 -x "$cols" -y "$lines" \; wait-for -L "$lock" \; \
-    display-message -p -t =0 "#{base-index}$u#{default-command}$u#{default-shell}$u#{@resurrect-capture-pane-contents}$u#{@resurrect-processes}$u#{@resurrect-default-processes}") || {
+    display-message -p -t =0 '#{default-shell}' \; display-message -p -t =0 '#{@resurrect-processes}') || {
     wait_for_restore
     exit 0
 }
 trap '"$tmux" kill-session -t =0 \; wait-for -U "$lock" 2>/dev/null' EXIT
-IFS=$u read -r base_index default_command default_shell capture processes default_processes <<<"$options"
-
-# What a pane runs after its saved contents, as restore.sh starts it.
-if [ -z "$default_command" ]; then
-    default_command=$default_shell
-    [ "${default_shell##*/}" = bash ] && default_command="-l $default_shell"
-fi
+{ read -r default_shell; read -r processes; } <<<"$options"
 
 contents=$dir/restore/pane_contents
 rm -rf "$contents"
 mkdir -p "$dir/restore"
-if [ "$capture" = on ] && [ -f "$dir/pane_contents.tar.gz" ]; then
-    gzip -d <"$dir/pane_contents.tar.gz" | tar xf - -C "$dir/restore/"
-fi
+[ -f "$dir/pane_contents.tar.gz" ] && gzip -d <"$dir/pane_contents.tar.gz" | tar xf - -C "$dir/restore/"
 
-# The restore list, as restore.sh reads it: the defaults, then @resurrect-processes.
-# The defaults are resurrect's default_proc_list (scripts/variables.sh).
-[ -n "$default_processes" ] || default_processes='vi vim view nvim emacs man less more tail top htop irssi weechat mutt'
-eval "restore_list=($default_processes $processes)"
+# The restore list, as restore.sh reads it: resurrect's default_proc_list (its
+# scripts/variables.sh), then @resurrect-processes.
+eval "restore_list=(vi vim view nvim emacs man less more tail top htop irssi weechat mutt $processes)"
 on_restore_list() {
     local proc
     [ -n "$1" ] || return 1
-    [ "$processes" = false ] && return 1
-    [ "$processes" = :all: ] && return 0
     for proc in "${restore_list[@]}"; do
-        proc=${proc%%->*}
         if [[ $proc == '~'* ]]; then
             [[ $1 =~ (${proc#\~}) ]] && return 0
         else
@@ -100,42 +86,29 @@ on_restore_list() {
 
 # tq <var> <string>: <var> = <string> quoted for a tmux command file.
 tq() { printf -v "$1" "'%s'" "${2//\'/\'\\\'\'}"; }
-# unescape <var>: undo the backslash escapes of the save, as `read` without -r does in restore.sh.
-unescape() { IFS= read "$1" <<<"${!1}"; }
 
 # The save's lines by kind. A field may be empty, which tab as IFS would merge away.
-panes=() windows=() grouped=() state_session='' state_last=''
+u=$'\x1f'
+panes=() windows=()
 while IFS= read -r line; do
     case $line in
         pane$'\t'*) panes+=("${line//$'\t'/$u}") ;;
         window$'\t'*) windows+=("${line//$'\t'/$u}") ;;
-        grouped_session$'\t'*) grouped+=("${line//$'\t'/$u}") ;;
-        state$'\t'*) IFS=$u read -r _ state_session state_last <<<"${line//$'\t'/$u}" ;;
     esac
 done <"$last"
 
-# An untargeted client takes the session most recently created, so the saved
-# alternate session is created second to last and the active one last.
-rank() {
-    if [ "$1" = "$state_session" ]; then r=2
-    elif [ "$1" = "$state_last" ]; then r=1
-    else r=0; fi
-}
+cmds=$dir/restore/commands.tmux
+exec 3>"$cmds"
+emit() { printf '%s\n' "$*" >&3; }
 
-# Each session's commands, collected in the save's order and written in order of rank.
-sessions=()
-declare -A block=()
+# Panes, in the save's order: the first of a session makes it, the first of a window makes that.
 window_now='' session_now=''
 for line in "${panes[@]}"; do
-    IFS=$u read -r _ sess win _ _ pidx title path _ _ cmd <<<"$line"
-    [ "$sess" = 0 ] && continue
+    IFS=$u read -r _ sess win _ _ pidx _ path _ _ cmd <<<"$line"
     path=${path#:} cmd=${cmd#:}
-    unescape path
-    unescape title
-    path=${path/#\~/$HOME}
+    # tmux-save.sh escapes a path's first space.
+    tq cwd "${path/\\ / }"
     tq target "$sess:$win"
-    tq pane "$sess:$win.$pidx"
-    tq cwd "$path"
     file=$contents/pane-$sess:$win.$pidx
     start=''
     [ -f "$file" ] && printf -v start 'cat %q; ' "$file"
@@ -144,59 +117,32 @@ for line in "${panes[@]}"; do
     # The hook types the command once the pane says its contents are shown, with
     # an OSC 133 prompt mark: typed before, the tty would echo it above them.
     [ -n "$resume" ] && start+="printf '\\033]133;A\\033\\\\'; "
-    shell=''
-    [ -n "$start" ] && tq shell "${start}exec $default_command" && shell=" $shell"
+    run=''
+    [ -n "$start" ] && tq run "${start}exec $default_shell"
     if [ "$sess" != "$session_now" ]; then
-        sessions+=("$sess")
         tq s "$sess"
-        tq first "$sess:$base_index"
-        block[$sess]="new-session -d -s $s -x $cols -y $lines -c $cwd$shell"$'\n'
-        [ "$win" = "$base_index" ] || block[$sess]+="move-window -s $first -t $target"$'\n'
+        emit new-session -d -s "$s" -x "$cols" -y "$lines" -c "$cwd" "$run"
     elif [ "$win" != "$window_now" ]; then
-        block[$sess]+="new-window -d -t $target -c $cwd$shell"$'\n'
+        emit new-window -d -t "$target" -c "$cwd" "$run"
     else
         # Tiled after each split, so a window takes as many panes as fit at all.
-        block[$sess]+="split-window -t $target -c $cwd$shell ; select-layout -t $target tiled"$'\n'
+        emit split-window -t "$target" -c "$cwd" "$run" \; select-layout -t "$target" tiled
     fi
     session_now=$sess window_now=$win
-    tq t "$title"
-    block[$sess]+="select-pane -t $pane -T $t"$'\n'
     if [ -n "$resume" ]; then
+        tq pane "$sess:$win.$pidx"
         tq typed "$cmd"
-        block[$sess]+="set-hook -p -t $pane pane-shell-prompt { set-hook -pu pane-shell-prompt ; send-keys -l $typed ; send-keys Enter }"$'\n'
+        emit set-hook -p -t "$pane" pane-shell-prompt "{ set-hook -pu pane-shell-prompt ; send-keys -l $typed ; send-keys Enter }"
     fi
-done
-# A grouped session is created right after its original, the only session it needs.
-for line in "${grouped[@]}"; do
-    IFS=$u read -r _ sess original alternate active <<<"$line"
-    tq s "$sess"
-    tq o "$original"
-    block[$original]+="new-session -d -s $s -t $o"$'\n'
-    for w in "${alternate#:}" "${active#:}"; do
-        [ -n "$w" ] && tq t "$sess:$w" && block[$original]+="select-window -t $t"$'\n'
-    done
-done
-
-cmds=$dir/restore/commands.tmux
-: >"$cmds"
-emit() { printf '%s\n' "$*" >>"$cmds"; }
-for want in 0 1 2; do
-    for sess in "${sessions[@]}"; do
-        rank "$sess"
-        [ "$r" = "$want" ] && printf '%s' "${block[$sess]}" >>"$cmds"
-    done
 done
 
 # Windows: layout, name, then which pane and which windows are active.
 alternates=() actives=()
 for line in "${windows[@]}"; do
     IFS=$u read -r _ sess win name _ flags layout auto <<<"$line"
-    [ "$sess" = 0 ] && continue
-    name=${name#:}
-    unescape name
     tq target "$sess:$win"
     tq l "$layout"
-    tq n "$name"
+    tq n "${name#:}"
     emit select-layout -t "$target" "$l"
     emit rename-window -t "$target" "$n"
     if [ "$auto" = : ]; then
@@ -209,7 +155,7 @@ for line in "${windows[@]}"; do
 done
 for line in "${panes[@]}"; do
     IFS=$u read -r _ sess win _ wflags pidx _ _ pact _ <<<"$line"
-    [ "$sess" = 0 ] || [ "$pact" != 1 ] && continue
+    [ "$pact" = 1 ] || continue
     tq pane "$sess:$win.$pidx"
     emit select-pane -t "$pane"
     [[ $wflags == *Z* ]] && emit resize-pane -Z -t "$pane"
@@ -217,5 +163,6 @@ done
 for target in "${alternates[@]}" "${actives[@]}"; do
     emit select-window -t "$target"
 done
+exec 3>&-
 
 "$tmux" source-file "$cmds"
