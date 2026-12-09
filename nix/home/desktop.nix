@@ -71,6 +71,8 @@ in
     chromium
     zathura
     texliveFull
+    pandoc
+    qpdf # merge, split, encrypt PDFs
     yubikey-manager # ykman
     yubioath-flutter # Yubico Authenticator: the keys' FIDO2 PIN and passkeys
   ];
