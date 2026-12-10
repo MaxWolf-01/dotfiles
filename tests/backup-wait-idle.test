@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# tier: fast
+# Every backup the laptop's catch-up target lists waits for backup-wait-idle and
+# holds a sleep inhibitor while it runs, and no other host has the wait.
+# Read from the flake's evaluation alone: nothing is built.
+
+set -uo pipefail
+
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+. "$repo/tests/check.sh"
+
+needs nix jq systemd-analyze
+
+errors=$(mktemp)
+trap 'rm -f "$errors"' EXIT
+
+# Each configuration's backups and its wait, if it has them.
+facts='u: let
+    s = u.services;
+    backups = map (w: builtins.head (builtins.match "(.*)\\.service" w))
+      (u.targets.backup-catchup.Unit.Wants or [ ]);
+  in {
+    wait = s.backup-wait-idle.Service or null;
+    backups = builtins.listToAttrs (map (b: { name = b; value = {
+      after = s.${b}.Unit.After or [ ]; wants = s.${b}.Unit.Wants or [ ]; start = s.${b}.Service.ExecStart or [ ];
+    }; }) backups);
+  }'
+
+if ! home=$(nix eval --json "$repo#homeConfigurations" \
+        --apply "cs: builtins.mapAttrs (name: c: ($facts) c.config.systemd.user) cs" 2>"$errors") ||
+   ! nixos=$(nix eval --json "$repo#nixosConfigurations" \
+        --apply "cs: builtins.mapAttrs (host: c: builtins.mapAttrs (user: hc: ($facts) hc.systemd.user)
+                   (c.config.home-manager.users or { })) cs" 2>"$errors"); then
+    fail "the flake's configurations evaluate" "$(tail -20 "$errors")"
+    finish
+fi
+
+laptop=$(jq -c .zephyrus <<<"$home")
+
+check "the laptop's catch-up target lists its six backups" \
+    "jarvis-pc jarvis-rsyncnet working-pc working-rsyncnet working-xmg19 yapit-rsyncnet" \
+    "$(jq -r '.backups | keys[]' <<<"$laptop" | xargs)"
+check "every backup on the laptop wants the wait and starts after it" "" \
+    "$(jq -r '.backups | to_entries[] | select((.value.after | index("backup-wait-idle.service") | not)
+        or (.value.wants | index("backup-wait-idle.service") | not)) | .key' <<<"$laptop")"
+check "every backup on the laptop runs under a block inhibitor on sleep and idle" "" \
+    "$(jq -r '.backups | to_entries[] | select(.value.start | flatten[0]
+        | test("^/usr/bin/systemd-inhibit --what=sleep:idle --mode=block ") | not) | .key' <<<"$laptop")"
+
+# Both in awake seconds: TimeoutStartSec is systemd's monotonic clock too.
+deadline=$(jq -r '.wait.ExecStart | flatten[0] | capture("--deadline (?<s>[0-9]+)").s' <<<"$laptop")
+timeout=$(jq -r .wait.TimeoutStartSec <<<"$laptop")
+check "the wait's own deadline comes before systemd stops it" true \
+    "$( (( deadline < $(systemd-analyze timespan "$timeout" 2>/dev/null | awk '/μs:/{print int($2/1000000)}') )) \
+        && echo true || echo false)"
+
+check "no host but the laptop has the wait" "zephyrus" \
+    "$(jq -nr --argjson home "$home" --argjson nixos "$nixos" '
+        ($home | to_entries[] | select(.value.wait) | .key),
+        ($nixos | to_entries[] | .key as $h | .value | to_entries[] | select(.value.wait) | "\($h)/\(.key)")' | xargs)"
+
+finish
