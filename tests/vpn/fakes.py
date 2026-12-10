@@ -146,6 +146,8 @@ class Host:
     first initiation was lost."""
     adds_ms: float = 10.0
     """How much longer a TCP connect takes through it than past it, in ms."""
+    loses_pct: float = 0.0
+    """The share of the pings through it it loses, on top of those lost before they reach it, in percent."""
 
     @property
     def fqdn(self) -> str:
@@ -212,6 +214,21 @@ class Dies:
 
 
 @dataclass(frozen=True)
+class Loses:
+    """A node starts losing a share of the pings through it, in percent; none from 0."""
+
+    name: str
+    pct: float
+
+
+@dataclass(frozen=True)
+class LineLoses:
+    """The line this machine is on starts losing a share of every ping, past the exit node or through it."""
+
+    pct: float
+
+
+@dataclass(frozen=True)
 class Revives:
     name: str
 
@@ -248,7 +265,7 @@ class BusGap:
     secs: float
 
 
-Happening = Ask | Outside | AutoMoves | Dies | Revives | Online | Disconnect | Vesktop | Quiet | BusGap
+Happening = Ask | Outside | AutoMoves | Dies | Loses | LineLoses | Revives | Online | Disconnect | Vesktop | Quiet | BusGap
 
 
 @dataclass(frozen=True)
@@ -361,6 +378,8 @@ class World:
         """How long a TCP connect past the exit node takes, in ms; None for one that fails, as with no network."""
         self.delays: list[float] = []
         """When bin/vpn measured the delay the exit node adds, in seconds after the first moment."""
+        self.past_loss_pct: float | None = 0.0
+        """The share of the pings past the exit node lost, in percent; None for pings that cannot go out."""
         self._runs: Path | None = None
         self.at(self.now + phase, self.engine_update)
         if self.exit is not None and self.answers(self.exit):
@@ -369,7 +388,7 @@ class World:
             tailscaled=vpn.Tailscaled(status=self.read_status, peerless=self.peerless, prefs=self.read_prefs,
                                       set_exit_node=self.watcher_sets, bus=self.bus),
             network=vpn.Network(probe=self.probe, connect=self.connect, discord=self.discord, egress=self.egress,
-                                delay=self.delay),
+                                delay=self.delay, loss=self.loss),
             clock=vpn.Clock(now=lambda: self.now, wait=self.wait),
             vesktop=lambda: self.vesktop,
         )
@@ -539,6 +558,10 @@ class World:
                     self.note("auto-move", before, what=to, logged=len(self.node_log()))
             case Dies(name):
                 self.hosts[name] = replace(self.hosts[name], answers=False, carries=False)
+            case Loses(name, pct):
+                self.hosts[name] = replace(self.hosts[name], loses_pct=pct)
+            case LineLoses(pct):
+                self.past_loss_pct = pct
             case Revives(name):
                 self.hosts[name] = replace(self.hosts[name], answers=True, carries=True)
             case Online(name, online):
@@ -628,6 +651,18 @@ class World:
             self.advance(self.now + vpn.DELAY_CONNECT_SECS)
         return vpn.Delay(tunnel, direct)
 
+    def loss(self) -> Any:
+        """The Network port's loss measurement. A ping through the exit node is lost where one past it is, and
+        then where the node loses it; all are lost through a node that carries nothing, and none go out without a
+        network. It takes no time, though the real one takes a second, or six when a ping
+        is lost, so that the minutes the watcher measures at stay round."""
+        past = self.past_loss_pct
+        host = self.hosts.get(self.exit or "")
+        through = self.exit is None or self.carries(self.exit)
+        tunnel = (None if past is None else
+                  100.0 - (100.0 - past) * (100.0 - (host.loses_pct if host else 0.0)) / 100 if through else 100.0)
+        return vpn.Loss(tunnel, past)
+
     def egress(self) -> dict:
         self.egress_asks += 1
         if not self.carries(self.exit):
@@ -710,7 +745,7 @@ def line(stats: dict) -> Line:
     """Read a node-log line. `to` is where the exit node was after it, so a line from one node to another
     records a change."""
     event, frm, to = stats.get("event", ""), stats.get("from"), stats.get("to")
-    return Line(event, event not in ("silent", "slow") and frm != to, stats.get("by") == "outside", frm, to)
+    return Line(event, event not in ("silent", "slow", "lossy") and frm != to, stats.get("by") == "outside", frm, to)
 
 
 # --------------------------------------------------------------------------
