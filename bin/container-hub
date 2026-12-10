@@ -500,7 +500,7 @@ import uuid
 import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from typing import Literal, NamedTuple
+from typing import Any, Callable, Literal, NamedTuple
 from datetime import UTC, datetime
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -3056,9 +3056,6 @@ TOKEN = ""
 open across a restart of the hub still sends."""
 PANE = re.compile(r"%\d+$")  # the registry names a pane as session:@window.%pane; the pane's id alone survives a move
 DROP_LIMIT = 200 * 2**20
-TOKENED = ("/api/type", "/api/enter", "/api/drop", "/api/staged", "/api/draft", "/api/hand-off", "/api/jump", "/api/close-panes", "/api/start", "/api/resume", "/api/fork",
-           "/api/release", "/api/receive")
-"""The routes that want the token: each acts in a session's terminal, or saves what it is given."""
 
 
 def load_token() -> str:
@@ -5230,6 +5227,102 @@ def relayed_location(host: str, location: str) -> str:
     return RELAY + host + location if location.startswith("/") and not location.startswith("//") else location
 
 
+@dataclass(frozen=True)
+class Route:
+    """An address the hub answers at, and what it asks of a request there before it answers."""
+    method: str
+    """GET, POST, or * for either."""
+    address: str
+    """As --help shows it. A <part> stands for the rest of the path, which the request's `rest` holds: every path that
+    starts as the address does up to it is this route's. A ?query is what the route reads of the query."""
+    answer: Callable[["Handler"], tuple[int, Any] | None]
+    """The status and the JSON it answers, or None where it sent its answer itself."""
+    token: bool = False
+    """A write that wants the hub tab's X-Hub-Token: it acts in a session's terminal, or saves what it is given."""
+    tool: Callable[["Handler"], bool] | None = None
+    """For a route only a local tool asks, whether the request is one's; the relay carries it to no peer."""
+    unforked: bool = False
+    """A write into a session, which the relay carries to no peer's session forked here."""
+    guarded: bool = True
+    """A POST is refused as write_refused says; the relay guards the path it carries instead."""
+
+
+def local_tool(h: "Handler") -> bool:
+    """A local tool on the socket, to which `tailscale serve` forwards no request of a page's."""
+    return h.on_socket() and top_level(h.headers) and not h.headers.get("X-Forwarded-Host")
+
+
+def no_page(h: "Handler") -> bool:
+    """Sent by no page: a page in the hub tab must not widen what it can read."""
+    return not h.headers.get("Origin")
+
+
+ROUTES = (
+    Route("GET", "/", lambda h: h.tab()),
+    Route("GET", "/u/<key>", lambda h: h.tab()),
+    Route("GET", "/c/<key>", lambda h: h.send(302, b"", "text/plain", {"Location": "/"})),
+    Route("GET", "/events", lambda h: h.stream()),
+    Route("GET", STAND_IN + "<key>", lambda h: h.stand_in()),
+    Route("POST", "/api/open", lambda h: open_page(h.json(), h.origins(), from_page=h.headers.get("Origin") is not None)),
+    Route("POST", "/api/copies", lambda h: copying(h.json(), h.origins())),
+    Route("POST", "/api/close", lambda h: mark("close", h.json())),
+    Route("POST", "/api/visit", lambda h: mark("visit", h.json())),
+    Route("POST", "/api/dismiss", lambda h: mark("dismiss", h.json())),
+    Route("POST", "/api/recall", lambda h: mark("recall", h.json())),
+    Route("POST", "/api/pin", lambda h: mark("pin", h.json())),
+    Route("POST", "/api/unpin", lambda h: mark("unpin", h.json())),
+    Route("POST", "/api/type", lambda h: type_into(h.json()), token=True, unforked=True),
+    Route("POST", "/api/enter", lambda h: enter_into(h.json()), token=True, unforked=True),
+    Route("POST", "/api/hand-off", lambda h: hand_off(h.json()), token=True, unforked=True),
+    Route("POST", "/api/drop?unit=&name=", lambda h: h.drop(), token=True),
+    Route("POST", "/api/staged", lambda h: under_way("staged", dict, h.json()), token=True),
+    Route("POST", "/api/draft", lambda h: under_way("draft", str, h.json()), token=True),
+    Route("POST", "/api/jump", lambda h: jump(h.json()), token=True),
+    Route("POST", "/api/close-panes", lambda h: close_panes(h.json()), token=True),
+    Route("GET", "/api/start", lambda h: (200, start_form())),
+    Route("GET", "/api/dir?path=", lambda h: (200, {"dir": typed_dir(h.query().get("path", [""])[0])})),
+    Route("POST", "/api/start", lambda h: start(h.json()), token=True),
+    Route("POST", "/api/resume", lambda h: resume(h.json()), token=True, unforked=True),
+    Route("POST", "/api/fork", lambda h: fork(h.json()), token=True),
+    Route("POST", "/api/release", lambda h: release(h.json()), token=True),
+    Route("POST", "/api/receive", lambda h: receive(h.json()), token=True),
+    Route("POST", "/api/serve", lambda h: share(h.json()), tool=no_page),
+    Route("GET", "/api/hub", lambda h: (200, {**rail_index(hub_view()), "host": HOST, "peers": sorted(PEERS)})),
+    Route("GET", "/api/sessions", lambda h: (200, own_sessions())),
+    Route("GET", "/api/token", lambda h: (200, {"token": TOKEN}), tool=local_tool),
+    Route("*", RELAY + "<host>/<path>", lambda h: h.relay(), guarded=False),
+    Route("GET", "/api/u/<key>", lambda h: unit_answer(urllib.parse.unquote(h.rest))),
+    Route("GET", "/diff?tracker=&ticket=", lambda h: h.diff()),
+    Route("GET", "/f/<path>", lambda h: h.file()),
+    Route("POST", "/f/<file>", lambda h: h.save()),
+    Route("GET", "/events/pages", lambda h: h.stream(pages=True)),
+    Route("GET", "/.health", lambda h: h.send_json({"saves": diffview is not None, "url": URL}, headers={"Access-Control-Allow-Origin": ONE_ADDRESS})),
+    Route("GET", TRELLIS_PATH + "/<name>", lambda h: h.trellis()),
+)
+"""Every address the hub answers at."""
+
+EXACT = {(r.method, r.address.partition("?")[0]): r for r in ROUTES if "<" not in r.address}
+OPEN = [(r, r.address.partition("<")[0]) for r in ROUTES if "<" in r.address]
+
+
+def route(method: str, path: str) -> tuple[Route, str] | None:
+    """The route a request for `path` takes, and the rest of the path its address leaves open."""
+    for m in (method, "*"):
+        if found := EXACT.get((m, path)):
+            return found, ""
+    return next(((r, path.removeprefix(start)) for r, start in OPEN if r.method in (method, "*") and path.startswith(start)), None)
+
+
+def typed_dir(asked: str) -> bool:
+    """Whether a path typed into the start form, ~ expanded, is a directory here."""
+    return bool(asked) and Path(asked).expanduser().is_dir()
+
+
+def unit_answer(key: str) -> tuple[int, dict]:
+    view = unit_read(key)
+    return (200, view) if view else (404, {"error": "no such unit"})
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"  # Chromium revalidates by an ETag only on an HTTP/1.1 response
 
@@ -5347,72 +5440,101 @@ class Handler(BaseHTTPRequestHandler):
         return self.headers.get("Origin") in (None, *self.mine())
 
     def do_GET(self):
+        self.answer(urllib.parse.urlsplit(self.path).path)
+
+    def do_POST(self):
+        self.answer(urllib.parse.unquote(urllib.parse.urlsplit(self.path).path))
+
+    def answer(self, path: str) -> None:
+        """A request answered by the route its path takes (ROUTES). A failure of a route's JSON answer is the
+        client's, a request it could not read, but for the hub's own disk failing it."""
         if not self.local():
             return self.send(403, b"forbidden", "text/plain")
+        found, self.rest = route(self.command, path) or (None, "")
+        if self.command == "POST" and (not found or found.guarded) and self.write_refused(path):
+            return
+        if not found:
+            return self.send(404, b"not found", "text/plain") if self.command == "GET" else self.send_json({"error": "no such route"}, 404)
+        if found.tool and not found.tool(self):
+            return self.send_json({"error": f"only a local tool asks {found.address}"}, 403)
+        try:
+            said = found.answer(self)
+        except (KeyError, ValueError, TypeError) as e:
+            said = 400, {"error": f"{type(e).__name__}: {e}"}
+        except OSError as e:  # the hub's own disk failed it, a file it keeps unreadable or a write refused
+            said = 500, {"error": f"{type(e).__name__}: {e}"}
+        if said:
+            self.send_json(said[1], said[0])
+
+    def json(self):
+        return json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+
+    def query(self) -> dict[str, list[str]]:
+        return urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+
+    def tab(self) -> None:
+        raw = TAB.read_bytes()
+        tab = raw.decode().replace('"__RESTART__"', json.dumps(restart_command())).replace('"__CODE__"', json.dumps(tab_version(raw)))
+        tab = tab.replace("__TOKEN__", TOKEN if top_level(self.headers) else "").replace("__TRELLIS__", TRELLIS_PATH)
+        self.send(200, tab.encode(), "text/html; charset=utf-8")
+
+    def trellis(self) -> None:
+        if self.rest not in TRELLIS:
+            return self.send(404, b"not found", "text/plain")
+        try:
+            body = (file := trellis(self.rest)).read_bytes()
+            self.send(200, body, content_type(file, body), {"Cache-Control": IMMUTABLE})
+        except OSError as e:
+            print(f"trellis {self.rest}: {e}", file=sys.stderr, flush=True)
+            self.send(502, f"trellis could not be served: {e}".encode(), "text/plain")
+
+    def stand_in(self) -> None:
+        view = unit_read(urllib.parse.unquote(self.rest))
+        self.send_page(stand_in_page(view)) if view else self.send(404, b"no such unit", "text/plain")
+
+    def diff(self) -> None:
+        query = self.query()
+        page, status, why = render_diff(Path(query.get("tracker", [""])[0]), query.get("ticket", [""])[0])
+        if not page:
+            return self.send(status, why.encode(), "text/plain; charset=utf-8")
+        self.send(302, b"", "text/plain", {"Location": "/f" + urllib.parse.quote(str(page))})
+
+    def file(self) -> None:
         parts = urllib.parse.urlsplit(self.path)
-        path = parts.path
-        if path.startswith(RELAY):
-            return self.relay("GET")
-        if path == "/.health":  # a diffview page asks this before it offers its comment controls
-            return self.send_json({"saves": diffview is not None, "url": URL}, headers={"Access-Control-Allow-Origin": ONE_ADDRESS})
-        if path.startswith("/c/"):  # a container view's address, from before units
-            return self.send(302, b"", "text/plain", {"Location": "/"})
-        if path == "/" or path.startswith("/u/"):
-            raw = TAB.read_bytes()
-            tab = raw.decode().replace('"__RESTART__"', json.dumps(restart_command())).replace('"__CODE__"', json.dumps(tab_version(raw)))
-            tab = tab.replace("__TOKEN__", TOKEN if top_level(self.headers) else "").replace("__TRELLIS__", TRELLIS_PATH)
-            return self.send(200, tab.encode(), "text/html; charset=utf-8")
-        if path.startswith(TRELLIS_PATH + "/") and (name := path.removeprefix(TRELLIS_PATH + "/")) in TRELLIS:
-            try:
-                body = (file := trellis(name)).read_bytes()
-                return self.send(200, body, content_type(file, body), {"Cache-Control": IMMUTABLE})
-            except OSError as e:
-                print(f"trellis {name}: {e}", file=sys.stderr, flush=True)
-                return self.send(502, f"trellis could not be served: {e}".encode(), "text/plain")
-        if path == "/api/hub":
-            return self.send_json({**rail_index(hub_view()), "host": HOST, "peers": sorted(PEERS)})
-        if path == "/api/token":  # to a local tool alone: a hub that relays this one
-            if self.on_socket() and top_level(self.headers) and not self.headers.get("X-Forwarded-Host"):
-                return self.send_json({"token": TOKEN})
+        target = Path(urllib.parse.unquote(parts.path.removeprefix("/f"))).resolve()
+        if not servable(target):
+            return self.send(403, b"not a page the hub serves", "text/plain")
+        if diffview and (page := diffview.page_beside(target, TOLD)) and page.is_file():
+            TOLD_PAGES.follow(page)
+        if diffview and (page := diffview.page_beside(target, (".watch.json",))) and page.is_file():
+            return self.send_json(diffview.watch_record(page))  # with whether its watcher still runs
+        if not target.exists() and diffview and diffview.is_beside_page(target):
+            return self.send(200, b"null", "application/json")  # nothing saved beside the page yet
+        if target.is_dir() and not parts.path.endswith("/"):  # the pages in it link relative to it
+            return self.send(301, b"", "text/plain", {"Location": parts.path + "/" + (f"?{parts.query}" if parts.query else "")})
+        self.send_file(target)
+
+    def save(self) -> tuple[int, dict] | None:
+        """A diffview page's write beside it: its state, or a request for its summary again."""
+        if not diffview:
+            return 404, {"error": "no such route"}
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        target = Path("/" + self.rest).resolve()
+        if servable(target) and diffview.is_beside_page(target, (".summary.json",)):
+            page = diffview.page_beside(target)
+            if diffview.request_summary(page) or diffview.retry_summary(page):
+                return self.send(204, b"", "text/plain")
+            return self.send(409, b"no diffview watcher runs for this page, and its summary has not failed", "text/plain")
+        if not servable(target) or not diffview.is_state_file(target):
             return self.send(403, b"forbidden", "text/plain")
-        if path == "/api/start":
-            return self.send_json(start_form())
-        if path == "/api/dir":
-            asked = urllib.parse.parse_qs(parts.query).get("path", [""])[0]
-            return self.send_json({"dir": bool(asked) and Path(asked).expanduser().is_dir()})
-        if path == "/api/sessions":
-            return self.send_json(own_sessions())
-        if path.startswith("/api/u/"):
-            key = urllib.parse.unquote(path.removeprefix("/api/u/"))
-            view = unit_read(key)
-            return self.send_json(view) if view else self.send_json({"error": "no such unit"}, 404)
-        if path == "/events":
-            return self.stream()
-        if path == "/events/pages":
-            return self.stream(pages=True)
-        if key := stand_in_key(path):
-            view = unit_read(key)
-            return self.send_page(stand_in_page(view)) if view else self.send(404, b"no such unit", "text/plain")
-        if path == "/diff":
-            query = urllib.parse.parse_qs(parts.query)
-            page, status, why = render_diff(Path(query.get("tracker", [""])[0]), query.get("ticket", [""])[0])
-            if not page:
-                return self.send(status, why.encode(), "text/plain; charset=utf-8")
-            return self.send(302, b"", "text/plain", {"Location": "/f" + urllib.parse.quote(str(page))})
-        if path.startswith("/f/"):
-            target = Path(urllib.parse.unquote(path.removeprefix("/f"))).resolve()
-            if not servable(target):
-                return self.send(403, b"not a page the hub serves", "text/plain")
-            if diffview and (page := diffview.page_beside(target, TOLD)) and page.is_file():
-                TOLD_PAGES.follow(page)
-            if diffview and (page := diffview.page_beside(target, (".watch.json",))) and page.is_file():
-                return self.send_json(diffview.watch_record(page))  # with whether its watcher still runs
-            if not target.exists() and diffview and diffview.is_beside_page(target):
-                return self.send(200, b"null", "application/json")  # nothing saved beside the page yet
-            if target.is_dir() and not path.endswith("/"):  # the pages in it link relative to it
-                return self.send(301, b"", "text/plain", {"Location": path + "/" + (f"?{parts.query}" if parts.query else "")})
-            return self.send_file(target)
-        self.send(404, b"not found", "text/plain")
+        code, body = diffview.write_state(target, raw)
+        self.send(code, body, "application/json" if code == 409 else "text/plain")
+
+    def drop(self) -> tuple[int, dict]:
+        query, size = self.query(), int(self.headers.get("Content-Length") or 0)
+        if size > DROP_LIMIT:
+            return 413, {"error": f"over {DROP_LIMIT // 2**20} MB; give the session its path instead"}
+        return drop(query.get("unit", [None])[0], query.get("name", [""])[0], self.rfile.read(size))
 
     def stream(self, pages: bool = False) -> None:
         """A listener goes the moment its tab closes rather than at the next write that fails. One to the pages' events
@@ -5450,20 +5572,21 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 (page_listeners if pages else listeners).remove(q)
 
-    def relay(self, method: str) -> None:
+    def relay(self) -> None:
         """A request under /h/<host>/, carried to that host's hub as the same request to its own path. This hub's
         guards go first, as they would on its own routes; the peer then sees what a page of this hub's origin sent
         through `tailscale serve`, with the peer's token in place of this hub's."""
-        parts = urllib.parse.urlsplit(self.path)
+        method, parts = self.command, urllib.parse.urlsplit(self.path)
         host, _, rest = parts.path.removeprefix(RELAY).partition("/")
         host, path = urllib.parse.unquote(host), "/" + rest
         asked = urllib.parse.unquote(path)
+        carried = (route(method, asked) or (None,))[0]
         if host not in PEERS:
             return self.send(404, f"this hub relays no host {host}".encode(), "text/plain")
         if path == "/" or path.startswith("/u/"):  # the peer's own hub tab: this one shows its units
             tab = f"/u/{urllib.parse.quote(host)}/{path.removeprefix('/u/')}" if path.startswith("/u/") else "/"
             return self.send(302, b"", "text/plain", {"Location": tab})
-        if asked in ("/api/token", "/api/serve"):  # this hub's to know, and local tools' to ask
+        if carried and carried.tool:  # this hub's to know, and local tools' to ask
             return self.send(403, b"forbidden", "text/plain")
         body = None
         if method == "POST":
@@ -5473,7 +5596,7 @@ class Handler(BaseHTTPRequestHandler):
             if size > DROP_LIMIT:  # the relay holds a body whole, so every one it carries has the drop's limit
                 return self.send_json({"error": f"over {DROP_LIMIT // 2**20} MB; give the session its path instead"}, 413)
             body = self.rfile.read(size)
-            if asked in ("/api/type", "/api/enter", "/api/hand-off", "/api/resume") and (why := relayed_refusal(host, body)):
+            if carried and carried.unforked and (why := relayed_refusal(host, body)):
                 return self.send_json({"error": why}, 409)
         tab = urllib.parse.urlsplit(self.origins()[0])
         headers = {"X-Forwarded-Host": tab.netloc, "X-Forwarded-Proto": tab.scheme,
@@ -5482,7 +5605,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.relay_stream(host, asked, headers)
         headers["Accept-Encoding"] = "gzip"  # compressed from the peer too, held here decompressed, for send() to compress again
         target = path + (f"?{parts.query}" if parts.query else "")
-        tokened = method == "POST" and asked in TOKENED
+        tokened = bool(carried and carried.token)
         wait = read_wait(host) if kept_read(asked) or asked == "/api/sessions" else LONG_WAIT
         try:
             for again in (False, True):
@@ -5614,83 +5737,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self.own_origin():
             self.send(403, b"forbidden", "text/plain")
             return True
-        if path in TOKENED and not secrets.compare_digest(self.headers.get("X-Hub-Token") or "", TOKEN):
+        if (found := route("POST", path)) and found[0].token and not secrets.compare_digest(self.headers.get("X-Hub-Token") or "", TOKEN):
             self.send_json({"error": "only the hub tab itself acts on a session; reload the tab if it is one"}, 403)
             return True
         return False
-
-    def do_POST(self):
-        if not self.local():
-            return self.send(403, b"forbidden", "text/plain")
-        if self.path.startswith(RELAY):
-            return self.relay("POST")
-        path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
-        if self.write_refused(path):
-            return
-        if path.startswith("/f/") and diffview:
-            raw = self.rfile.read(int(self.headers["Content-Length"]))
-            target = Path(path.removeprefix("/f")).resolve()
-            if servable(target) and diffview.is_beside_page(target, (".summary.json",)):
-                page = diffview.page_beside(target)
-                if diffview.request_summary(page) or diffview.retry_summary(page):
-                    return self.send(204, b"", "text/plain")
-                return self.send(409, b"no diffview watcher runs for this page, and its summary has not failed", "text/plain")
-            if not servable(target) or not diffview.is_state_file(target):
-                return self.send(403, b"forbidden", "text/plain")
-            code, body = diffview.write_state(target, raw)
-            return self.send(code, body, "application/json" if code == 409 else "text/plain")
-        if path == "/api/drop":
-            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-            size = int(self.headers.get("Content-Length") or 0)
-            if size > DROP_LIMIT:
-                return self.send_json({"error": f"over {DROP_LIMIT // 2**20} MB; give the session its path instead"}, 413)
-            try:
-                code, answer = drop(query.get("unit", [None])[0], query.get("name", [""])[0], self.rfile.read(size))
-            except OSError as e:
-                code, answer = 500, {"error": f"{type(e).__name__}: {e}"}
-            return self.send_json(answer, code)
-        try:
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
-            if path == "/api/open":
-                code, answer = open_page(body, self.origins(), from_page=self.headers.get("Origin") is not None)
-            elif path == "/api/copies":
-                code, answer = copying(body, self.origins())
-            elif path == "/api/serve":
-                # a page in the hub tab must not widen what it can read
-                code, answer = (403, {"error": "only a local tool may share"}) if self.headers.get("Origin") else share(body)
-            elif path == "/api/type":
-                code, answer = type_into(body)
-            elif path == "/api/enter":
-                code, answer = enter_into(body)
-            elif path == "/api/staged":
-                code, answer = under_way("staged", dict, body)
-            elif path == "/api/draft":
-                code, answer = under_way("draft", str, body)
-            elif path == "/api/hand-off":
-                code, answer = hand_off(body)
-            elif path == "/api/jump":
-                code, answer = jump(body)
-            elif path == "/api/close-panes":
-                code, answer = close_panes(body)
-            elif path == "/api/start":
-                code, answer = start(body)
-            elif path == "/api/resume":
-                code, answer = resume(body)
-            elif path == "/api/fork":
-                code, answer = fork(body)
-            elif path == "/api/release":
-                code, answer = release(body)
-            elif path == "/api/receive":
-                code, answer = receive(body)
-            elif path in ("/api/close", "/api/visit", "/api/dismiss", "/api/recall", "/api/pin", "/api/unpin"):
-                code, answer = mark(path.removeprefix("/api/"), body)
-            else:
-                code, answer = 404, {"error": "no such route"}
-        except (KeyError, ValueError, TypeError) as e:
-            code, answer = 400, {"error": f"{type(e).__name__}: {e}"}
-        except OSError as e:  # the hub's own disk failed it, a file it keeps unreadable or a write refused
-            code, answer = 500, {"error": f"{type(e).__name__}: {e}"}
-        self.send_json(answer, code)
 
 
 def view_digest() -> dict:
