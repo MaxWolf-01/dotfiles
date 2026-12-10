@@ -8,7 +8,8 @@ whenever the week's used share is below a pace line, so quota that would lapse a
 
 `quota-spender run` is the controller, a service on pc. The line is `100 × (1 − t/168)` percent for `t` hours until
 the reset, from `window_hours` before it, and 100 from `all_in_hours` before it; before the window it starts nothing.
-Below the line it starts the backlog's highest-ranked kind whose cost fits under the gap, up to `max_running` at once.
+Below the line it starts the backlog's highest-ranked kind whose cost fits under the gap, one of a kind and up to
+`max_running` at once.
 A job is `claude -p` on the personal profile, in a worktree of its kind's repo on a branch `spend/<job>`. A job the
 controller stopped (a pause, the reset) is resumed, with `claude --resume`, before any new one starts.
 
@@ -25,9 +26,10 @@ State JSON (`status --json`, and each line `watch` prints):
     {"at": "ISO time", "mode": "off|idle|armed|spending|paused", "pause": null|"spawn"|"run",
      "used": int|null, "line": float|null, "gap": float|null, "resets_at": "ISO time"|null,
      "jobs": [{"job": str, "kind": str, "since": "ISO time", "mtok": float}], "stopped": int,
-     "burn": {"hours": float, "used": float, "spender": float|null, "max": float|null}|null, "error": str|null}
+     "burn": {"hours": float, "used": float, "spender": float|null, "max": float|null}|null, "error": str|null,
+     "says": str, "detail": str}
 
-`gap` is line minus used, in points; `mtok` a job's tokens weighted by type, in millions; `burn` the last hour's use
+`says` is the state in one line, `detail` in a line per fact. `gap` is line minus used, in points; `mtok` a job's tokens weighted by type, in millions; `burn` the last hour's use
 in points per hour, the spender's share by `burn`'s rule below. `off` is a controller that is not running.
 
 Examples:
@@ -94,7 +96,7 @@ class Status:
 
     def run(self) -> None:
         state = read_state()
-        print(json.dumps(state) if self.as_json else state_text(state))
+        print(json.dumps(state) if self.as_json else state["detail"])
 
 
 @dataclass(frozen=True)
@@ -213,8 +215,6 @@ class Kind:
     cost: float
     model: str = "opus"
     effort: str = "medium"
-    permission_mode: str = "auto"
-    max_running: int = 1
 
 
 @dataclass(frozen=True)
@@ -235,6 +235,8 @@ def load_backlog(path: Path) -> Backlog:
         die(f"the backlog {path} has a field this version does not know: {e}")
     if len({k.name for k in kinds}) != len(kinds):
         die(f"the backlog {path} names a kind twice")
+    if any(k.cost <= 0 for k in kinds):
+        die(f"the backlog {path} gives a kind no cost: every job spends some of the week")
     return Backlog(settings, kinds)
 
 
@@ -281,7 +283,8 @@ def decide(hours_left: float | None, used: float | None, pause: str | None, back
            stopped: tuple[Stopped, ...]) -> Decision:
     """Which jobs to start and stop now: none starts outside the window, while paused, or at or past the line; a
     pause on `run` and the window's end stop every running one. Below the line, the stopped jobs come first, then the
-    kinds in rank order, each only while its cost fits under the gap less the cost of what runs."""
+    kinds in rank order, one of a kind at a time, each only while its cost fits under the gap less the cost of what
+    runs."""
     s, kinds = backlog.settings, {k.name: k for k in backlog.kinds}
     everyone = tuple(r.job for r in running)
     at = None if hours_left is None else line(hours_left, s)
@@ -293,19 +296,17 @@ def decide(hours_left: float | None, used: float | None, pause: str | None, back
         return Decision("paused")
     cost = lambda kind: kinds[kind].cost if kind in kinds else 0.0
     free = at - used - sum(cost(r.kind) for r in running)
-    count = {k: sum(r.kind == k for r in running) for k in kinds}
+    busy = {r.kind for r in running}
     starts = []
     candidates = [Start(st.kind, st) for st in stopped if st.kind in kinds] + [Start(k.name) for k in backlog.kinds]
     for c in candidates:
         if len(running) + len(starts) >= s.max_running:
             break
-        if free <= 0:
-            break
-        if cost(c.kind) > free or (c.resume is None and count[c.kind] >= kinds[c.kind].max_running):
+        if cost(c.kind) > free or c.kind in busy:
             continue
         starts.append(c)
         free -= cost(c.kind)
-        count[c.kind] += 1
+        busy.add(c.kind)
     return Decision("spending" if running or starts else "armed", start=tuple(starts))
 
 
@@ -365,9 +366,9 @@ def jobs_of(records: list[dict], s: Settings) -> list[dict]:
     return list(jobs.values())
 
 
-def burn_rate(records: list[dict], s: Settings, now: float, hours: float = 1.0) -> dict | None:
-    """The last `hours`' burn, in points per hour, from the snapshots in it and the one before it."""
-    since = iso(now - hours * 3600)
+def burn_rate(records: list[dict], s: Settings, now: float) -> dict | None:
+    """The last hour's burn, in points per hour, from the snapshots in it and the one before it."""
+    since = iso(now - 3600)
     snaps = [r for r in records if r["type"] == "snapshot"]
     before = [r for r in snaps if r["at"] <= since][-1:]
     recent = before + [r for r in records if r["at"] > since]
@@ -424,8 +425,6 @@ class Controller:
         self.backlog, self.s = backlog, backlog.settings
         self.jobs: dict[str, Job] = {}
         self.reading: dict | None = None
-        self.window: str | None = None
-        """The reset of the last reading, whose log takes what is logged while no reading comes."""
         self.error: str | None = None
         self.next_poll = 0.0
         self.mode = "idle"
@@ -461,9 +460,11 @@ class Controller:
                           tuple(Running(j.job, j.kind) for j in self.jobs.values()), tuple(read_stopped()))
         for job in decision.stop:
             self.stop(self.jobs[job])
-        for start in decision.start:
+        # No job starts on a reading a failed poll left standing; what runs goes on.
+        for start in () if self.error else decision.start:
             self.start(start, now)
-        self.mode = decision.mode if not (decision.mode == "armed" and self.jobs) else "spending"
+        busy = decision.mode in ("armed", "spending")
+        self.mode = ("spending" if self.jobs else "armed") if busy else decision.mode
         self.publish(now)
 
     def poll(self, now: float) -> None:
@@ -477,9 +478,8 @@ class Controller:
             reading, self.error = None, f"no usage reading from `{shlex.join(self.quota)}`: {e}"
         for j in self.jobs.values():  # into the window they were spent in, before a new reading moves it on
             self.log_tokens(j, now)
-        self.reading = reading
         if reading is not None:
-            self.window = reading["resets_at"]
+            self.reading = reading
             self.log({"type": "snapshot", "used": reading["used"]}, now)
         inside = self.reading is not None and line((parse(self.reading["resets_at"]) - now) / 3600, self.s) is not None
         self.next_poll = now + (self.s.poll_minutes * 60 if inside or self.jobs else 3600)
@@ -510,8 +510,9 @@ class Controller:
 
     def start(self, start: Start, now: float) -> None:
         kind = next(k for k in self.backlog.kinds if k.name == start.kind)
-        flags = ["--model", kind.model, "--effort", kind.effort, "--permission-mode", kind.permission_mode,
-                 "--output-format", "stream-json", "--verbose"]
+        # P5: the prompt says why; these make it so.
+        flags = ["--model", kind.model, "--effort", kind.effort, "--permission-mode", "auto",
+                 "--disallowedTools", *DENIED, "--output-format", "stream-json", "--verbose"]
         if start.resume:
             st = start.resume
             job, session, where, branch = st.job, st.session, st.dir, f"spend/{st.job}"
@@ -582,16 +583,16 @@ class Controller:
             j.logged = total
 
     def log(self, record: dict, now: float) -> None:
-        if self.window is None:
+        if self.reading is None:
             return
-        with (DIR / "log" / f"{self.window}.jsonl").open("a") as f:
+        with (DIR / "log" / f"{self.reading['resets_at']}.jsonl").open("a") as f:
             f.write(json.dumps({"at": iso(now), **record}) + "\n")
 
     def publish(self, now: float) -> None:
         reading = self.reading
         hours_left = (parse(reading["resets_at"]) - now) / 3600 if reading else None
         at = line(hours_left, self.s) if hours_left is not None else None
-        records = read_log(DIR / "log" / f"{self.window}.jsonl") if self.window else []
+        records = read_log(DIR / "log" / f"{reading['resets_at']}.jsonl") if reading else []
         state = {"mode": self.mode, "pause": pause_state(), "used": reading and reading["used"],
                  "line": None if at is None else round(at, 2),
                  "gap": None if at is None else round(at - reading["used"], 2),
@@ -599,6 +600,7 @@ class Controller:
                  "jobs": [{"job": j.job, "kind": j.kind, "since": iso(j.since),
                            "mtok": round(weighted(j.tokens(), self.s), 3)} for j in self.jobs.values()],
                  "stopped": len(read_stopped()), "burn": burn_rate(records, self.s, now), "error": self.error}
+        state = described(state)
         previous = read_state()
         if {k: v for k, v in previous.items() if k != "at"} != state:
             write_atomic(DIR / "state.json", json.dumps({"at": iso(now), **state}) + "\n")
@@ -606,9 +608,10 @@ class Controller:
     def shutdown(self) -> None:
         for j in list(self.jobs.values()):
             self.stop(j)
+        deadline = time.monotonic() + 90  # inside the unit's TimeoutStopSec
         for j in list(self.jobs.values()):
             try:
-                j.proc.wait(timeout=60)
+                j.proc.wait(timeout=max(deadline - time.monotonic(), 0))
             except subprocess.TimeoutExpired:
                 os.killpg(j.proc.pid, signal.SIGKILL)
             os.set_blocking(j.proc.stdout.fileno(), True)
@@ -616,9 +619,14 @@ class Controller:
             self.ended(j)
         self.mode = "off"
         state = read_state()
-        write_atomic(DIR / "state.json", json.dumps({**state, "at": iso(time.time()), "mode": "off", "jobs": []}) + "\n")
+        off = described({**state, "mode": "off", "jobs": [], "stopped": len(read_stopped())})
+        write_atomic(DIR / "state.json", json.dumps({**off, "at": iso(time.time())}) + "\n")
 
 
+
+DENIED = ["Bash(git push:*)", "Bash(git merge:*)", "Bash(git rebase:*)", "Bash(git update-ref:*)",
+          "Bash(git switch:*)", "Bash(git checkout -b:*)", "Bash(git branch:*)", "Bash(gh:*)"]
+"""What a job may not run: anything that would move a branch other than its own, or reach GitHub."""
 
 PROMPT_RULES = """
 
@@ -653,8 +661,8 @@ def read_state() -> dict:
     try:
         return json.loads((DIR / "state.json").read_text())
     except (OSError, ValueError):
-        return {"at": None, "mode": "off", "pause": pause_state(), "used": None, "line": None, "gap": None,
-                "resets_at": None, "jobs": [], "stopped": 0, "burn": None, "error": None}
+        return described({"at": None, "mode": "off", "pause": pause_state(), "used": None, "line": None, "gap": None,
+                          "resets_at": None, "jobs": [], "stopped": 0, "burn": None, "error": None})
 
 
 def read_stopped() -> list[Stopped]:
@@ -696,25 +704,34 @@ def parse(at: str) -> float:
     return datetime.fromisoformat(at).timestamp()
 
 
-def state_text(state: dict) -> str:
-    mode = state["mode"]
-    out = [f"{mode}" + (f" (paused: {state['pause']})" if state.get("pause") and mode != "paused" else "")]
-    if mode == "paused":
-        out[0] = f"paused: {'no job starts' if state['pause'] == 'spawn' else 'no job starts or runs'}"
-    if state.get("resets_at"):
-        out.append(f"used {state['used']}% of the week, resets {state['resets_at']}")
+def described(state: dict) -> dict:
+    """The state with its words: `says`, one line, and `detail`, a line per fact; the panel dot, the hub's rail and
+    `status` all show these."""
+    mode, pause, gap = state["mode"], state.get("pause"), state.get("gap")
+    says = {"off": "off: not running", "idle": "idle: the reset is more than a window off",
+            "spending": "spending",
+            "armed": "armed: " + ("on or past the line" if gap is None or gap <= 0 else "no job's cost fits the gap"),
+            "paused": "paused: " + ("no job starts or runs" if pause == "run" else "no job starts; running ones finish"),
+            }.get(mode, mode)
+    detail, short = [says], [says.split(":")[0] + (", jobs stopped" if mode == "paused" and pause == "run" else "")]
+    if state.get("used") is not None:
+        detail.append(f"week {state['used']}% used, resets {state['resets_at']}")
     if state.get("line") is not None:
-        out.append(f"line {state['line']:.1f}%, gap {state['gap']:+.1f} points")
-    for j in state.get("jobs") or []:
-        out.append(f"running {j['job']} since {j['since']}, {j['mtok']:.2f} Mtok")
-    if state.get("stopped"):
-        out.append(f"{state['stopped']} stopped, to resume")
+        detail.append(f"line {state['line']:.1f}%, gap {gap:.1f} points")
+        short.append(f"gap {gap:.1f}")
     if b := state.get("burn"):
-        share = "" if b["spender"] is None else f" (spender {b['spender']}, max {b['max']})"
-        out.append(f"burn {b['used']} points/h over the last {b['hours']} h{share}")
+        share = "" if b["spender"] is None else f": spender {b['spender']}, max {b['max']}"
+        detail.append(f"burn {b['used']} points/h over {b['hours']} h{share}")
+        short.append(f"{b['used']}/h" + ("" if b["spender"] is None else f" (spender {b['spender']})"))
+    for j in state.get("jobs") or []:
+        detail.append(f"running {j['kind']}, {j['mtok']:.2f} Mtok")
+    if jobs := len(state.get("jobs") or []):
+        short.append(f"{jobs} job{'s' if jobs > 1 else ''}")
+    if state.get("stopped"):
+        detail.append(f"{state['stopped']} stopped, to resume")
     if state.get("error"):
-        out.append(f"error: {state['error']}")
-    return "\n".join(out)
+        detail.append(state["error"])
+    return {**state, "says": " · ".join(short), "detail": "\n".join(detail)}
 
 
 # --- inotify, which the stdlib does not reach

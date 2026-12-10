@@ -165,28 +165,10 @@ class Dot extends PanelMenu.Button {
     }
 });
 
-const SAYS = {
-    off: 'not running on pc',
-    unknown: 'unknown',
-    idle: 'idle: the reset is more than a day off',
-    armed: 'armed: on or past the line',
-    spending: 'spending',
-};
-
-// The hover detail; the hub's rail shows the same (bin/container-hub.html, spenderLine).
-function describe({mode, pause, used, line, gap, jobs, stopped, burn, error}) {
-    const lines = [mode === 'paused'
-        ? `paused: ${pause === 'run' ? 'no job starts or runs' : 'no job starts; running ones finish'}`
-        : SAYS[mode] ?? mode];
-    if (typeof used === 'number')
-        lines.push(`week ${used}% used` + (typeof line === 'number' ? `, line ${line.toFixed(1)}%, gap ${gap.toFixed(1)} points` : ''));
-    if (burn)
-        lines.push(`burn ${burn.used} points/h` + (burn.spender === null ? '' : `: spender ${burn.spender}, max ${burn.max}`));
-    for (const j of jobs ?? [])
-        lines.push(`running ${j.kind}, ${j.mtok.toFixed(2)} Mtok`);
-    if (stopped)
-        lines.push(`${stopped} stopped, to resume`);
-    if (error)
+// The hover detail: the spender's own words for its state (`quota-spender --help`, detail), and what a click does.
+function describe({mode, pause, detail, error}) {
+    const lines = [detail ?? mode];
+    if (!detail && error)
         lines.push(error);
     if (MODES.includes(mode))
         lines.push(pause ? 'click: resume' : 'click: pause starting; right click: also stop running jobs');

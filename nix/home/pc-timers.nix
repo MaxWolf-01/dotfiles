@@ -447,6 +447,9 @@ in
       ];
       ExecStart = "${dotfiles}/bin/quota-spender run";
       TimeoutStopSec = "2min";
+      # The stop reaches the controller alone, which stops its jobs resumably;
+      # a job systemd ended itself would be logged failed and never resumed.
+      KillMode = "mixed";
       Restart = "on-failure";
       RestartSec = "30s";
     };
