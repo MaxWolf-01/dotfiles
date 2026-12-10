@@ -22,13 +22,16 @@
 #
 # Startup lives here, not in ~/.config/autostart: the app rewrites its own
 # .desktop file whenever its "start on login" setting changes, which would drop
-# the environment above. Leave that setting off in the app. The app grid entry
-# runs the AppImage with the same environment; launched while the app runs, that
-# copy only brings the running app's window forward and quits.
+# the environment above. Leave that setting off in the app.
+#
+# The app grid entry is the app's own, written by the app, and runs the AppImage
+# without that environment. Launched while the unit runs, that copy only brings
+# the running app's window forward and quits. Launched while the unit is down,
+# it runs the app over FUSE; `systemctl --user start vibe-typer` instead.
 #
 # X-SwitchMethod: a switch leaves the running app alone rather than restart it
 # mid-dictation. A changed unit applies at the next start.
-{ config, lib, ... }:
+{ config, ... }:
 let
   appImage = "${config.home.homeDirectory}/applications/VibeTyper.AppImage";
   environment = [
@@ -52,16 +55,5 @@ in
       RestartSec = 5;
     };
     Install.WantedBy = [ "graphical-session.target" ];
-  };
-
-  xdg.desktopEntries.vibe-typer = {
-    name = "Vibe Typer";
-    # Copied out of the AppImage's own icon theme, whose extracted tree is named
-    # after the version's hash and deleted after 30 days unread.
-    icon = toString ../../desktop/icons/vibe-typer.png;
-    exec = "env ${lib.concatStringsSep " " environment} ${appImage}";
-    type = "Application";
-    categories = [ "Utility" ];
-    terminal = false;
   };
 }
