@@ -164,7 +164,7 @@ in
     }
   ];
 
-  # read by the hub (its --profiles, by default)
+  # where the hub reads them (PROFILES in bin/container-hub)
   config.xdg.configFile."container-hub/profiles.json".text = builtins.toJSON {
     default = cfg.defaultProfile;
     inherit (cfg) profiles;
