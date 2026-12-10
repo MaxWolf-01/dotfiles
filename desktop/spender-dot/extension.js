@@ -1,7 +1,7 @@
 // The spender dot: the quota spender on pc, as `quota-spender watch` streams
 // its state over ssh (`quota-spender --help` has the modes and the fields). A
-// click pauses it from starting jobs, a right click also stops the running
-// ones, and a click on a paused dot resumes it.
+// click pauses the drain from starting anything new, a right click also stops
+// its running runs, and a click on a paused dot resumes it.
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -12,7 +12,10 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 
-const SPENDER = ['ssh', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=30', 'pc', 'bin/quota-spender'];
+// A non-interactive ssh to pc has no ~/.nix-profile/bin on its PATH, where uv is; the remote shell reads the
+// assignment.
+const SPENDER = ['ssh', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=30', 'pc',
+    'PATH=$HOME/.nix-profile/bin:$PATH', 'bin/quota-spender'];
 const MODES = ['idle', 'armed', 'spending', 'paused'];
 // No event says pc is back after the stream broke, beyond a change of network.
 const RETRY_SECONDS = 60;
@@ -98,7 +101,7 @@ class Dot extends PanelMenu.Button {
     _show(shown) {
         this._shown = shown;
         const mode = MODES.includes(shown.mode) ? shown.mode : shown.mode === 'off' ? 'idle' : 'unknown';
-        this._dot.style_class = `spender-dot spender-dot-${mode}`;
+        this._dot.style_class = `spender-dot spender-dot-${shown.error ? 'error' : mode}`;
         this._updateLabel();
     }
 
@@ -171,7 +174,7 @@ function describe({mode, pause, detail, error}) {
     if (!detail && error)
         lines.push(error);
     if (MODES.includes(mode))
-        lines.push(pause ? 'click: resume' : 'click: pause starting; right click: also stop running jobs');
+        lines.push(pause ? 'click: resume' : 'click: pause starting; right click: also stop running runs');
     return lines.join('\n');
 }
 

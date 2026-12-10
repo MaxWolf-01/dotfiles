@@ -3,34 +3,41 @@
 # requires-python = ">=3.11"
 # dependencies = ["tyro"]
 # ///
-"""The quota spender: in the last day before the personal account's weekly reset, it starts jobs from a backlog
-whenever the week's used share is below a pace line, so quota that would lapse at the reset does useful work.
+"""The quota spender: in the last day before the personal account's weekly reset, it opens a usage drain whenever the
+week's used share is below a pace line, and tells the hypervisor how much it may spend, so quota that would lapse at
+the reset does useful work. The work itself goes through the hypervisor's pipeline: tickets, orchestrators, workers.
 
-`quota-spender run` is the controller, a service on pc. The line is `100 × (1 − t/168)` percent for `t` hours until
-the reset, from `window_hours` before it, and 100 from `all_in_hours` before it; before the window it starts nothing.
-Below the line it starts the backlog's highest-ranked kind whose cost fits under the gap, one of a kind and up to
-`max_running` at once.
-A job is `claude -p` on the personal profile, in a worktree of its kind's repo on a branch `spend/<job>`. A job the
-controller stopped (a pause, the reset) is resumed, with `claude --resume`, before any new one starts.
+`quota-spender run` is the controller, a service on pc. It reads the week from the rate-limit headers Anthropic
+returns to a one-token Messages call on the personal account's setup-token (`claude_account_token personal`,
+nix/home/claude-accounts.sh); that token may not read the usage endpoint `clawd quota` asks. The headers are
+undocumented: a reply without them is an error, which keeps the last reading and starts nothing new. The line is `100 × (1 − t/168)` percent for `t` hours until
+the reset, from `window_hours` before it, and 100 from `all_in_hours` before it; before the window there is no drain.
+A reset's drain is named by that reset's time, and every ticket filed for it is filed by a commit carrying the
+trailer `Usage-drain: <drain id>`.
 
-The backlog (--backlog, default the one beside this script's repo, quota-spender/backlog.toml) holds the settings and
-the kinds, ranked by their order; each field is described there.
+The controller tells the hypervisor by running the command in $QUOTA_SPENDER_TELL (default `hv tell --ping`) with
+the message on its stdin: when the drain opens and how far behind the line the week is; when that gap moves by
+`tell_step` points; when the week catches up with the line; when a pause starts or ends; and when the reset ends the
+drain. A message that does not get through is sent again at the next poll.
+
+The settings (--settings, default quota-spender/settings.toml in this script's repo) describe each field.
 
 Everything the controller keeps is in $QUOTA_SPENDER_DIR (default ~/.local/state/quota-spender): `state.json`, what
-it is doing now; `pause`, holding `spawn` or `run` while paused; `stopped.json`, the jobs it will resume; `log/`, one
-JSON-lines file per reset with each usage snapshot and each job's start, tokens and end; `work/`, the jobs'
-worktrees.
+it is doing now; `pause`, holding `spawn` or `run` while paused; `log/`, one JSON-lines file per reset with each usage
+snapshot and each message the hypervisor got.
 
 State JSON (`status --json`, and each line `watch` prints):
 
     {"at": "ISO time", "mode": "off|idle|armed|spending|paused", "pause": null|"spawn"|"run",
-     "used": int|null, "line": float|null, "gap": float|null, "resets_at": "ISO time"|null,
-     "jobs": [{"job": str, "kind": str, "since": "ISO time", "mtok": float}], "stopped": int,
+     "used": int|null, "line": float|null, "gap": float|null, "resets_at": "ISO time"|null, "drain": str|null,
+     "told": {"at": "ISO time", "said": str}|null, "pending": str|null,
      "burn": {"hours": float, "used": float, "spender": float|null, "max": float|null}|null, "error": str|null,
      "says": str, "detail": str}
 
-`says` is the state in one line, `detail` in a line per fact. `gap` is line minus used, in points; `mtok` a job's tokens weighted by type, in millions; `burn` the last hour's use
-in points per hour, the spender's share by `burn`'s rule below. `off` is a controller that is not running.
+`idle` is outside the window; `armed` inside it, on or past the line; `spending` behind the line, the drain open;
+`off` a controller that is not running. `says` is the state in one line, `detail` in a line per fact. `gap` is line
+minus used, in points; `pending` a message the hypervisor has not got yet; `burn` the last hour's use in points per
+hour, the drain's share by `burn`'s rule below.
 
 Examples:
 
@@ -46,6 +53,7 @@ import ctypes
 import itertools
 import json
 import os
+import re
 import selectors
 import shlex
 import signal
@@ -54,8 +62,9 @@ import subprocess
 import sys
 import time
 import tomllib
-import uuid
-from dataclasses import asdict, dataclass, field
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal, NoReturn, Union
@@ -65,7 +74,11 @@ from tyro.conf import Positional, arg, subcommand
 
 REPO = Path(__file__).resolve().parents[1]
 DIR = Path(os.environ.get("QUOTA_SPENDER_DIR") or Path.home() / ".local/state/quota-spender")
+SETTINGS = REPO / "quota-spender/settings.toml"
+CORE = REPO / "nix/home/claude-accounts.sh"
+API = os.environ.get("QUOTA_SPENDER_API") or "https://api.anthropic.com"
 WEEK = 168.0
+TRAILER = "Usage-drain"
 
 
 # --- the commands
@@ -73,23 +86,24 @@ WEEK = 168.0
 
 @dataclass(frozen=True)
 class Run:
-    """The controller: polls the personal account's usage and starts and stops jobs by the pace line, until stopped.
+    """The controller: polls the personal account's usage, opens and closes the drain by the pace line and tells the
+    hypervisor, until stopped.
 
-    It wakes on a job's output or end, on a pause or resume, at the line's next boundary, and at the next poll of the
-    usage, which nothing pushes: every `poll_minutes` inside the window, hourly outside it. On SIGTERM it stops its
-    jobs resumably and publishes `off`.
+    It wakes on a pause or resume, at the line's next boundary, and at the next poll of the usage, which nothing
+    pushes: every `poll_minutes` inside the window, hourly outside it. On SIGTERM it publishes `off`.
     """
 
-    backlog: Path = REPO / "quota-spender/backlog.toml"
-    """The settings and the ranked job kinds."""
+    settings: Path = SETTINGS
+    """The controller's settings."""
 
     def run(self) -> None:
-        Controller(load_backlog(self.backlog)).loop()
+        Controller(load_settings(self.settings)).loop()
 
 
 @dataclass(frozen=True)
 class Status:
-    """What the controller is doing now: its mode, the line, the gap, the jobs running and the last hour's burn."""
+    """What the controller is doing now: its mode, the line, the gap, what it last told the hypervisor, and the last
+    hour's burn."""
 
     as_json: Annotated[bool, arg(name="json")] = False
     """The state as one line of JSON."""
@@ -116,21 +130,21 @@ class Watch:
 
 @dataclass(frozen=True)
 class Pause:
-    """Pause the spender. `spawn` starts no job and lets running ones finish; `run` also stops the running ones,
-    resumably. `quota-spender resume` undoes either, and resumes what `run` stopped."""
+    """Pause the drain. `spawn`: the hypervisor starts nothing new for it, and its running runs finish. `run`: its
+    live runs are stopped too, resumably. `quota-spender resume` undoes either, and the runs `run` stopped resume."""
 
     how: Annotated[Positional[Literal["spawn", "run"]], arg(metavar="spawn|run")]
 
     def run(self) -> None:
         DIR.mkdir(parents=True, exist_ok=True)
         write_atomic(DIR / "pause", self.how + "\n")
-        print("paused: no job starts" + ("; running jobs are stopped, resumably" if self.how == "run" else
-                                         "; running jobs finish"))
+        print("paused: the drain starts nothing new" + ("; its live runs are stopped, resumably" if self.how == "run"
+                                                         else "; its running runs finish"))
 
 
 @dataclass(frozen=True)
 class Resume:
-    """Undo a pause: jobs start again by the line, the stopped ones first."""
+    """Undo a pause: the drain opens again by the line, and the runs a pause on `run` stopped resume."""
 
     def run(self) -> None:
         (DIR / "pause").unlink(missing_ok=True)
@@ -139,38 +153,40 @@ class Resume:
 
 @dataclass(frozen=True)
 class Burn:
-    """Each reset's burn from the log: the week's points used while it was logged, the spender's tokens weighted by
-    type, and the points that are the spender's and max's.
+    """Each reset's burn: the week's points used while the controller logged it, the drain's tokens weighted by type,
+    and the points that are the drain's and max's.
 
-    The spender's points are its weighted tokens times a rate in points per million: the backlog's `points_per_mtok`
-    where set, else the bound the log gives, every point used while a job ran over the tokens spent then, which
-    counts max's use in those stretches as the spender's. Max's points are the rest.
+    The drain's tokens are those of every model run (`model-runs`, its log `runs_log`) on a ticket filed for it: one
+    whose filing commit, in one of `agent_repos`, carries `Usage-drain: <drain id>`. A run counts at its end. Its
+    points are its weighted tokens times a rate in points per million: `points_per_mtok` where set, else the bound
+    the log gives, every point used in the intervals the drain's runs ended in over their tokens, which counts max's
+    use in those stretches as the drain's. Max's points are the rest.
 
     JSON (--json): [{"resets_at", "from", "to", "used", "mtok", "rate", "rate_from": "setting|bound"|null,
-    "spender", "max", "jobs": [{"job", "kind", "branch", "status", "mtok"}]}], oldest first.
+    "spender", "max", "tickets": [{"repo", "ticket", "runs", "mtok"}]}], oldest first.
     """
 
     as_json: Annotated[bool, arg(name="json")] = False
     """The report as JSON."""
-    backlog: Path = REPO / "quota-spender/backlog.toml"
-    """Where `points_per_mtok` and the token weights are read."""
+    settings: Path = SETTINGS
+    """Where `agent_repos`, `runs_log`, `points_per_mtok` and the token weights are read."""
 
     def run(self) -> None:
-        settings = load_backlog(self.backlog).settings
+        s = load_settings(self.settings)
         rows = []
         for file in sorted((DIR / "log").glob("*.jsonl")):
-            records = read_log(file)
-            rows.append({"resets_at": file.stem, **attribute(records, settings), "jobs": jobs_of(records, settings)})
+            runs = drain_runs(file.stem, s)
+            rows.append({"resets_at": file.stem, **attribute(read_log(file) + runs, s), "tickets": tickets_of(runs, s)})
         if self.as_json:
             print(json.dumps(rows))
             return
         for r in rows:
             share = "" if r["spender"] is None else \
-                f", spender {r['spender']:.1f} ({r['rate_from']}), max {r['max']:.1f}"
-            print(f"reset {r['resets_at']}: {r['used']:.0f} points used{share}; {r['mtok']:.2f} Mtok in "
-                  f"{len(r['jobs'])} jobs")
-            for j in r["jobs"]:
-                print(f"  {j['job']:<40} {j['status']:<8} {j['mtok']:6.2f} Mtok  {j['branch']}")
+                f", drain {r['spender']:.1f} ({r['rate_from']}), max {r['max']:.1f}"
+            print(f"reset {r['resets_at']}: {r['used']:.0f} points used{share}; {r['mtok']:.2f} Mtok on "
+                  f"{len(r['tickets'])} tickets")
+            for t in r["tickets"]:
+                print(f"  {t['repo'] + ':' + t['ticket']:<50} {t['runs']:3} runs {t['mtok']:7.2f} Mtok")
 
 
 COMMANDS = {"run": Run, "status": Status, "watch": Watch, "pause": Pause, "resume": Resume, "burn": Burn}
@@ -194,7 +210,7 @@ def die(message: str) -> NoReturn:
     sys.exit(2)
 
 
-# --- the backlog
+# --- the settings
 
 
 @dataclass(frozen=True)
@@ -202,42 +218,22 @@ class Settings:
     window_hours: float = 24
     all_in_hours: float = 2
     poll_minutes: float = 5
-    max_running: int = 2
+    tell_step: float = 5
     points_per_mtok: float | None = None
     weights: dict = field(default_factory=lambda: {"input": 1, "output": 5, "cache_read": 0.1, "cache_write": 1.25})
+    agent_repos: tuple = ()
+    runs_log: str = "~/logs/agent/runs.jsonl"
 
 
-@dataclass(frozen=True)
-class Kind:
-    name: str
-    repo: str
-    prompt: str
-    cost: float
-    model: str = "opus"
-    effort: str = "medium"
-
-
-@dataclass(frozen=True)
-class Backlog:
-    settings: Settings
-    kinds: tuple[Kind, ...]
-
-
-def load_backlog(path: Path) -> Backlog:
+def load_settings(path: Path) -> Settings:
     try:
         data = tomllib.loads(path.read_text())
     except (OSError, tomllib.TOMLDecodeError) as e:
-        die(f"cannot read the backlog {path}: {e}")
+        die(f"cannot read the settings {path}: {e}")
     try:
-        settings = Settings(**data.get("settings", {}))
-        kinds = tuple(Kind(**k) for k in data.get("kind", []))
+        return Settings(**{k: tuple(v) if isinstance(v, list) else v for k, v in data.items()})
     except TypeError as e:
-        die(f"the backlog {path} has a field this version does not know: {e}")
-    if len({k.name for k in kinds}) != len(kinds):
-        die(f"the backlog {path} names a kind twice")
-    if any(k.cost <= 0 for k in kinds):
-        die(f"the backlog {path} gives a kind no cost: every job spends some of the week")
-    return Backlog(settings, kinds)
+        die(f"the settings {path} have a field this version does not know: {e}")
 
 
 # --- the decision
@@ -252,62 +248,60 @@ def line(hours_left: float, s: Settings) -> float | None:
     return 100 * (1 - hours_left / WEEK)
 
 
-@dataclass(frozen=True)
-class Running:
-    job: str
-    kind: str
-
-
-@dataclass(frozen=True)
-class Stopped:
-    job: str
-    kind: str
-    session: str
-    dir: str
-
-
-@dataclass(frozen=True)
-class Start:
-    kind: str
-    resume: Stopped | None = None
-
-
-@dataclass(frozen=True)
-class Decision:
-    mode: str
-    start: tuple[Start, ...] = ()
-    stop: tuple[str, ...] = ()
-
-
-def decide(hours_left: float | None, used: float | None, pause: str | None, backlog: Backlog, running: tuple[Running, ...],
-           stopped: tuple[Stopped, ...]) -> Decision:
-    """Which jobs to start and stop now: none starts outside the window, while paused, or at or past the line; a
-    pause on `run` and the window's end stop every running one. Below the line, the stopped jobs come first, then the
-    kinds in rank order, one of a kind at a time, each only while its cost fits under the gap less the cost of what
-    runs."""
-    s, kinds = backlog.settings, {k.name: k for k in backlog.kinds}
-    everyone = tuple(r.job for r in running)
+def mode(hours_left: float | None, used: float | None, pause: str | None, s: Settings) -> str:
+    """The drain's mode: paused while a pause stands; idle outside the window or with no reading; spending behind
+    the line; armed on or past it."""
     at = None if hours_left is None else line(hours_left, s)
-    if pause == "run":
-        return Decision("paused", stop=everyone)
+    if pause:
+        return "paused"
     if at is None:
-        return Decision("idle", stop=everyone)
-    if pause == "spawn":
-        return Decision("paused")
-    cost = lambda kind: kinds[kind].cost if kind in kinds else 0.0
-    free = at - used - sum(cost(r.kind) for r in running)
-    busy = {r.kind for r in running}
-    starts = []
-    candidates = [Start(st.kind, st) for st in stopped if st.kind in kinds] + [Start(k.name) for k in backlog.kinds]
-    for c in candidates:
-        if len(running) + len(starts) >= s.max_running:
-            break
-        if cost(c.kind) > free or c.kind in busy:
-            continue
-        starts.append(c)
-        free -= cost(c.kind)
-        busy.add(c.kind)
-    return Decision("spending" if running or starts else "armed", start=tuple(starts))
+        return "idle"
+    return "spending" if used < at else "armed"
+
+
+@dataclass(frozen=True)
+class Drain:
+    """What the hypervisor is told of: the drain, its mode and pause, how many points are spendable, the line now."""
+
+    drain: str | None
+    mode: str
+    pause: str | None = None
+    spendable: float = 0.0
+    line: float | None = None
+
+
+def message(told: Drain | None, now: Drain, s: Settings) -> str | None:
+    """What the hypervisor is told, given what it was told last: None where nothing it acts on changed."""
+    told = told or Drain(None, "idle")
+    if told.drain and told.drain != now.drain:
+        over = f"Usage drain {told.drain} is over: the week reset. File nothing more for it; its running runs finish."
+        after = message(None, now, s)
+        return over if after is None else f"{over}\n{after}"
+    if now.drain is None:
+        return None
+    name = f"Usage drain {now.drain}"
+    if now.pause != told.pause and told.drain == now.drain:
+        if now.pause == "run":
+            return f"{name} is paused, and its runs stopped: start nothing new for it, and have its orchestrators " \
+                   "stop its live runs resumably."
+        if now.pause == "spawn":
+            return f"{name} is paused: start nothing new for it; its running runs finish."
+        again = "have its orchestrators resume the runs the pause stopped; " if told.pause == "run" else ""
+        if now.mode == "spending":
+            return f"{name} is resumed: {again}" + spend(now)
+        return f"{name} is resumed: {again}the week is on or past the line, so start nothing new for it."
+    if now.mode == "spending":
+        if told.drain == now.drain and told.mode == "spending" and abs(now.spendable - told.spendable) < s.tell_step:
+            return None
+        return f"{name}: " + spend(now)
+    if now.mode == "armed" and told.drain == now.drain and told.mode == "spending":
+        return f"{name} caught up with the line: start nothing new for it; its running runs finish."
+    return None
+
+
+def spend(now: Drain) -> str:
+    return f"{now.spendable:.0f} points of the personal week are spendable now, the line at {now.line:.1f}% and " \
+           f"rising to 100% at the reset, {now.drain}. File the work by your instructions' Usage drain."
 
 
 # --- attribution
@@ -320,10 +314,10 @@ def weighted(tokens: dict, s: Settings) -> float:
 
 def attribute(records: list[dict], s: Settings) -> dict:
     """The burn the records show: `used`, the points the week's usage rose from the first snapshot to the last;
-    `mtok`, the spender's weighted tokens between them; `spender` and `max`, the points that are each one's.
+    `mtok`, the drain's weighted tokens between them; `spender` and `max`, the points that are each one's.
 
-    Tokens logged at a time fall in the snapshot interval that ends at or after it. The rate is the setting's, else
-    the bound: the points the intervals that hold spender tokens rose by, over those tokens."""
+    Tokens at a time fall in the snapshot interval that ends at or after it. The rate is the setting's, else the
+    bound: the points the intervals that hold drain tokens rose by, over those tokens."""
     snaps = sorted((r for r in records if r["type"] == "snapshot"), key=lambda r: r["at"])
     tokens = sorted((r for r in records if r["type"] == "tokens"), key=lambda r: r["at"])
     if len(snaps) < 2:
@@ -352,27 +346,11 @@ def attribute(records: list[dict], s: Settings) -> dict:
             "rate_from": rate_from, "spender": spender, "max": used - spender}
 
 
-def jobs_of(records: list[dict], s: Settings) -> list[dict]:
-    """Each job the records started, its last status and its weighted tokens."""
-    jobs = {}
-    for r in records:
-        if r["type"] == "start":
-            jobs.setdefault(r["job"], {"job": r["job"], "kind": r["kind"], "branch": r.get("branch"),
-                                       "status": "running", "mtok": 0.0})
-        elif r["type"] == "tokens" and r["job"] in jobs:
-            jobs[r["job"]]["mtok"] += weighted(r["tokens"], s)
-        elif r["type"] == "end" and r["job"] in jobs:
-            jobs[r["job"]]["status"] = r["status"]
-    return list(jobs.values())
-
-
 def burn_rate(records: list[dict], s: Settings, now: float) -> dict | None:
     """The last hour's burn, in points per hour, from the snapshots in it and the one before it."""
-    since = iso(now - 3600)
-    snaps = [r for r in records if r["type"] == "snapshot"]
-    before = [r for r in snaps if r["at"] <= since][-1:]
-    recent = before + [r for r in records if r["at"] > since]
-    a = attribute(recent, s)
+    since, until = iso(now - 3600), iso(now)
+    before = [r for r in records if r["type"] == "snapshot" and r["at"] <= since][-1:]
+    a = attribute(before + [r for r in records if since < r["at"] <= until], s)
     if a["from"] is None or a["from"] == a["to"]:
         return None
     span = (parse(a["to"]) - parse(a["from"])) / 3600
@@ -381,60 +359,71 @@ def burn_rate(records: list[dict], s: Settings, now: float) -> dict | None:
             "max": per(a["max"] if a["rate"] else None)}
 
 
+GIT_DRAIN_LOG = ["log", "--all", f"--format=%x1e%(trailers:key={TRAILER},valueonly,separator=%x20)", "--name-only"]
+"""Every commit of an agent repo as a record: its drain trailer's values on the first line, then the files it
+touched."""
+
+
+def drain_tickets(log: str, drain: str) -> set[str]:
+    """The tickets filed for the drain, from the output of `git` GIT_DRAIN_LOG: those a commit carrying the drain's
+    trailer touched."""
+    found = set()
+    for record in log.split("\x1e")[1:]:
+        values, _, names = record.partition("\n")
+        if drain in values.split():
+            found |= {m[1] for m in re.finditer(r"^tickets/([^/\s]+)\.md$", names, re.M)}
+    return found
+
+
+def drain_runs(drain: str, s: Settings) -> list[dict]:
+    """The model runs on the drain's tickets, read from `runs_log` and the trailers in `agent_repos`. A run's repo is
+    its checkout's name, the directory an agent repo sits in."""
+    tickets = set()
+    for repo in s.agent_repos:
+        path = Path(repo).expanduser()
+        done = subprocess.run(["git", "-C", str(path), *GIT_DRAIN_LOG], capture_output=True, text=True, check=False)
+        tickets |= {(path.parent.name, t) for t in drain_tickets(done.stdout, drain)}
+    return runs_on(read_log(Path(s.runs_log).expanduser()), tickets)
+
+
+def runs_on(lines: list[dict], tickets: set[tuple[str, str]]) -> list[dict]:
+    """The model-runs log's lines on the tickets, by (repo, ticket), as token records at each run's end."""
+    return [{"at": iso(parse(r["at"]) + (r.get("duration_s") or 0)), "type": "tokens", "repo": r["repo"],
+             "ticket": r["ticket"], "tokens": r["tokens"]}
+            for r in lines if (r.get("repo"), r.get("ticket")) in tickets and isinstance(r.get("tokens"), dict)]
+
+
+def tickets_of(runs: list[dict], s: Settings) -> list[dict]:
+    """Each ticket the drain's runs were on: how many runs, and their weighted tokens."""
+    out = {}
+    for r in runs:
+        t = out.setdefault((r["repo"], r["ticket"]), {"repo": r["repo"], "ticket": r["ticket"], "runs": 0, "mtok": 0.0})
+        t["runs"] += 1
+        t["mtok"] += weighted(r["tokens"], s)
+    return list(out.values())
+
+
 # --- the controller
 
 
-@dataclass
-class Job:
-    job: str
-    kind: str
-    session: str
-    dir: str
-    branch: str
-    proc: subprocess.Popen
-    since: float
-    stopping: bool = False
-    buffer: bytes = b""
-    usage: dict = field(default_factory=dict)
-    logged: dict = field(default_factory=dict)
-
-    def take(self, chunk: bytes) -> None:
-        """Reads the usage off claude's stream-json output; a line that is not whole waits for the next chunk."""
-        *lines, self.buffer = (self.buffer + chunk).split(b"\n")
-        for raw in lines:
-            try:
-                event = json.loads(raw)
-            except ValueError:
-                continue
-            message = event.get("message") if isinstance(event, dict) and event.get("type") == "assistant" else None
-            if isinstance(message, dict) and isinstance(message.get("usage"), dict):
-                # one message streams as several events, each with its usage so far
-                self.usage[message.get("id") or len(self.usage)] = message["usage"]
-
-    def tokens(self) -> dict:
-        total = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
-        for u in self.usage.values():
-            for key, t in (("input_tokens", "input"), ("output_tokens", "output"),
-                           ("cache_read_input_tokens", "cache_read"), ("cache_creation_input_tokens", "cache_write")):
-                total[t] += int(u.get(key) or 0)
-        return total
-
-
 class Controller:
-    def __init__(self, backlog: Backlog):
-        self.backlog, self.s = backlog, backlog.settings
-        self.jobs: dict[str, Job] = {}
+    def __init__(self, settings: Settings):
+        self.s = settings
         self.reading: dict | None = None
         self.error: str | None = None
+        self.told: Drain | None = None
+        """What the hypervisor last got; `pending` waits to be told, as of `pending_for`."""
+        self.said: dict | None = None
+        self.pending: str | None = None
+        self.pending_for: Drain | None = None
         self.next_poll = 0.0
-        self.mode = "idle"
         self.selector = selectors.DefaultSelector()
         DIR.mkdir(parents=True, exist_ok=True)
         (DIR / "log").mkdir(exist_ok=True)
         self.notify = Inotify(DIR)
         self.selector.register(self.notify.fd, selectors.EVENT_READ, None)
-        self.claude = shlex.split(os.environ.get("QUOTA_SPENDER_CLAUDE") or "claude")
-        self.quota = shlex.split(os.environ.get("QUOTA_SPENDER_QUOTA") or "clawd quota --json")
+        self.token: str | None = None
+        self.tell = shlex.split(os.environ.get("QUOTA_SPENDER_TELL") or "hv tell --ping")
         self.ending = False
 
     def loop(self) -> None:
@@ -449,40 +438,57 @@ class Controller:
                 self.step()
                 self.wait()
         finally:
-            self.shutdown()
+            off = described({**read_state(), "mode": "off"})
+            write_atomic(DIR / "state.json", json.dumps({**off, "at": iso(time.time())}) + "\n")
 
     def step(self) -> None:
         now = time.time()
-        if now >= self.next_poll:
+        polled = now >= self.next_poll
+        if polled:
             self.poll(now)
-        hours_left = (parse(self.reading["resets_at"]) - now) / 3600 if self.reading else None
-        decision = decide(hours_left, self.reading and self.reading["used"], pause_state(), self.backlog,
-                          tuple(Running(j.job, j.kind) for j in self.jobs.values()), tuple(read_stopped()))
-        for job in decision.stop:
-            self.stop(self.jobs[job])
-        # No job starts on a reading a failed poll left standing; what runs goes on.
-        for start in () if self.error else decision.start:
-            self.start(start, now)
-        busy = decision.mode in ("armed", "spending")
-        self.mode = ("spending" if self.jobs else "armed") if busy else decision.mode
-        self.publish(now)
+        drain = self.drain(now)
+        if (said := message(self.told, drain, self.s)) is not None and said != self.pending:
+            self.pending, self.pending_for = said, drain
+        if self.pending and (polled or said is not None):
+            self.deliver(now)
+        self.publish(now, drain)
+
+    def drain(self, now: float) -> Drain:
+        r, pause = self.reading, pause_state()
+        hours_left = (parse(r["resets_at"]) - now) / 3600 if r else None
+        at = None if hours_left is None else line(hours_left, self.s)
+        return Drain(r["resets_at"] if at is not None else None, mode(hours_left, r and r["used"], pause, self.s),
+                     pause, max(at - r["used"], 0) if at is not None else 0.0, at)
+
+    def deliver(self, now: float) -> None:
+        """Tells the hypervisor the pending message; one that does not get through waits for the next poll."""
+        try:
+            done = subprocess.run(self.tell, input=self.pending, capture_output=True, text=True, timeout=60,
+                                  check=False)
+            failed = done.returncode and (done.stderr.strip().splitlines() or [f"exit {done.returncode}"])[-1]
+        except (OSError, subprocess.TimeoutExpired) as e:
+            failed = str(e)
+        if failed:
+            self.error = f"the hypervisor was not told (`{shlex.join(self.tell)}`): {failed}; again at the next poll"
+            return
+        self.error = None
+        self.log({"type": "told", "said": self.pending}, now)
+        self.told, self.said, self.pending = self.pending_for, {"at": iso(now), "said": self.pending}, None
 
     def poll(self, now: float) -> None:
-        """Reads the usage, appends it to the reset's log with every running job's tokens since the last poll, and
-        sets the next poll."""
+        """Reads the usage, appends it to the reset's log, and sets the next poll. A poll that fails keeps the last
+        reading."""
         try:
-            done = subprocess.run(self.quota, capture_output=True, text=True, timeout=120, check=False)
-            reading = personal_week(json.loads(done.stdout))
+            self.token = self.token or personal_token()
+            self.reading = read_week(self.token)
             self.error = None
-        except (OSError, ValueError, subprocess.TimeoutExpired, KeyError) as e:
-            reading, self.error = None, f"no usage reading from `{shlex.join(self.quota)}`: {e}"
-        for j in self.jobs.values():  # into the window they were spent in, before a new reading moves it on
-            self.log_tokens(j, now)
-        if reading is not None:
-            self.reading = reading
-            self.log({"type": "snapshot", "used": reading["used"]}, now)
+            self.log({"type": "snapshot", "used": self.reading["used"]}, now)
+        except UsageUnread as e:
+            self.error = f"no usage reading: {e}"
+            if e.token_refused:
+                self.token = None
         inside = self.reading is not None and line((parse(self.reading["resets_at"]) - now) / 3600, self.s) is not None
-        self.next_poll = now + (self.s.poll_minutes * 60 if inside or self.jobs else 3600)
+        self.next_poll = now + (self.s.poll_minutes * 60 if inside or self.pending else 3600)
 
     def wake_at(self, now: float) -> float:
         """The next poll, or the line's next boundary where that comes first."""
@@ -496,91 +502,11 @@ class Controller:
 
     def wait(self) -> None:
         timeout = max(self.wake_at(time.time()) - time.time(), 0)
-        try:
-            events = self.selector.select(timeout)
-        except InterruptedError:
-            return
-        for key, _ in events:
+        for key, _ in self.selector.select(timeout):
             if key.data == "signal":
                 os.read(key.fd, 512)
-            elif key.data is None:
-                self.notify.drain()
             else:
-                self.read_job(key.data)
-
-    def start(self, start: Start, now: float) -> None:
-        kind = next(k for k in self.backlog.kinds if k.name == start.kind)
-        # P5: the prompt says why; these make it so.
-        flags = ["--model", kind.model, "--effort", kind.effort, "--permission-mode", "auto",
-                 "--disallowedTools", *DENIED, "--output-format", "stream-json", "--verbose"]
-        if start.resume:
-            st = start.resume
-            job, session, where, branch = st.job, st.session, st.dir, f"spend/{st.job}"
-            cmd = [*self.claude, "-p", "You were stopped before you finished; carry on where you left off.",
-                   "--resume", session, *flags]
-        else:
-            job = f"{kind.name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
-            session, where, branch = str(uuid.uuid4()), str(DIR / "work" / job), f"spend/{job}"
-            repo = os.path.expanduser(kind.repo)
-            made = subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "-b", branch, where, "HEAD"],
-                                  capture_output=True, text=True, check=False)
-            if made.returncode:
-                self.error = f"job {job}: no worktree of {repo}: {made.stderr.strip()}"
-                self.log({"type": "end", "job": job, "kind": kind.name, "status": "failed", "why": self.error}, now)
-                return
-            cmd = [*self.claude, "-p", kind.prompt + PROMPT_RULES.format(branch=branch), "--session-id", session,
-                   *flags]
-        # P2: the personal profile alone, whatever the service's environment carries.
-        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"} | {"CLAUDE_ACCOUNT_SWITCH": "ignore"}
-        try:
-            proc = subprocess.Popen(cmd, cwd=where, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    start_new_session=True)
-        except OSError as e:
-            self.error = f"job {job}: cannot run {cmd[0]}: {e}"
-            return
-        if start.resume:
-            write_stopped([x for x in read_stopped() if x.job != job])
-        os.set_blocking(proc.stdout.fileno(), False)
-        j = self.jobs[job] = Job(job, kind.name, session, where, branch, proc, now)
-        self.selector.register(proc.stdout, selectors.EVENT_READ, j)
-        self.log({"type": "start", "job": job, "kind": kind.name, "session": session, "branch": branch,
-                  "dir": where, "resume": start.resume is not None}, now)
-
-    def stop(self, j: Job) -> None:
-        if not j.stopping:
-            j.stopping = True
-            try:
-                os.killpg(j.proc.pid, signal.SIGINT)
-            except ProcessLookupError:
-                pass
-
-    def read_job(self, j: Job) -> None:
-        try:
-            chunk = os.read(j.proc.stdout.fileno(), 65536)
-        except BlockingIOError:
-            return
-        j.take(chunk if chunk else b"\n")
-        if not chunk:
-            self.ended(j)
-
-    def ended(self, j: Job) -> None:
-        self.selector.unregister(j.proc.stdout)
-        j.proc.stdout.close()
-        code = j.proc.wait()
-        now = time.time()
-        self.log_tokens(j, now)
-        status = "stopped" if j.stopping else "done" if code == 0 else "failed"
-        if status == "stopped":
-            write_stopped([*read_stopped(), Stopped(j.job, j.kind, j.session, j.dir)])
-        self.log({"type": "end", "job": j.job, "kind": j.kind, "status": status, "exit": code}, now)
-        del self.jobs[j.job]
-
-    def log_tokens(self, j: Job, now: float) -> None:
-        total = j.tokens()
-        delta = {t: n - j.logged.get(t, 0) for t, n in total.items()}
-        if any(delta.values()):
-            self.log({"type": "tokens", "job": j.job, "tokens": delta}, now)
-            j.logged = total
+                self.notify.drain()
 
     def log(self, record: dict, now: float) -> None:
         if self.reading is None:
@@ -588,62 +514,69 @@ class Controller:
         with (DIR / "log" / f"{self.reading['resets_at']}.jsonl").open("a") as f:
             f.write(json.dumps({"at": iso(now), **record}) + "\n")
 
-    def publish(self, now: float) -> None:
-        reading = self.reading
-        hours_left = (parse(reading["resets_at"]) - now) / 3600 if reading else None
-        at = line(hours_left, self.s) if hours_left is not None else None
-        records = read_log(DIR / "log" / f"{reading['resets_at']}.jsonl") if reading else []
-        state = {"mode": self.mode, "pause": pause_state(), "used": reading and reading["used"],
-                 "line": None if at is None else round(at, 2),
-                 "gap": None if at is None else round(at - reading["used"], 2),
-                 "resets_at": reading and reading["resets_at"],
-                 "jobs": [{"job": j.job, "kind": j.kind, "since": iso(j.since),
-                           "mtok": round(weighted(j.tokens(), self.s), 3)} for j in self.jobs.values()],
-                 "stopped": len(read_stopped()), "burn": burn_rate(records, self.s, now), "error": self.error}
-        state = described(state)
-        previous = read_state()
-        if {k: v for k, v in previous.items() if k != "at"} != state:
+    def publish(self, now: float, drain: Drain) -> None:
+        r = self.reading
+        records = read_log(DIR / "log" / f"{r['resets_at']}.jsonl") if r else []
+        if drain.drain:
+            records += drain_runs(drain.drain, self.s)
+        state = described({"mode": drain.mode, "pause": drain.pause, "used": r and r["used"],
+                           "line": None if drain.line is None else round(drain.line, 2),
+                           "gap": None if drain.line is None else round(drain.line - r["used"], 2),
+                           "resets_at": r and r["resets_at"], "drain": drain.drain, "told": self.said,
+                           "pending": self.pending, "burn": burn_rate(records, self.s, now), "error": self.error})
+        if {k: v for k, v in read_state().items() if k != "at"} != state:
             write_atomic(DIR / "state.json", json.dumps({"at": iso(now), **state}) + "\n")
 
-    def shutdown(self) -> None:
-        for j in list(self.jobs.values()):
-            self.stop(j)
-        deadline = time.monotonic() + 90  # inside the unit's TimeoutStopSec
-        for j in list(self.jobs.values()):
-            try:
-                j.proc.wait(timeout=max(deadline - time.monotonic(), 0))
-            except subprocess.TimeoutExpired:
-                os.killpg(j.proc.pid, signal.SIGKILL)
-            os.set_blocking(j.proc.stdout.fileno(), True)
-            j.take(j.proc.stdout.read() + b"\n")
-            self.ended(j)
-        self.mode = "off"
-        state = read_state()
-        off = described({**state, "mode": "off", "jobs": [], "stopped": len(read_stopped())})
-        write_atomic(DIR / "state.json", json.dumps({**off, "at": iso(time.time())}) + "\n")
+
+class UsageUnread(Exception):
+    """The week could not be read; the message says why."""
+
+    def __init__(self, why: str, token_refused: bool = False):
+        super().__init__(why)
+        self.token_refused = token_refused
 
 
-
-DENIED = ["Bash(git push:*)", "Bash(git merge:*)", "Bash(git rebase:*)", "Bash(git update-ref:*)",
-          "Bash(git switch:*)", "Bash(git checkout -b:*)", "Bash(git branch:*)", "Bash(gh:*)"]
-"""What a job may not run: anything that would move a branch other than its own, or reach GitHub."""
-
-PROMPT_RULES = """
-
-You run unattended, started by the quota spender to use quota that would otherwise lapse at the weekly reset. Nobody
-answers questions while you run, and nobody is waiting on you. Commit what you make on the branch you are on,
-{branch}, and nowhere else: never merge, push, or touch another branch. Never ask max for a ruling or write a
-question for him: where a call is open, make the one you would defend and say so in what you write."""
+def personal_token() -> str:
+    """The personal account's setup-token, through nix/home/claude-accounts.sh, the one place a token is decrypted."""
+    done = subprocess.run(["bash", "-c", 'claude_accounts_who=quota-spender; . "$0"; claude_account_token personal',
+                           str(CORE)], capture_output=True, text=True, timeout=60, check=False)
+    if done.returncode or not done.stdout.strip():
+        said = (done.stderr.strip().splitlines() or ["no token minted for it"])[-1]
+        raise UsageUnread(f"the personal account's setup-token: {said}")
+    return done.stdout.strip()
 
 
-def personal_week(report: dict) -> dict | None:
-    """The personal account's weekly bucket from a `clawd quota --json` report: {"used", "resets_at"}."""
-    for p in report["profiles"]:
-        if p.get("name") == "personal" and "buckets" in p:
-            for b in p["buckets"]:
-                if b["name"] == "seven_day":
-                    return {"used": b["used"], "resets_at": b["resets_at"]}
-    raise KeyError("the report holds no weekly bucket for the personal account")
+# A Messages call on a setup-token is refused without Claude Code's own system line.
+PING = {"model": "claude-haiku-5-5", "max_tokens": 1,
+        "system": "You are Claude Code, Anthropic's official CLI for Claude.",
+        "messages": [{"role": "user", "content": "ping"}]}
+
+
+def read_week(token: str) -> dict:
+    """The week from the rate-limit headers of a one-token Messages call on the token: {"used", "resets_at"}."""
+    request = urllib.request.Request(f"{API}/v1/messages", data=json.dumps(PING).encode(), method="POST", headers={
+        "Authorization": f"Bearer {token}", "anthropic-version": "2023-06-01", "anthropic-beta": "oauth-2025-04-20",
+        "content-type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as reply:
+            headers = reply.headers
+    except urllib.error.HTTPError as e:
+        raise UsageUnread(f"the Messages call was refused (HTTP {e.code})", token_refused=e.code in (401, 403)) from None
+    except OSError as e:
+        raise UsageUnread(f"the Messages call failed: {e}") from None
+    return week_from_headers({k.lower(): v for k, v in headers.items()})
+
+
+def week_from_headers(headers: dict[str, str]) -> dict:
+    """The week from a reply's headers, by lower-cased name: the share used in percent, and the reset. A reply without
+    them, or with values that do not parse, is unread, never 0% used."""
+    try:
+        used = float(headers["anthropic-ratelimit-unified-7d-utilization"]) * 100
+        reset = int(headers["anthropic-ratelimit-unified-7d-reset"])
+    except (KeyError, ValueError):
+        raise UsageUnread("the reply carried no weekly rate-limit headers") from None
+    # Reset times jitter around the minute; a drain is named by its reset, so it is rounded to one.
+    return {"used": round(used, 1), "resets_at": iso(round(reset / 60) * 60)}
 
 
 # --- the files
@@ -662,18 +595,8 @@ def read_state() -> dict:
         return json.loads((DIR / "state.json").read_text())
     except (OSError, ValueError):
         return described({"at": None, "mode": "off", "pause": pause_state(), "used": None, "line": None, "gap": None,
-                          "resets_at": None, "jobs": [], "stopped": 0, "burn": None, "error": None})
-
-
-def read_stopped() -> list[Stopped]:
-    try:
-        return [Stopped(**s) for s in json.loads((DIR / "stopped.json").read_text())]
-    except (OSError, ValueError, TypeError):
-        return []
-
-
-def write_stopped(stopped: list[Stopped]) -> None:
-    write_atomic(DIR / "stopped.json", json.dumps([asdict(s) for s in stopped]) + "\n")
+                          "resets_at": None, "drain": None, "told": None, "pending": None, "burn": None,
+                          "error": None})
 
 
 def read_log(path: Path) -> list[dict]:
@@ -709,28 +632,27 @@ def described(state: dict) -> dict:
     `status` all show these."""
     mode, pause, gap = state["mode"], state.get("pause"), state.get("gap")
     says = {"off": "off: not running", "idle": "idle: the reset is more than a window off",
-            "spending": "spending",
-            "armed": "armed: " + ("on or past the line" if gap is None or gap <= 0 else "no job's cost fits the gap"),
-            "paused": "paused: " + ("no job starts or runs" if pause == "run" else "no job starts; running ones finish"),
+            "spending": "spending: the drain is open", "armed": "armed: on or past the line",
+            "paused": "paused: " + ("the drain starts nothing, its runs stopped" if pause == "run"
+                                    else "the drain starts nothing new"),
             }.get(mode, mode)
-    detail, short = [says], [says.split(":")[0] + (", jobs stopped" if mode == "paused" and pause == "run" else "")]
+    detail, short = [says], [says.split(":")[0] + (", runs stopped" if mode == "paused" and pause == "run" else "")]
     if state.get("used") is not None:
         detail.append(f"week {state['used']}% used, resets {state['resets_at']}")
     if state.get("line") is not None:
         detail.append(f"line {state['line']:.1f}%, gap {gap:.1f} points")
         short.append(f"gap {gap:.1f}")
     if b := state.get("burn"):
-        share = "" if b["spender"] is None else f": spender {b['spender']}, max {b['max']}"
+        share = "" if b["spender"] is None else f": drain {b['spender']}, max {b['max']}"
         detail.append(f"burn {b['used']} points/h over {b['hours']} h{share}")
-        short.append(f"{b['used']}/h" + ("" if b["spender"] is None else f" (spender {b['spender']})"))
-    for j in state.get("jobs") or []:
-        detail.append(f"running {j['kind']}, {j['mtok']:.2f} Mtok")
-    if jobs := len(state.get("jobs") or []):
-        short.append(f"{jobs} job{'s' if jobs > 1 else ''}")
-    if state.get("stopped"):
-        detail.append(f"{state['stopped']} stopped, to resume")
+        short.append(f"{b['used']}/h" + ("" if b["spender"] is None else f" (drain {b['spender']})"))
+    if told := state.get("told"):
+        detail.append(f"told the hypervisor at {told['at']}: {told['said']}")
+    if state.get("pending"):
+        detail.append(f"not yet told: {state['pending']}")
     if state.get("error"):
         detail.append(state["error"])
+        short.insert(0, "error")
     return {**state, "says": " · ".join(short), "detail": "\n".join(detail)}
 
 

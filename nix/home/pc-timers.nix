@@ -25,11 +25,10 @@ let
   # bin/hosts, which says which host runs each backup.
   watchdogPath = "${backupPath}:${lib.makeBinPath [ pkgs.systemd pkgs.uv ]}";
 
-  # The quota spender: uv runs it and clawd, git cuts the jobs' worktrees, and the
-  # claude wrapper in ~/.nix-profile/bin comes before the bare claude in ~/.local/bin.
-  spenderPath = "${home}/.nix-profile/bin:${home}/.local/bin:${lib.makeBinPath (with pkgs; [
-    bash coreutils uv git
-  ])}";
+  # The quota spender: uv runs it, bash and sops read the personal account's
+  # setup-token through claude-accounts.sh, git reads the drain's trailers, and
+  # ssh tells the hypervisor on the laptop.
+  spenderPath = lib.makeBinPath (with pkgs; [ bash coreutils uv git sops openssh ]);
 
   # ssh-agent socket (managed by services.ssh-agent in common.nix)
   sshAuthSock = "/run/user/1000/ssh-agent";
@@ -425,31 +424,26 @@ in
   };
 
   # --- Quota spender ---
-  # Spends the personal account's weekly quota that would lapse at the reset on
-  # backlog jobs: `quota-spender --help`. Runs continuously, waking on its jobs,
-  # a pause, the line's boundaries and its usage polls. On stop it stops its jobs
-  # resumably, which can take claude a while.
+  # Opens a usage drain while the personal account's week is behind the pace line
+  # before its reset, and tells the hypervisor, which runs on the laptop, what it
+  # may spend: `quota-spender --help`. Runs continuously, waking on a pause, the
+  # line's boundaries and its usage polls. hv needs node, which a non-interactive
+  # ssh finds only in the Nix profile; hv reads the message on stdin.
 
   systemd.user.services.quota-spender = {
     Unit = {
-      Description = "Spend the weekly Claude quota that would lapse at the reset on backlog jobs";
-      After = [ "network-online.target" ];
+      Description = "Open a usage drain for the weekly Claude quota that would lapse at the reset";
+      After = [ "network-online.target" "ssh-agent.service" ];
       Wants = [ "network-online.target" ];
     };
     Service = {
       Environment = [
         "PATH=${spenderPath}"
         "PYTHONUNBUFFERED=1"
-        # The org spend needs secrets the spender has no use for.
-        "QUOTA_SPENDER_QUOTA=${dotfiles}/bin/clawd quota --json"
-        "CC_QUOTA_ORG_KEY="
-        "CLAUDE_ACCOUNT_SWITCH=ignore"
+        "SSH_AUTH_SOCK=${sshAuthSock}"
+        "QUOTA_SPENDER_TELL=ssh -o BatchMode=yes -o ConnectTimeout=20 zephylux PATH=$HOME/.nix-profile/bin:$PATH repos/github/MaxWolf-01/agents/hypervisor/hv tell --ping"
       ];
       ExecStart = "${dotfiles}/bin/quota-spender run";
-      TimeoutStopSec = "2min";
-      # The stop reaches the controller alone, which stops its jobs resumably;
-      # a job systemd ended itself would be logged failed and never resumed.
-      KillMode = "mixed";
       Restart = "on-failure";
       RestartSec = "30s";
     };
