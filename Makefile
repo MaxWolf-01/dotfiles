@@ -27,6 +27,8 @@ test:
 	@$(call run-tier,$(FAST))
 
 test-full-path: TIMEOUT = 600
+# Below the fast tier's priority, so a `make test` run beside it keeps the pace its 60 s assume.
+test-full-path: NICE = nice -n 10
 test-full-path:
 	@$(call run-tier,$(FULL_PATH))
 
@@ -47,7 +49,7 @@ install:
 	uv run --with playwright playwright install chromium-headless-shell
 
 # A sub-make given no files would run the default goal instead.
-run-files = $(if $(2),$(MAKE) --no-print-directory -k $(1) RESULTS=$$results TIMEOUT=$(TIMEOUT) $(patsubst %,run/%,$(2));)
+run-files = $(if $(2),$(NICE) $(MAKE) --no-print-directory -k $(1) RESULTS=$$results TIMEOUT=$(TIMEOUT) $(patsubst %,run/%,$(2));)
 
 run/%:
 	@$(if $(RESULTS),,$(error run/$* is run by `make test` or `make test-full-path`, which collect its result))
