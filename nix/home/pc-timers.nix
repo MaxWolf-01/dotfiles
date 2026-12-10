@@ -358,7 +358,8 @@ in
   # It lists every unit rather than the ones a caller's event feeds, so a caller
   # needs to know nothing about preconditions. The ones with no source to gate on
   # (youtube, the pcstate units and working-pc-check) therefore run every time
-  # it fires, which for youtube means its 1% integrity check reads ~2 GB back from rsync.net.
+  # it fires, which for youtube means its 1% integrity check reads ~2 GB back
+  # from rsync.net.
   # That is the price of the caller not having to know, and it is only paid on
   # a login or an unlock.
   #
