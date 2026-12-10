@@ -1,0 +1,759 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["tyro"]
+# ///
+"""The quota spender: in the last day before the personal account's weekly reset, it starts jobs from a backlog
+whenever the week's used share is below a pace line, so quota that would lapse at the reset does useful work.
+
+`quota-spender run` is the controller, a service on pc. The line is `100 × (1 − t/168)` percent for `t` hours until
+the reset, from `window_hours` before it, and 100 from `all_in_hours` before it; before the window it starts nothing.
+Below the line it starts the backlog's highest-ranked kind whose cost fits under the gap, up to `max_running` at once.
+A job is `claude -p` on the personal profile, in a worktree of its kind's repo on a branch `spend/<job>`. A job the
+controller stopped (a pause, the reset) is resumed, with `claude --resume`, before any new one starts.
+
+The backlog (--backlog, default the one beside this script's repo, quota-spender/backlog.toml) holds the settings and
+the kinds, ranked by their order; each field is described there.
+
+Everything the controller keeps is in $QUOTA_SPENDER_DIR (default ~/.local/state/quota-spender): `state.json`, what
+it is doing now; `pause`, holding `spawn` or `run` while paused; `stopped.json`, the jobs it will resume; `log/`, one
+JSON-lines file per reset with each usage snapshot and each job's start, tokens and end; `work/`, the jobs'
+worktrees.
+
+State JSON (`status --json`, and each line `watch` prints):
+
+    {"at": "ISO time", "mode": "off|idle|armed|spending|paused", "pause": null|"spawn"|"run",
+     "used": int|null, "line": float|null, "gap": float|null, "resets_at": "ISO time"|null,
+     "jobs": [{"job": str, "kind": str, "since": "ISO time", "mtok": float}], "stopped": int,
+     "burn": {"hours": float, "used": float, "spender": float|null, "max": float|null}|null, "error": str|null}
+
+`gap` is line minus used, in points; `mtok` a job's tokens weighted by type, in millions; `burn` the last hour's use
+in points per hour, the spender's share by `burn`'s rule below. `off` is a controller that is not running.
+
+Examples:
+
+    quota-spender status
+    quota-spender pause spawn
+    quota-spender pause run
+    quota-spender resume
+    ssh pc bin/quota-spender watch
+    quota-spender burn --json | jq '.[-1]'
+"""
+
+import ctypes
+import json
+import os
+import selectors
+import shlex
+import signal
+import struct
+import subprocess
+import sys
+import time
+import tomllib
+import uuid
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Annotated, Literal, NoReturn, Union
+
+import tyro
+from tyro.conf import Positional, arg, subcommand
+
+REPO = Path(__file__).resolve().parents[1]
+DIR = Path(os.environ.get("QUOTA_SPENDER_DIR") or Path.home() / ".local/state/quota-spender")
+WEEK = 168.0
+
+
+# --- the commands
+
+
+@dataclass(frozen=True)
+class Run:
+    """The controller: polls the personal account's usage and starts and stops jobs by the pace line, until stopped.
+
+    It wakes on a job's output or end, on a pause or resume, at the line's next boundary, and at the next poll of the
+    usage, which nothing pushes: every `poll_minutes` inside the window, hourly outside it. On SIGTERM it stops its
+    jobs resumably and publishes `off`.
+    """
+
+    backlog: Path = REPO / "quota-spender/backlog.toml"
+    """The settings and the ranked job kinds."""
+
+    def run(self) -> None:
+        Controller(load_backlog(self.backlog)).loop()
+
+
+@dataclass(frozen=True)
+class Status:
+    """What the controller is doing now: its mode, the line, the gap, the jobs running and the last hour's burn."""
+
+    as_json: Annotated[bool, arg(name="json")] = False
+    """The state as one line of JSON."""
+
+    def run(self) -> None:
+        state = read_state()
+        print(json.dumps(state) if self.as_json else state_text(state))
+
+
+@dataclass(frozen=True)
+class Watch:
+    """The state as one line of JSON now, then a line at every change, until killed: what the panel dot reads."""
+
+    def run(self) -> None:
+        DIR.mkdir(parents=True, exist_ok=True)
+        notify = Inotify(DIR)
+        last = None
+        while True:
+            if (state := json.dumps(read_state())) != last:
+                print(state, flush=True)
+                last = state
+            notify.wait({"state.json", "pause"})
+
+
+@dataclass(frozen=True)
+class Pause:
+    """Pause the spender. `spawn` starts no job and lets running ones finish; `run` also stops the running ones,
+    resumably. `quota-spender resume` undoes either, and resumes what `run` stopped."""
+
+    how: Annotated[Positional[Literal["spawn", "run"]], arg(metavar="spawn|run")]
+
+    def run(self) -> None:
+        DIR.mkdir(parents=True, exist_ok=True)
+        write_atomic(DIR / "pause", self.how + "\n")
+        print("paused: no job starts" + ("; running jobs are stopped, resumably" if self.how == "run" else
+                                         "; running jobs finish"))
+
+
+@dataclass(frozen=True)
+class Resume:
+    """Undo a pause: jobs start again by the line, the stopped ones first."""
+
+    def run(self) -> None:
+        (DIR / "pause").unlink(missing_ok=True)
+        print("resumed")
+
+
+@dataclass(frozen=True)
+class Burn:
+    """Each reset's burn from the log: the week's points used while it was logged, the spender's tokens weighted by
+    type, and the points that are the spender's and max's.
+
+    The spender's points are its weighted tokens times a rate in points per million: the backlog's `points_per_mtok`
+    where set, else the bound the log gives, every point used while a job ran over the tokens spent then, which
+    counts max's use in those stretches as the spender's. Max's points are the rest.
+
+    JSON (--json): [{"resets_at", "from", "to", "used", "mtok", "rate", "rate_from": "setting|bound"|null,
+    "spender", "max", "jobs": [{"job", "kind", "branch", "status", "mtok"}]}], oldest first.
+    """
+
+    as_json: Annotated[bool, arg(name="json")] = False
+    """The report as JSON."""
+    backlog: Path = REPO / "quota-spender/backlog.toml"
+    """Where `points_per_mtok` and the token weights are read."""
+
+    def run(self) -> None:
+        settings = load_backlog(self.backlog).settings
+        rows = []
+        for file in sorted((DIR / "log").glob("*.jsonl")):
+            records = read_log(file)
+            rows.append({"resets_at": file.stem, **attribute(records, settings), "jobs": jobs_of(records, settings)})
+        if self.as_json:
+            print(json.dumps(rows))
+            return
+        for r in rows:
+            share = "" if r["spender"] is None else \
+                f", spender {r['spender']:.1f} ({r['rate_from']}), max {r['max']:.1f}"
+            print(f"reset {r['resets_at']}: {r['used']:.0f} points used{share}; {r['mtok']:.2f} Mtok in "
+                  f"{len(r['jobs'])} jobs")
+            for j in r["jobs"]:
+                print(f"  {j['job']:<40} {j['status']:<8} {j['mtok']:6.2f} Mtok  {j['branch']}")
+
+
+COMMANDS = {"run": Run, "status": Status, "watch": Watch, "pause": Pause, "resume": Resume, "burn": Burn}
+
+
+def main() -> None:
+    args = sys.argv[1:] or ["status"]
+    listing = args[0] in ("-h", "--help")
+    command = Union[tuple(
+        Annotated[kind, subcommand(name, prefix_name=False, description=summary(kind) if listing else None)]
+        for name, kind in COMMANDS.items())]
+    tyro.cli(command, args=args, description=__doc__).run()
+
+
+def summary(kind: type) -> str:
+    return " ".join((kind.__doc__ or "").split("\n\n")[0].split())
+
+
+def die(message: str) -> NoReturn:
+    print(f"quota-spender: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+# --- the backlog
+
+
+@dataclass(frozen=True)
+class Settings:
+    window_hours: float = 24
+    all_in_hours: float = 2
+    poll_minutes: float = 5
+    max_running: int = 2
+    points_per_mtok: float | None = None
+    weights: dict = field(default_factory=lambda: {"input": 1, "output": 5, "cache_read": 0.1, "cache_write": 1.25})
+
+
+@dataclass(frozen=True)
+class Kind:
+    name: str
+    repo: str
+    prompt: str
+    cost: float
+    model: str = "opus"
+    effort: str = "medium"
+    permission_mode: str = "auto"
+    max_running: int = 1
+
+
+@dataclass(frozen=True)
+class Backlog:
+    settings: Settings
+    kinds: tuple[Kind, ...]
+
+
+def load_backlog(path: Path) -> Backlog:
+    try:
+        data = tomllib.loads(path.read_text())
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        die(f"cannot read the backlog {path}: {e}")
+    try:
+        settings = Settings(**data.get("settings", {}))
+        kinds = tuple(Kind(**k) for k in data.get("kind", []))
+    except TypeError as e:
+        die(f"the backlog {path} has a field this version does not know: {e}")
+    if len({k.name for k in kinds}) != len(kinds):
+        die(f"the backlog {path} names a kind twice")
+    return Backlog(settings, kinds)
+
+
+# --- the decision
+
+
+def line(hours_left: float, s: Settings) -> float | None:
+    """The pace line in points of the week, None outside the window."""
+    if hours_left <= 0 or hours_left > s.window_hours:
+        return None
+    if hours_left <= s.all_in_hours:
+        return 100.0
+    return 100 * (1 - hours_left / WEEK)
+
+
+@dataclass(frozen=True)
+class Running:
+    job: str
+    kind: str
+
+
+@dataclass(frozen=True)
+class Stopped:
+    job: str
+    kind: str
+    session: str
+    dir: str
+
+
+@dataclass(frozen=True)
+class Start:
+    kind: str
+    resume: Stopped | None = None
+
+
+@dataclass(frozen=True)
+class Decision:
+    mode: str
+    start: tuple[Start, ...] = ()
+    stop: tuple[str, ...] = ()
+
+
+def decide(hours_left: float | None, used: float | None, pause: str | None, backlog: Backlog, running: tuple[Running, ...],
+           stopped: tuple[Stopped, ...]) -> Decision:
+    """Which jobs to start and stop now: none starts outside the window, while paused, or at or past the line; a
+    pause on `run` and the window's end stop every running one. Below the line, the stopped jobs come first, then the
+    kinds in rank order, each only while its cost fits under the gap less the cost of what runs."""
+    s, kinds = backlog.settings, {k.name: k for k in backlog.kinds}
+    everyone = tuple(r.job for r in running)
+    at = None if hours_left is None else line(hours_left, s)
+    if pause == "run":
+        return Decision("paused", stop=everyone)
+    if at is None:
+        return Decision("idle", stop=everyone)
+    if pause == "spawn":
+        return Decision("paused")
+    cost = lambda kind: kinds[kind].cost if kind in kinds else 0.0
+    free = at - used - sum(cost(r.kind) for r in running)
+    count = {k: sum(r.kind == k for r in running) for k in kinds}
+    starts = []
+    candidates = [Start(st.kind, st) for st in stopped if st.kind in kinds] + [Start(k.name) for k in backlog.kinds]
+    for c in candidates:
+        if len(running) + len(starts) >= s.max_running:
+            break
+        if free <= 0:
+            break
+        if cost(c.kind) > free or (c.resume is None and count[c.kind] >= kinds[c.kind].max_running):
+            continue
+        starts.append(c)
+        free -= cost(c.kind)
+        count[c.kind] += 1
+    return Decision("spending" if running or starts else "armed", start=tuple(starts))
+
+
+# --- attribution
+
+
+def weighted(tokens: dict, s: Settings) -> float:
+    """Tokens weighted by type, in millions."""
+    return sum(s.weights.get(t, 0) * n for t, n in tokens.items()) / 1e6
+
+
+def attribute(records: list[dict], s: Settings) -> dict:
+    """The burn the records show: `used`, the points the week's usage rose from the first snapshot to the last;
+    `mtok`, the spender's weighted tokens between them; `spender` and `max`, the points that are each one's.
+
+    Tokens logged at a time fall in the snapshot interval that ends at or after it. The rate is the setting's, else
+    the bound: the points the intervals that hold spender tokens rose by, over those tokens."""
+    snaps = sorted((r for r in records if r["type"] == "snapshot"), key=lambda r: r["at"])
+    tokens = sorted((r for r in records if r["type"] == "tokens"), key=lambda r: r["at"])
+    if len(snaps) < 2:
+        return {"from": snaps[0]["at"] if snaps else None, "to": snaps[0]["at"] if snaps else None, "used": 0.0,
+                "mtok": 0.0, "rate": None, "rate_from": None, "spender": None, "max": None}
+    spent, rose = 0.0, 0.0
+    i = 0
+    for a, b in zip(snaps, snaps[1:]):
+        here = 0.0
+        while i < len(tokens) and tokens[i]["at"] <= b["at"]:
+            if tokens[i]["at"] > a["at"]:
+                here += weighted(tokens[i]["tokens"], s)
+            i += 1
+        if here:
+            spent += here
+            rose += max(b["used"] - a["used"], 0)
+    used = max(snaps[-1]["used"] - snaps[0]["used"], 0)
+    if s.points_per_mtok is not None:
+        rate, rate_from = s.points_per_mtok, "setting"
+    elif spent:
+        rate, rate_from = rose / spent, "bound"
+    else:
+        rate, rate_from = None, None
+    spender = min(rate * spent, used) if rate is not None else 0.0
+    return {"from": snaps[0]["at"], "to": snaps[-1]["at"], "used": float(used), "mtok": spent, "rate": rate,
+            "rate_from": rate_from, "spender": spender, "max": used - spender}
+
+
+def jobs_of(records: list[dict], s: Settings) -> list[dict]:
+    """Each job the records started, its last status and its weighted tokens."""
+    jobs = {}
+    for r in records:
+        if r["type"] == "start":
+            jobs.setdefault(r["job"], {"job": r["job"], "kind": r["kind"], "branch": r.get("branch"),
+                                       "status": "running", "mtok": 0.0})
+        elif r["type"] == "tokens" and r["job"] in jobs:
+            jobs[r["job"]]["mtok"] += weighted(r["tokens"], s)
+        elif r["type"] == "end" and r["job"] in jobs:
+            jobs[r["job"]]["status"] = r["status"]
+    return list(jobs.values())
+
+
+def burn_rate(records: list[dict], s: Settings, now: float, hours: float = 1.0) -> dict | None:
+    """The last `hours`' burn, in points per hour, from the snapshots in it and the one before it."""
+    since = iso(now - hours * 3600)
+    snaps = [r for r in records if r["type"] == "snapshot"]
+    before = [r for r in snaps if r["at"] <= since][-1:]
+    recent = before + [r for r in records if r["at"] > since]
+    a = attribute(recent, s)
+    if a["from"] is None or a["from"] == a["to"]:
+        return None
+    span = (parse(a["to"]) - parse(a["from"])) / 3600
+    per = lambda x: None if x is None else round(x / span, 2)
+    return {"hours": round(span, 2), "used": per(a["used"]), "spender": per(a["spender"] if a["rate"] else None),
+            "max": per(a["max"] if a["rate"] else None)}
+
+
+# --- the controller
+
+
+@dataclass
+class Job:
+    job: str
+    kind: str
+    session: str
+    dir: str
+    branch: str
+    proc: subprocess.Popen
+    since: float
+    stopping: bool = False
+    buffer: bytes = b""
+    usage: dict = field(default_factory=dict)
+    logged: dict = field(default_factory=dict)
+
+    def take(self, chunk: bytes) -> None:
+        """Reads the usage off claude's stream-json output; a line that is not whole waits for the next chunk."""
+        *lines, self.buffer = (self.buffer + chunk).split(b"\n")
+        for raw in lines:
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                continue
+            message = event.get("message") if isinstance(event, dict) and event.get("type") == "assistant" else None
+            if isinstance(message, dict) and isinstance(message.get("usage"), dict):
+                # one message streams as several events, each with its usage so far
+                self.usage[message.get("id") or len(self.usage)] = message["usage"]
+
+    def tokens(self) -> dict:
+        total = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+        for u in self.usage.values():
+            for key, t in (("input_tokens", "input"), ("output_tokens", "output"),
+                           ("cache_read_input_tokens", "cache_read"), ("cache_creation_input_tokens", "cache_write")):
+                total[t] += int(u.get(key) or 0)
+        return total
+
+
+class Controller:
+    def __init__(self, backlog: Backlog):
+        self.backlog, self.s = backlog, backlog.settings
+        self.jobs: dict[str, Job] = {}
+        self.reading: dict | None = None
+        self.window: str | None = None
+        """The reset of the last reading, whose log takes what is logged while no reading comes."""
+        self.error: str | None = None
+        self.next_poll = 0.0
+        self.mode = "idle"
+        self.selector = selectors.DefaultSelector()
+        DIR.mkdir(parents=True, exist_ok=True)
+        (DIR / "log").mkdir(exist_ok=True)
+        self.notify = Inotify(DIR)
+        self.selector.register(self.notify.fd, selectors.EVENT_READ, None)
+        self.claude = shlex.split(os.environ.get("QUOTA_SPENDER_CLAUDE") or "claude")
+        self.quota = shlex.split(os.environ.get("QUOTA_SPENDER_QUOTA") or "clawd quota --json")
+        self.ending = False
+
+    def loop(self) -> None:
+        # A handler alone never ends the select, which Python retries after it: the wakeup fd does.
+        woken, wake = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        signal.set_wakeup_fd(wake)
+        self.selector.register(woken, selectors.EVENT_READ, "signal")
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, lambda *_: setattr(self, "ending", True))
+        try:
+            while not self.ending:
+                self.step()
+                self.wait()
+        finally:
+            self.shutdown()
+
+    def step(self) -> None:
+        now = time.time()
+        if now >= self.next_poll:
+            self.poll(now)
+        hours_left = (parse(self.reading["resets_at"]) - now) / 3600 if self.reading else None
+        decision = decide(hours_left, self.reading and self.reading["used"], pause_state(), self.backlog,
+                          tuple(Running(j.job, j.kind) for j in self.jobs.values()), tuple(read_stopped()))
+        for job in decision.stop:
+            self.stop(self.jobs[job])
+        for start in decision.start:
+            self.start(start, now)
+        self.mode = decision.mode if not (decision.mode == "armed" and self.jobs) else "spending"
+        self.publish(now)
+
+    def poll(self, now: float) -> None:
+        """Reads the usage, appends it to the reset's log with every running job's tokens since the last poll, and
+        sets the next poll."""
+        try:
+            done = subprocess.run(self.quota, capture_output=True, text=True, timeout=120, check=False)
+            reading = personal_week(json.loads(done.stdout))
+            self.error = None
+        except (OSError, ValueError, subprocess.TimeoutExpired, KeyError) as e:
+            reading, self.error = None, f"no usage reading from `{shlex.join(self.quota)}`: {e}"
+        for j in self.jobs.values():  # into the window they were spent in, before a new reading moves it on
+            self.log_tokens(j, now)
+        self.reading = reading
+        if reading is not None:
+            self.window = reading["resets_at"]
+            self.log({"type": "snapshot", "used": reading["used"]}, now)
+        inside = self.reading is not None and line((parse(self.reading["resets_at"]) - now) / 3600, self.s) is not None
+        self.next_poll = now + (self.s.poll_minutes * 60 if inside or self.jobs else 3600)
+
+    def wake_at(self, now: float) -> float:
+        """The next poll, or the line's next boundary where that comes first."""
+        at = self.next_poll
+        if self.reading is not None:
+            reset = parse(self.reading["resets_at"])
+            for edge in (reset - self.s.window_hours * 3600, reset - self.s.all_in_hours * 3600, reset):
+                if edge > now:
+                    at = min(at, edge)
+        return at
+
+    def wait(self) -> None:
+        timeout = max(self.wake_at(time.time()) - time.time(), 0)
+        try:
+            events = self.selector.select(timeout)
+        except InterruptedError:
+            return
+        for key, _ in events:
+            if key.data == "signal":
+                os.read(key.fd, 512)
+            elif key.data is None:
+                self.notify.drain()
+            else:
+                self.read_job(key.data)
+
+    def start(self, start: Start, now: float) -> None:
+        kind = next(k for k in self.backlog.kinds if k.name == start.kind)
+        flags = ["--model", kind.model, "--effort", kind.effort, "--permission-mode", kind.permission_mode,
+                 "--output-format", "stream-json", "--verbose"]
+        if start.resume:
+            st = start.resume
+            job, session, where, branch = st.job, st.session, st.dir, f"spend/{st.job}"
+            cmd = [*self.claude, "-p", "You were stopped before you finished; carry on where you left off.",
+                   "--resume", session, *flags]
+        else:
+            job = f"{kind.name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+            session, where, branch = str(uuid.uuid4()), str(DIR / "work" / job), f"spend/{job}"
+            repo = os.path.expanduser(kind.repo)
+            made = subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "-b", branch, where, "HEAD"],
+                                  capture_output=True, text=True, check=False)
+            if made.returncode:
+                self.error = f"job {job}: no worktree of {repo}: {made.stderr.strip()}"
+                self.log({"type": "end", "job": job, "kind": kind.name, "status": "failed", "why": self.error}, now)
+                return
+            cmd = [*self.claude, "-p", kind.prompt + PROMPT_RULES.format(branch=branch), "--session-id", session,
+                   *flags]
+        # P2: the personal profile alone, whatever the service's environment carries.
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"} | {"CLAUDE_ACCOUNT_SWITCH": "ignore"}
+        try:
+            proc = subprocess.Popen(cmd, cwd=where, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    start_new_session=True)
+        except OSError as e:
+            self.error = f"job {job}: cannot run {cmd[0]}: {e}"
+            return
+        if start.resume:
+            write_stopped([x for x in read_stopped() if x.job != job])
+        os.set_blocking(proc.stdout.fileno(), False)
+        j = self.jobs[job] = Job(job, kind.name, session, where, branch, proc, now)
+        self.selector.register(proc.stdout, selectors.EVENT_READ, j)
+        self.log({"type": "start", "job": job, "kind": kind.name, "session": session, "branch": branch,
+                  "dir": where, "resume": start.resume is not None}, now)
+
+    def stop(self, j: Job) -> None:
+        if not j.stopping:
+            j.stopping = True
+            try:
+                os.killpg(j.proc.pid, signal.SIGINT)
+            except ProcessLookupError:
+                pass
+
+    def read_job(self, j: Job) -> None:
+        try:
+            chunk = os.read(j.proc.stdout.fileno(), 65536)
+        except BlockingIOError:
+            return
+        j.take(chunk if chunk else b"\n")
+        if not chunk:
+            self.ended(j)
+
+    def ended(self, j: Job) -> None:
+        self.selector.unregister(j.proc.stdout)
+        j.proc.stdout.close()
+        code = j.proc.wait()
+        now = time.time()
+        self.log_tokens(j, now)
+        status = "stopped" if j.stopping else "done" if code == 0 else "failed"
+        if status == "stopped":
+            write_stopped([*read_stopped(), Stopped(j.job, j.kind, j.session, j.dir)])
+        self.log({"type": "end", "job": j.job, "kind": j.kind, "status": status, "exit": code}, now)
+        del self.jobs[j.job]
+
+    def log_tokens(self, j: Job, now: float) -> None:
+        total = j.tokens()
+        delta = {t: n - j.logged.get(t, 0) for t, n in total.items()}
+        if any(delta.values()):
+            self.log({"type": "tokens", "job": j.job, "tokens": delta}, now)
+            j.logged = total
+
+    def log(self, record: dict, now: float) -> None:
+        if self.window is None:
+            return
+        with (DIR / "log" / f"{self.window}.jsonl").open("a") as f:
+            f.write(json.dumps({"at": iso(now), **record}) + "\n")
+
+    def publish(self, now: float) -> None:
+        reading = self.reading
+        hours_left = (parse(reading["resets_at"]) - now) / 3600 if reading else None
+        at = line(hours_left, self.s) if hours_left is not None else None
+        records = read_log(DIR / "log" / f"{self.window}.jsonl") if self.window else []
+        state = {"mode": self.mode, "pause": pause_state(), "used": reading and reading["used"],
+                 "line": None if at is None else round(at, 2),
+                 "gap": None if at is None else round(at - reading["used"], 2),
+                 "resets_at": reading and reading["resets_at"],
+                 "jobs": [{"job": j.job, "kind": j.kind, "since": iso(j.since),
+                           "mtok": round(weighted(j.tokens(), self.s), 3)} for j in self.jobs.values()],
+                 "stopped": len(read_stopped()), "burn": burn_rate(records, self.s, now), "error": self.error}
+        previous = read_state()
+        if {k: v for k, v in previous.items() if k != "at"} != state:
+            write_atomic(DIR / "state.json", json.dumps({"at": iso(now), **state}) + "\n")
+
+    def shutdown(self) -> None:
+        for j in list(self.jobs.values()):
+            self.stop(j)
+        for j in list(self.jobs.values()):
+            try:
+                j.proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                os.killpg(j.proc.pid, signal.SIGKILL)
+            os.set_blocking(j.proc.stdout.fileno(), True)
+            j.take(j.proc.stdout.read() + b"\n")
+            self.ended(j)
+        self.mode = "off"
+        state = read_state()
+        write_atomic(DIR / "state.json", json.dumps({**state, "at": iso(time.time()), "mode": "off", "jobs": []}) + "\n")
+
+
+
+PROMPT_RULES = """
+
+You run unattended, started by the quota spender to use quota that would otherwise lapse at the weekly reset. Nobody
+answers questions while you run, and nobody is waiting on you. Commit what you make on the branch you are on,
+{branch}, and nowhere else: never merge, push, or touch another branch. Never ask max for a ruling or write a
+question for him: where a call is open, make the one you would defend and say so in what you write."""
+
+
+def personal_week(report: dict) -> dict | None:
+    """The personal account's weekly bucket from a `clawd quota --json` report: {"used", "resets_at"}."""
+    for p in report["profiles"]:
+        if p.get("name") == "personal" and "buckets" in p:
+            for b in p["buckets"]:
+                if b["name"] == "seven_day":
+                    return {"used": b["used"], "resets_at": b["resets_at"]}
+    raise KeyError("the report holds no weekly bucket for the personal account")
+
+
+# --- the files
+
+
+def pause_state() -> str | None:
+    try:
+        how = (DIR / "pause").read_text().strip()
+    except OSError:
+        return None
+    return how if how in ("spawn", "run") else "spawn"
+
+
+def read_state() -> dict:
+    try:
+        return json.loads((DIR / "state.json").read_text())
+    except (OSError, ValueError):
+        return {"at": None, "mode": "off", "pause": pause_state(), "used": None, "line": None, "gap": None,
+                "resets_at": None, "jobs": [], "stopped": 0, "burn": None, "error": None}
+
+
+def read_stopped() -> list[Stopped]:
+    try:
+        return [Stopped(**s) for s in json.loads((DIR / "stopped.json").read_text())]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def write_stopped(stopped: list[Stopped]) -> None:
+    write_atomic(DIR / "stopped.json", json.dumps([asdict(s) for s in stopped]) + "\n")
+
+
+def read_log(path: Path) -> list[dict]:
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return []
+    out = []
+    for raw in lines:
+        try:
+            out.append(json.loads(raw))
+        except ValueError:
+            continue
+    return out
+
+
+def write_atomic(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}")
+    tmp.write_text(text)
+    tmp.replace(path)
+
+
+def iso(t: float) -> str:
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse(at: str) -> float:
+    return datetime.fromisoformat(at.replace("Z", "+00:00")).timestamp()
+
+
+def state_text(state: dict) -> str:
+    mode = state["mode"]
+    out = [f"{mode}" + (f" (paused: {state['pause']})" if state.get("pause") and mode != "paused" else "")]
+    if mode == "paused":
+        out[0] = f"paused: {'no job starts' if state['pause'] == 'spawn' else 'no job starts or runs'}"
+    if state.get("resets_at"):
+        out.append(f"used {state['used']}% of the week, resets {state['resets_at']}")
+    if state.get("line") is not None:
+        out.append(f"line {state['line']:.1f}%, gap {state['gap']:+.1f} points")
+    for j in state.get("jobs") or []:
+        out.append(f"running {j['job']} since {j['since']}, {j['mtok']:.2f} Mtok")
+    if state.get("stopped"):
+        out.append(f"{state['stopped']} stopped, to resume")
+    if b := state.get("burn"):
+        share = "" if b["spender"] is None else f" (spender {b['spender']}, max {b['max']})"
+        out.append(f"burn {b['used']} points/h over the last {b['hours']} h{share}")
+    if state.get("error"):
+        out.append(f"error: {state['error']}")
+    return "\n".join(out)
+
+
+# --- inotify, which the stdlib does not reach
+
+
+class Inotify:
+    """A directory's changes, as an fd to select on: a name written and closed, or moved in, or deleted."""
+
+    MASK = 0x8 | 0x80 | 0x200  # IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE
+
+    def __init__(self, directory: Path):
+        libc = ctypes.CDLL(None, use_errno=True)
+        self.fd = libc.inotify_init1(os.O_CLOEXEC)
+        if self.fd < 0 or libc.inotify_add_watch(self.fd, str(directory).encode(), self.MASK) < 0:
+            die(f"cannot watch {directory}: {os.strerror(ctypes.get_errno())}")
+
+    def drain(self) -> set[str]:
+        os.set_blocking(self.fd, False)
+        names = set()
+        try:
+            data = os.read(self.fd, 65536)
+        except BlockingIOError:
+            return names
+        i = 0
+        while i < len(data):
+            _, _, _, length = struct.unpack_from("iIII", data, i)
+            names.add(data[i + 16:i + 16 + length].rstrip(b"\0").decode())
+            i += 16 + length
+        return names
+
+    def wait(self, names: set[str]) -> None:
+        """Blocks until one of `names` changes."""
+        while True:
+            sel = selectors.DefaultSelector()
+            sel.register(self.fd, selectors.EVENT_READ)
+            sel.select()
+            sel.close()
+            if self.drain() & names:
+                return
+
+
+if __name__ == "__main__":
+    main()

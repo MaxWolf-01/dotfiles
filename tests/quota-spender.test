@@ -1,0 +1,206 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["tyro"]
+# ///
+# tier: fast
+"""The quota spender's promises: the pace line and what it starts and stops in each of its regions (P1, P3), the
+burn split between the spender and max against a hand-computed log (P4), and the controller driving a job through a
+pause and a resume, resumably, against a fake clawd and a fake claude in a scratch directory."""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from check import BIN, bin_module, check, finish, settles  # noqa: E402
+
+qs = bin_module("quota-spender")
+S = qs.Settings()
+A = qs.Kind(name="artefacts", repo=".", prompt="a", cost=2)
+B = qs.Kind(name="gardening", repo=".", prompt="b", cost=3)
+BACKLOG = qs.Backlog(S, (A, B))
+
+
+def starts(d):
+    return [(s.kind, s.resume.job if s.resume else None) for s in d.start]
+
+
+# --- P1: the line
+
+check("the line starts 24 hours before the reset at six sevenths of the week", round(600 / 7, 9), round(qs.line(24, S), 9))
+check("before it, there is no line", None, qs.line(24.01, S))
+check("two hours before the reset, the line is the whole week", 100.0, qs.line(2, S))
+check("just before those two hours, it is one minus t over 168", 100 * (1 - 2.5 / 168), qs.line(2.5, S))
+check("past the reset, there is no line", None, qs.line(0, S))
+
+# --- what it starts and stops in each region
+
+r_a = qs.Running("artefacts-1", "artefacts")
+d = qs.decide(30, 0, None, BACKLOG, (), ())
+check("before the window nothing starts, however far behind", ("idle", []), (d.mode, starts(d)))
+d = qs.decide(30, 0, None, BACKLOG, (r_a,), ())
+check("and a job left from the last window is stopped", ("artefacts-1",), d.stop)
+d = qs.decide(24, 80, None, BACKLOG, (), ())
+check("behind the line, the ranked kinds start while their cost fits under the gap",
+      ("spending", [("artefacts", None), ("gardening", None)]), (d.mode, starts(d)))
+d = qs.decide(12, 92, None, BACKLOG, (), ())
+check("a gap no kind's cost fits under starts nothing", ("armed", []), (d.mode, starts(d)))
+d = qs.decide(12, 95, None, BACKLOG, (r_a,), ())
+check("past the line nothing starts, and a running job finishes", ("spending", [], ()), (d.mode, starts(d), d.stop))
+d = qs.decide(1.5, 95, None, BACKLOG, (), ())
+check("in the last two hours the gap runs to the whole week", [("artefacts", None), ("gardening", None)], starts(d))
+d = qs.decide(12, 50, None, BACKLOG, (r_a,), ())
+check("a kind runs once at a time, so the next one starts beside it", [("gardening", None)], starts(d))
+d = qs.decide(12, 50, None, qs.Backlog(qs.Settings(max_running=1), (A, B)), (r_a,), ())
+check("no more start than max_running allows", [], starts(d))
+stopped = (qs.Stopped("gardening-1", "gardening", "s-1", "/w"),)
+d = qs.decide(12, 50, None, BACKLOG, (), stopped)
+check("a stopped job resumes before any new one starts", [("gardening", "gardening-1"), ("artefacts", None)], starts(d))
+d = qs.decide(12, 50, "spawn", BACKLOG, (r_a,), stopped)
+check("paused on spawn, nothing starts and the running job finishes", ("paused", [], ()), (d.mode, starts(d), d.stop))
+d = qs.decide(12, 50, "run", BACKLOG, (r_a,), ())
+check("paused on run, the running job is stopped", ("paused", [], ("artefacts-1",)), (d.mode, starts(d), d.stop))
+d = qs.decide(None, None, "run", BACKLOG, (r_a,), ())
+check("with no usage reading, a pause on run still stops it", ("artefacts-1",), d.stop)
+d = qs.decide(None, None, None, BACKLOG, (), stopped)
+check("with no usage reading, nothing starts", ("idle", []), (d.mode, starts(d)))
+d = qs.decide(-0.1, 50, None, BACKLOG, (r_a,), ())
+check("at the reset the running job is stopped, to resume in the next window", ("artefacts-1",), d.stop)
+
+# --- P4: the burn, from a log computed by hand
+#
+# The week stands at 10, 12, 20 and 21 at the four snapshots; between the second and third the spender logs 1 M input,
+# 0.2 M output, 10 M cache reads and 0.8 M cache writes, 1 + 1 + 1 + 1 = 4 M weighted. The 8 points of that interval
+# over its 4 M bound the rate at 2 points per M, so the spender's 8 of the 11 points used, and max's 3.
+
+LOG = [
+    {"at": "2026-12-10T06:00:00Z", "type": "snapshot", "used": 10},
+    {"at": "2026-12-10T07:00:00Z", "type": "snapshot", "used": 12},
+    {"at": "2026-12-10T07:10:00Z", "type": "start", "job": "j", "kind": "artefacts", "branch": "spend/j"},
+    {"at": "2026-12-10T07:30:00Z", "type": "tokens", "job": "j",
+     "tokens": {"input": 1_000_000, "output": 200_000, "cache_read": 10_000_000, "cache_write": 800_000}},
+    {"at": "2026-12-10T08:00:00Z", "type": "snapshot", "used": 20},
+    {"at": "2026-12-10T08:00:00Z", "type": "end", "job": "j", "kind": "artefacts", "status": "done"},
+    {"at": "2026-12-10T09:00:00Z", "type": "snapshot", "used": 21},
+]
+got = qs.attribute(LOG, S)
+check("the bound rate gives the spender 8 of the 11 points and max 3",
+      (11.0, 4.0, 2.0, "bound", 8.0, 3.0),
+      (got["used"], round(got["mtok"], 9), round(got["rate"], 9), got["rate_from"], round(got["spender"], 9),
+       round(got["max"], 9)))
+got = qs.attribute(LOG, qs.Settings(points_per_mtok=1.5))
+check("a set rate gives the spender 6 and max 5", ("setting", 6.0, 5.0),
+      (got["rate_from"], round(got["spender"], 9), round(got["max"], 9)))
+check("the job is listed with its status and weighted tokens", [("j", "done", 4.0)],
+      [(j["job"], j["status"], round(j["mtok"], 9)) for j in qs.jobs_of(LOG, S)])
+
+# --- the controller, end to end
+
+t = Path(tempfile.mkdtemp())
+state_dir, stubs, repo = t / "state", t / "stubs", t / "repo"
+stubs.mkdir()
+subprocess.run(["git", "init", "-q", str(repo)], check=True)
+subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty",
+                "-m", "root"], check=True)
+resets = time.strftime("%Y-%m-%dT%H:%M:00Z", time.gmtime(time.time() + 10 * 3600))
+(stubs / "clawd").write_text(f"""#!/bin/sh
+echo '{{"at":"x","profiles":[{{"name":"helferline","plan":"max","buckets":[{{"name":"seven_day","used":1,"resets_at":"{resets}"}}]}},{{"name":"personal","plan":"max","buckets":[{{"name":"seven_day","used":50,"resets_at":"{resets}"}}]}}],"consoles":[]}}'
+""")
+# The fake claude streams one message's usage, then waits to be stopped, as a long turn does.
+(stubs / "claude").write_text(f"""#!/usr/bin/env python3
+import json, signal, sys, os
+with open({str(t / "calls")!r}, "a") as f:
+    f.write(json.dumps({{"argv": sys.argv[1:], "cwd": os.getcwd(), "config": os.environ.get("CLAUDE_CONFIG_DIR")}}) + "\\n")
+signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
+print(json.dumps({{"type": "system", "subtype": "init"}}), flush=True)
+usage = {{"input_tokens": 1000, "output_tokens": 200, "cache_read_input_tokens": 5000, "cache_creation_input_tokens": 0}}
+print(json.dumps({{"type": "assistant", "message": {{"id": "m-" + str(os.getpid()), "usage": usage}}}}), flush=True)
+signal.pause()
+""")
+for s in ("clawd", "claude"):
+    (stubs / s).chmod(0o755)
+(t / "backlog.toml").write_text(f"""
+[settings]
+max_running = 1
+[[kind]]
+name = "artefacts"
+repo = "{repo}"
+cost = 2
+prompt = "make one"
+""")
+env = os.environ | {"QUOTA_SPENDER_DIR": str(state_dir), "QUOTA_SPENDER_CLAUDE": str(stubs / "claude"),
+                    "QUOTA_SPENDER_QUOTA": f"{stubs / 'clawd'}", "CLAUDE_CONFIG_DIR": str(t / "helferline")}
+
+
+def spender(*args):
+    return subprocess.run([str(BIN / "quota-spender"), *args], env=env, capture_output=True, text=True, timeout=60)
+
+
+def state():
+    try:
+        return json.loads((state_dir / "state.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def calls():
+    try:
+        return [json.loads(x) for x in (t / "calls").read_text().splitlines()]
+    except OSError:
+        return []
+
+
+def records(kind):
+    return [r for f in (state_dir / "log").glob("*.jsonl") for r in qs.read_log(f) if r["type"] == kind]
+
+
+controller = subprocess.Popen([str(BIN / "quota-spender"), "run", "--backlog", str(t / "backlog.toml")], env=env,
+                              stdout=(t / "controller.log").open("w"), stderr=subprocess.STDOUT,
+                              start_new_session=True)
+try:
+    settles("ten hours before the reset at 50%, the controller starts a job", ("spending", 1),
+            lambda: (state().get("mode"), len(state().get("jobs") or [])), within=30)
+    settles("the job's claude runs", 1, lambda: len(calls()))
+    first = calls()[0]
+    check("the job runs on the personal profile, whatever the service's CLAUDE_CONFIG_DIR", None, first.get("config"))
+    check("in a worktree on a spend/ branch", "spend/artefacts-", subprocess.run(
+        ["git", "-C", first.get("cwd", "/"), "branch", "--show-current"], capture_output=True, text=True
+    ).stdout[:16])
+    check("its gap is the line less the 50 used", round(100 * (1 - 10 / 168) - 50, 0), round(state().get("gap", 0)))
+    spender("pause", "run")
+    settles("paused on run, the job stops", ("paused", []), lambda: (state().get("mode"), state().get("jobs")))
+    check("and is kept to resume", 1, state().get("stopped"))
+    check("its tokens and its end are logged",
+          ([{"input": 1000, "output": 200, "cache_read": 5000, "cache_write": 0}], ["stopped"]),
+          ([r["tokens"] for r in records("tokens")], [r["status"] for r in records("end")]))
+    spender("resume")
+    settles("resumed, the same session goes on", 2, lambda: len(calls()))
+    resumed = calls()[-1]["argv"]
+    check("with claude --resume on the stopped job's session", first["argv"][first["argv"].index("--session-id") + 1],
+          resumed[resumed.index("--resume") + 1] if "--resume" in resumed else None)
+    check("in the stopped job's worktree", first["cwd"], calls()[-1]["cwd"])
+    settles("and the job runs again", ("spending", 0), lambda: (state().get("mode"), state().get("stopped")))
+    watch = subprocess.Popen([str(BIN / "quota-spender"), "watch"], env=env, stdout=subprocess.PIPE, text=True,
+                             start_new_session=True)
+    check("watch prints the state now", "spending", json.loads(watch.stdout.readline())["mode"])
+    spender("pause", "spawn")
+    check("and a line at the next change", "paused", json.loads(watch.stdout.readline())["mode"])
+    os.killpg(watch.pid, signal.SIGKILL)
+    controller.send_signal(signal.SIGTERM)
+    controller.wait(timeout=60)
+    check("stopped, the controller says it is off", "off", state().get("mode"))
+    check("and keeps the job it stopped to resume", 1, len(json.loads(
+        (state_dir / "stopped.json").read_text())))
+finally:
+    if controller.poll() is None:
+        os.killpg(controller.pid, signal.SIGKILL)
+    subprocess.run(["pkill", "-f", str(stubs)])  # the jobs run in sessions of their own
+    print((t / "controller.log").read_text())
+
+finish()
