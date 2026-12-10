@@ -24,14 +24,16 @@
 # .desktop file whenever its "start on login" setting changes, which would drop
 # the environment above. Leave that setting off in the app.
 #
-# The app grid entry is the app's own, written by the app, and runs the AppImage
-# without that environment. Launched while the unit runs, that copy only brings
-# the running app's window forward and quits. Launched while the unit is down,
-# it runs the app over FUSE; `systemctl --user start vibe-typer` instead.
+# The app grid entry is the app's own: the app rewrites it about a second after
+# every start, with an Exec line that lacks the environment above. The
+# vibe-typer-entry path unit puts the environment back each time the file
+# changes, so a launch from the grid with the unit down still unpacks. Launched
+# while the unit runs, that copy only brings the running app's window forward
+# and quits.
 #
 # X-SwitchMethod: a switch leaves the running app alone rather than restart it
 # mid-dictation. A changed unit applies at the next start.
-{ config, ... }:
+{ config, lib, pkgs, ... }:
 let
   appImage = "${config.home.homeDirectory}/applications/VibeTyper.AppImage";
   environment = [
@@ -39,6 +41,14 @@ let
     "NO_CLEANUP=1"
     "TMPDIR=/var/tmp"
   ];
+  entry = "${config.home.homeDirectory}/.local/share/applications/com.vibetyper.app.desktop";
+  exec = "Exec=env ${lib.concatStringsSep " " environment} ${appImage}";
+  # Writes only when the line differs: a write is itself a change the path unit sees.
+  patchEntry = pkgs.writeShellScript "vibe-typer-entry" ''
+    [ -f "${entry}" ] || exit 0
+    ${pkgs.gnugrep}/bin/grep -qxF '${exec}' "${entry}" && exit 0
+    ${pkgs.gnused}/bin/sed -i 's|^Exec=.*|${exec}|' "${entry}"
+  '';
 in
 {
   systemd.user.services.vibe-typer = {
@@ -55,5 +65,19 @@ in
       RestartSec = 5;
     };
     Install.WantedBy = [ "graphical-session.target" ];
+  };
+
+  systemd.user.paths.vibe-typer-entry = {
+    Unit.Description = "Put the unpack environment into VibeTyper's own app grid entry";
+    Path.PathChanged = entry;
+    Install.WantedBy = [ "paths.target" ];
+  };
+
+  systemd.user.services.vibe-typer-entry = {
+    Unit.Description = "Put the unpack environment into VibeTyper's own app grid entry";
+    Service = {
+      Type = "oneshot";
+      ExecStart = "${patchEntry}";
+    };
   };
 }
