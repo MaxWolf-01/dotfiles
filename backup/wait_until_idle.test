@@ -1,0 +1,188 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: fast
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["jeepney"]
+# ///
+"""Drive backup/wait_until_idle.py against a stand-in GNOME and logind on two private buses. Run it directly; no
+framework.
+
+What max relies on: a backup waiting on it does not start while he uses the laptop, starts once the session has
+been idle or the screen is locked, and never waits past its deadline; the lock GNOME takes on the way to a suspend
+does not start it, since the backup would then run on the next wake, while he starts to work.
+"""
+
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+from check import check, finish, needs  # noqa: E402
+
+from jeepney import DBusAddress, HeaderFields, MessageType, new_error, new_method_return, new_signal  # noqa: E402
+from jeepney.bus_messages import message_bus  # noqa: E402
+from jeepney.io.blocking import open_dbus_connection  # noqa: E402
+
+WAIT = Path(__file__).resolve().parent / "wait_until_idle.py"
+IDLE_SECS = 7
+DEADLINE = 1.5
+
+
+def bus(dir: Path, kind: str) -> tuple[subprocess.Popen, str]:
+    # A config of its own: nix's dbus-daemon looks for its configs under /etc, which only NixOS has.
+    conf = dir / f"{kind}.conf"
+    conf.write_text(f"""<busconfig><type>{kind}</type><listen>unix:path={dir}/{kind}</listen>
+      <policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>""")
+    daemon = subprocess.Popen(["dbus-daemon", f"--config-file={conf}", "--nofork", "--print-address=1"],
+                              stdout=subprocess.PIPE, text=True)  # fmt: skip
+    return daemon, daemon.stdout.readline().strip()
+
+
+class Gnome:
+    """Mutter's idle monitor and GNOME Shell's screen lock, as far as the wait reads them."""
+
+    def __init__(self, address: str, idle_ms: int = 0, locked: bool = False) -> None:
+        self.idle_ms, self.locked = idle_ms, locked
+        self.watches: list[tuple[str, int, int]] = []  # (who, interval in ms, id)
+        self.watched = threading.Event()
+        self.conn = open_dbus_connection(address)
+        for name in ("org.gnome.Mutter.IdleMonitor", "org.gnome.ScreenSaver"):
+            self.conn.send_and_get_reply(message_bus.RequestName(name, 4))
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self) -> None:
+        while True:
+            try:
+                msg = self.conn.receive()
+            except OSError:  # closed: this Gnome has quit
+                return
+            if msg.header.message_type != MessageType.method_call:
+                continue
+            member = msg.header.fields.get(HeaderFields.member)
+            if member == "GetIdletime":
+                self.conn.send(new_method_return(msg, "t", (self.idle_ms,)))
+            elif member == "GetActive":
+                self.conn.send(new_method_return(msg, "b", (self.locked,)))
+            elif member == "AddIdleWatch":
+                id = 40 + len(self.watches)
+                self.watches.append((msg.header.fields[HeaderFields.sender], msg.body[0], id))
+                self.conn.send(new_method_return(msg, "u", (id,)))
+                self.watched.set()
+            else:
+                self.conn.send(new_error(msg, "org.freedesktop.DBus.Error.UnknownMethod"))
+
+    def lock(self, locked: bool = True) -> None:
+        self.locked = locked
+        self.conn.send(new_signal(DBusAddress("/org/gnome/ScreenSaver", interface="org.gnome.ScreenSaver"),
+                                  "ActiveChanged", "b", (locked,)))  # fmt: skip
+
+    def fire(self, id: int | None = None) -> None:
+        """Mutter tells the watch's owner alone that its idle time is up."""
+        if not self.watched.wait(5):
+            raise TimeoutError("the wait added no idle watch")
+        who, _, own = self.watches[-1]
+        signal = new_signal(DBusAddress("/org/gnome/Mutter/IdleMonitor/Core", interface="org.gnome.Mutter.IdleMonitor"),
+                            "WatchFired", "u", (own if id is None else id,))  # fmt: skip
+        signal.header.fields[HeaderFields.destination] = who
+        self.conn.send(signal)
+
+
+class Logind:
+    def __init__(self, address: str) -> None:
+        self.conn = open_dbus_connection(address)
+        self.conn.send_and_get_reply(message_bus.RequestName("org.freedesktop.login1", 4))
+
+    def sleep(self, going: bool) -> None:
+        self.conn.send(new_signal(DBusAddress("/org/freedesktop/login1", interface="org.freedesktop.login1.Manager"),
+                                  "PrepareForSleep", "b", (going,)))  # fmt: skip
+
+
+class Wait:
+    """The wait as a backup unit runs it, with this test's buses for the session's."""
+
+    def __init__(self, session: str | None, system: str) -> None:
+        env = {**os.environ, "DBUS_SYSTEM_BUS_ADDRESS": system}
+        env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+        if session:
+            env["DBUS_SESSION_BUS_ADDRESS"] = session
+        self.started = time.monotonic()
+        self.proc = subprocess.Popen([str(WAIT), "--idle", str(IDLE_SECS), "--deadline", str(DEADLINE)],
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)  # fmt: skip
+        # It says it is waiting once both buses deliver what it listens for.
+        while (line := self.proc.stderr.readline()) and not line.startswith("waiting:"):
+            pass
+
+    def released(self) -> tuple[str, bool]:
+        """What ended the wait, and whether that was before the deadline."""
+        out, _ = self.proc.communicate(timeout=30)
+        return out.strip(), time.monotonic() - self.started < DEADLINE
+
+
+def main() -> None:
+    needs("dbus-daemon")
+    with tempfile.TemporaryDirectory() as tmp:
+        session_daemon, session = bus(Path(tmp), "session")
+        system_daemon, system = bus(Path(tmp), "system")
+        try:
+            cases(session, system)
+        finally:
+            session_daemon.kill()
+            system_daemon.kill()
+    finish()
+
+
+def cases(session: str, system: str) -> None:
+    gnome, logind = Gnome(session), Logind(system)
+
+    def start() -> Wait:
+        gnome.watched.clear()  # so fire() reaches this wait's watch, never the last one's
+        return Wait(session, system)
+
+    wait = start()
+    gnome.watched.wait(5)
+    check("the idle watch asks for the idle threshold", IDLE_SECS * 1000, gnome.watches[-1][1])
+    gnome.lock(False)
+    gnome.fire(id=7)  # another program's watch
+    check("a session in use holds the backup until the deadline, and no later", ("deadline", False), wait.released())
+
+    wait = start()
+    gnome.fire()
+    check("a session gone idle releases the backup", ("idle", True), wait.released())
+
+    wait = start()
+    gnome.lock()
+    check("locking the screen releases the backup", ("locked", True), wait.released())
+
+    gnome.locked = True
+    check("a screen locked already releases the backup at once", ("locked", True), Wait(session, system).released())
+    gnome.locked, gnome.idle_ms = False, IDLE_SECS * 1000 + 1
+    check("a session idle already releases the backup at once", ("idle", True), Wait(session, system).released())
+    gnome.idle_ms = 0
+
+    wait = start()
+    logind.sleep(True)
+    gnome.lock()
+    gnome.fire()
+    check("the lock and idle that come with a suspend hold the backup", ("deadline", False), wait.released())
+
+    wait = start()
+    logind.sleep(True)
+    logind.sleep(False)
+    gnome.lock()
+    check("after the wake, a lock releases the backup again", ("locked", True), wait.released())
+
+    gnome.conn.close()
+    wait = Wait(session, system)
+    late = Gnome(session)
+    late.fire()
+    check("a session whose Mutter starts after the wait still releases on idle", ("idle", True), wait.released())
+
+    check("with no session bus there is no desktop to wait for", ("no-session", True), Wait(None, system).released())
+
+
+if __name__ == "__main__":
+    main()
