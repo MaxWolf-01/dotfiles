@@ -47,6 +47,7 @@ class Gnome:
 
     def __init__(self, address: str, idle_ms: int = 0, locked: bool = False) -> None:
         self.idle_ms, self.locked = idle_ms, locked
+        self.idletime_asked = 0
         self.watches: list[tuple[str, int, int]] = []  # (who, interval in ms, id)
         self.watched = threading.Event()
         self.conn = open_dbus_connection(address)
@@ -64,6 +65,7 @@ class Gnome:
                 continue
             member = msg.header.fields.get(HeaderFields.member)
             if member == "GetIdletime":
+                self.idletime_asked += 1
                 self.conn.send(new_method_return(msg, "t", (self.idle_ms,)))
             elif member == "GetActive":
                 self.conn.send(new_method_return(msg, "b", (self.locked,)))
@@ -104,22 +106,29 @@ class Logind:
 class Wait:
     """The wait as a backup unit runs it, with this test's buses for the session's."""
 
-    def __init__(self, session: str | None, system: str) -> None:
+    def __init__(self, session: str | None, system: str, *flags: str) -> None:
         env = {**os.environ, "DBUS_SYSTEM_BUS_ADDRESS": system}
         env.pop("DBUS_SESSION_BUS_ADDRESS", None)
         if session:
             env["DBUS_SESSION_BUS_ADDRESS"] = session
-        self.started = time.monotonic()
-        self.proc = subprocess.Popen([str(WAIT), "--idle", str(IDLE_SECS), "--deadline", str(DEADLINE)],
+        flags = flags or ("--deadline", str(DEADLINE))
+        self.proc = subprocess.Popen([str(WAIT), "--idle", str(IDLE_SECS), *flags],
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)  # fmt: skip
-        # It says it is waiting once both buses deliver what it listens for.
+        # It says it is waiting once both buses deliver what it listens for; its own start-up is not its wait.
         while (line := self.proc.stderr.readline()) and not line.startswith("waiting:"):
             pass
+        self.started = time.monotonic()
 
-    def released(self) -> tuple[str, bool]:
-        """What ended the wait, and whether that was before the deadline."""
+    def says(self, line: str) -> None:
+        """Until it says it, as it does once it has taken in a suspend or a wake."""
+        while (said := self.proc.stderr.readline()) and said.strip() != line:
+            pass
+
+    def released(self) -> tuple[str, str]:
+        """What ended the wait, and when: before the deadline, at it, or late."""
         out, _ = self.proc.communicate(timeout=30)
-        return out.strip(), time.monotonic() - self.started < DEADLINE
+        took = time.monotonic() - self.started
+        return out.strip(), "before" if took < DEADLINE else "at the deadline" if took < DEADLINE + 1 else "late"
 
 
 def main() -> None:
@@ -128,60 +137,71 @@ def main() -> None:
         session_daemon, session = bus(Path(tmp), "session")
         system_daemon, system = bus(Path(tmp), "system")
         try:
-            cases(session, system)
+            cases(session, system, session_daemon)
         finally:
             session_daemon.kill()
             system_daemon.kill()
     finish()
 
 
-def cases(session: str, system: str) -> None:
-    gnome, logind = Gnome(session), Logind(system)
+def cases(session: str, system: str, session_daemon: subprocess.Popen) -> None:
+    held = ("deadline", "at the deadline")
+    gnome, logind = Gnome(session, idle_ms=IDLE_SECS * 1000 - 1), Logind(system)
 
-    def start() -> Wait:
+    def start(*flags: str) -> Wait:
         gnome.watched.clear()  # so fire() reaches this wait's watch, never the last one's
-        return Wait(session, system)
+        gnome.idletime_asked = 0
+        return Wait(session, system, *flags)
 
     wait = start()
     gnome.watched.wait(5)
     check("the idle watch asks for the idle threshold", IDLE_SECS * 1000, gnome.watches[-1][1])
     gnome.lock(False)
     gnome.fire(id=7)  # another program's watch
-    check("a session in use holds the backup until the deadline, and no later", ("deadline", False), wait.released())
+    check("a session in use holds the backup until the deadline, and no later", held, wait.released())
+    check("...asking Mutter for the idle time once, never polling it", 1, gnome.idletime_asked)
+
+    check("the wait ends at --latest too", held, start("--deadline", "600", "--latest", str(DEADLINE)).released())
 
     wait = start()
     gnome.fire()
-    check("a session gone idle releases the backup", ("idle", True), wait.released())
+    check("a session gone idle releases the backup", ("idle", "before"), wait.released())
 
     wait = start()
     gnome.lock()
-    check("locking the screen releases the backup", ("locked", True), wait.released())
+    check("locking the screen releases the backup", ("locked", "before"), wait.released())
 
     gnome.locked = True
-    check("a screen locked already releases the backup at once", ("locked", True), Wait(session, system).released())
-    gnome.locked, gnome.idle_ms = False, IDLE_SECS * 1000 + 1
-    check("a session idle already releases the backup at once", ("idle", True), Wait(session, system).released())
+    check("a screen locked already, as on a wake, holds the backup", held, start().released())
+    gnome.locked, gnome.idle_ms = False, IDLE_SECS * 1000
+    check("a session idle already releases the backup at once", ("idle", "before"), start().released())
     gnome.idle_ms = 0
 
     wait = start()
     logind.sleep(True)
+    wait.says("sleeping")  # the two buses' signals may otherwise arrive in either order
     gnome.lock()
     gnome.fire()
-    check("the lock and idle that come with a suspend hold the backup", ("deadline", False), wait.released())
+    check("the lock and idle that come with a suspend hold the backup", held, wait.released())
 
     wait = start()
     logind.sleep(True)
     logind.sleep(False)
+    wait.says("awake")
     gnome.lock()
-    check("after the wake, a lock releases the backup again", ("locked", True), wait.released())
+    check("after the wake, a lock releases the backup again", ("locked", "before"), wait.released())
 
     gnome.conn.close()
     wait = Wait(session, system)
     late = Gnome(session)
     late.fire()
-    check("a session whose Mutter starts after the wait still releases on idle", ("idle", True), wait.released())
+    check("a session whose Mutter starts after the wait still releases on idle", ("idle", "before"), wait.released())
 
-    check("with no session bus there is no desktop to wait for", ("no-session", True), Wait(None, system).released())
+    check("with no session bus there is no desktop to wait for", ("no-session", "before"),
+          Wait(None, system).released())  # fmt: skip
+    wait = Wait(session, system)
+    session_daemon.kill()
+    check("a session bus that fails during the wait releases the backup", ("no-session", "before"), wait.released())
 
 
 if __name__ == "__main__":

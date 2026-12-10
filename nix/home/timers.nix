@@ -220,18 +220,16 @@ in
   };
 
   # Every backup above and below waits on this, which returns once max has left
-  # the laptop alone (backup/wait_until_idle.py --help says what that is): a
-  # backup started on a wake would otherwise fill the line while he starts
-  # work. The backups share the one wait a timer starts, as a start job joins a
-  # unit already starting; Wants rather than Requires, so a wait that fails
-  # lets them go ahead.
+  # the laptop alone (backup/wait_until_idle.py --help says what that is). The
+  # backups share the one wait a timer starts, as a start job joins a unit
+  # already starting; Wants rather than Requires, so a wait that fails lets
+  # them go ahead.
   #
   # Ten idle minutes: well inside GNOME's 30 on battery, after which it
-  # suspends and nothing would start. Four awake hours at most, which keeps a
-  # daily backup inside every overdue bound (three days and up) even after a
-  # whole day of work without a break; TimeoutStartSec is the backstop on a
-  # wait that never returns. keep-old as on the backups, so a switch never
-  # waits on it.
+  # suspends and nothing would start. Four awake hours or a day at most, which
+  # keeps a daily backup inside every overdue bound (three days and up);
+  # TimeoutStartSec is the backstop on a wait that never returns. keep-old as
+  # on the backups, so a switch never waits on it.
   systemd.user.services.backup-wait-idle = {
     Unit = {
       Description = "Wait until the laptop is idle, for the backups";
@@ -241,7 +239,7 @@ in
       Type = "oneshot";
       TimeoutStartSec = "5h";
       Environment = [ "PATH=${uvScriptPath}" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus" ];
-      ExecStart = "${dotfiles}/backup/wait_until_idle.py --idle 600 --deadline 14400";
+      ExecStart = "${dotfiles}/backup/wait_until_idle.py --idle 600 --deadline 14400 --latest 86400";
     };
   };
 
