@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# tier: fast
+# Drive bin/firefox-local-html with a stub Firefox launch that records the URLs it is handed, a fake container hub on a
+# unix socket that records what it is asked to serve, and a home of its own. Run it directly; no framework.
+#
+# What max relies on: a local HTML file the jail hides reaches Firefox as the URL the hub serves it at; one the jail
+# shows opens as file:// without the hub ever asked (P2); with no hub, a hidden one still reaches Firefox as file://,
+# and nothing goes back through xdg-open (P3).
+
+set -uo pipefail
+
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+. "$repo/tests/check.sh"
+needs jq curl python3 realpath
+handler="$repo/bin/firefox-local-html"
+scratch=$(mktemp -d)
+hub_pid=""
+trap '[ -z "$hub_pid" ] || kill "$hub_pid" 2>/dev/null; rm -rf "$scratch"' EXIT
+
+export HOME="$scratch/home"
+mkdir -p "$HOME/Downloads" "$HOME/Pictures/Screenshots/2025" "$HOME/logs/update-review/2026-12-05" "$scratch/bin"
+# The jail profile's own lines, so the whitelist the handler reads is the one the jail applies.
+export FIREFOX_JAIL_PROFILE="$repo/firejail/firefox.local"
+export CONTAINER_HUB_SOCKET="$scratch/hub.sock"
+for page in Downloads/page.html "Pictures/Screenshots/2025/shot page.html" logs/update-review/2026-12-05/report.html; do
+    echo '<p>page</p>' >"$HOME/$page"
+done
+
+cat >"$scratch/bin/firefox-launch" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$@" >"$scratch/launched"
+EOF
+# Anything reaching xdg-open would call the handler again.
+cat >"$scratch/bin/xdg-open" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >>"$scratch/xdg-open.calls"
+EOF
+chmod +x "$scratch/bin/"*
+export PATH="$scratch/bin:$PATH" FIREFOX_LAUNCH="$scratch/bin/firefox-launch"
+
+# A hub answering /api/serve as the real one does, {"url"} at its --url under /f, recording each body it is sent.
+start_hub() {
+    rm -f "$scratch/ready"; mkfifo "$scratch/ready"
+    python3 - "$CONTAINER_HUB_SOCKET" "$scratch/served" "$1" "$scratch/ready" <<'PY' &
+import http.server, json, socketserver, sys, urllib.parse
+sock, log, status, ready = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+class Hub(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        with open(log, "a") as f:
+            print(self.path, json.dumps(body), file=f)
+        answer = json.dumps({"url": "http://127.0.0.1:8377/f" + urllib.parse.quote(body["path"])} if status == 200
+                            else {"error": "refused"}).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(answer)))
+        self.end_headers()
+        self.wfile.write(answer)
+    def address_string(self):
+        return "local"
+    def log_message(self, *args):
+        pass
+server = socketserver.UnixStreamServer(sock, Hub)
+with open(ready, "w") as f:
+    print("listening", file=f)
+server.serve_forever()
+PY
+    hub_pid=$!
+    # a deadline on the hub's word that it listens, which never comes where it failed to start
+    read -rt 10 _ <"$scratch/ready" || { echo "the fake hub never listened on $CONTAINER_HUB_SOCKET" >&2; exit 1; }
+}
+
+stop_hub() {
+    kill "$hub_pid"; wait "$hub_pid" 2>/dev/null; hub_pid=""; rm -f "$CONTAINER_HUB_SOCKET"
+}
+
+open() {
+    rm -f "$scratch/launched" "$scratch/served"
+    "$handler" "$@" 2>"$scratch/stderr"
+    status=$?
+    launched=$(cat "$scratch/launched" 2>/dev/null)
+    served=$(cat "$scratch/served" 2>/dev/null)
+}
+
+report="$HOME/logs/update-review/2026-12-05/report.html"
+
+start_hub 200
+open "$report"
+check "a page the jail hides is asked of the hub by its path" "/api/serve {\"path\": \"$report\"}" "$served"
+check "and Firefox opens the URL the hub answered" "http://127.0.0.1:8377/f$report" "$launched"
+
+open "file://$HOME/logs/update-review/2026-12-05/report.html"
+check "a file:// URL counts as its file" "http://127.0.0.1:8377/f$report" "$launched"
+
+open "$HOME/Downloads/page.html"
+check "a page in a directory the jail shows opens as file://" "file://$HOME/Downloads/page.html" "$launched"
+check "without the hub asked" "" "$served"
+
+open "file://$HOME/Downloads/../Downloads/page.html"
+check "a file:// URL into a shown directory opens as file:// too" "file://$HOME/Downloads/page.html" "$launched"
+
+shot="$HOME/Pictures/Screenshots/2025/shot page.html"
+open "file://${shot// /%20}"
+check "a page under a blacklisted directory inside a shown one goes through the hub" "/api/serve {\"path\": \"$shot\"}" "$served"
+
+open "$HOME/Downloads/page.html" "$report" https://example.org/
+check "every argument opens in one launch, a web URL as it is" \
+    "file://$HOME/Downloads/page.html
+http://127.0.0.1:8377/f$report
+https://example.org/" "$launched"
+stop_hub
+
+start_hub 403
+open "$report"
+check "where the hub refuses, the page opens as file://" "file://$report" "$launched"
+stop_hub
+
+open "$report"
+check "with no hub, the page opens as file://" "file://$report" "$launched"
+check "and Firefox is launched successfully" 0 "$status"
+
+# P1: the jail's view of home stays what it was when the hub took over the rest.
+check "the jail shows Firefox no more of home" \
+    '${HOME}/Documents ${HOME}/Downloads ${HOME}/Pictures ${HOME}/Music ${HOME}/Videos ${HOME}/.local/state/proc-load/firefox' \
+    "$(sed -n 's/^whitelist //p' "$FIREFOX_JAIL_PROFILE" | paste -sd' ')"
+
+check "nothing goes back through xdg-open" "" "$(cat "$scratch/xdg-open.calls" 2>/dev/null)"
+
+finish

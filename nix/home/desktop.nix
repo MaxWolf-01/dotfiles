@@ -156,7 +156,6 @@ in
       "video/x-msvideo" = "mpv.desktop";
       "video/mpeg" = "mpv.desktop";
       "x-scheme-handler/obsidian" = "obsidian.desktop";
-      "text/html" = "firefox.desktop";
       "x-scheme-handler/http" = "firefox.desktop";
       "x-scheme-handler/https" = "firefox.desktop";
     };
