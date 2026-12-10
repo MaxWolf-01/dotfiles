@@ -2,7 +2,7 @@
 # tier: full-path (restic)
 # Drive backup/restic_check.sh against a throwaway repository: a sound one
 # passes in silence, a damaged one notifies, and one another run holds locked is
-# waited for rather than failed. Run it directly; no framework.
+# waited for, then skipped rather than failed. Run it directly; no framework.
 
 set -uo pipefail
 
@@ -49,25 +49,38 @@ restic init --repo "$repo" --password-file "$work/pw" >/dev/null 2>&1
 restic backup --repo "$repo" --password-file "$work/pw" "$work/src" >/dev/null 2>&1
 
 # The config's directory and stem make the unit: working/pc.conf is working-pc-check.
+# 100 %, so the damaged pack below is read whichever packs a subset would draw.
 conf="$work/working/pc.conf"
 cat >"$conf" <<CONF
 repo_path="sftp:pc:/nowhere"
 repo_path_local="$repo"
 password_command="cat $work/pw"
-local_check_data="true"
+local_check_data="100%"
 CONF
 
 last_line() { tail -1 "$RUN_LOG_DIR/working-pc-check.jsonl" 2>/dev/null; }
+
+# Waits until "$@" succeeds, for up to 60 s; 1 if it never did.
+await() {
+    local deadline=$(( $(date +%s) + 60 ))
+    until "$@"; do
+        [ "$(date +%s)" -lt "$deadline" ] || return 1
+        sleep 0.2
+    done
+}
+# restic writes a lock under a -tmp- name and renames it once it is whole.
+holds_lock() { ls "$repo/locks/" 2>/dev/null | grep -qv -- -tmp-; }
+says_waiting() { grep -q 'waiting up to' "$work/out.txt"; }
 
 # --- a sound repository
 
 "$script" "$conf" >"$work/out.txt" 2>&1
 check "a sound repository exits 0" 0 "$?"
 check "and is logged ok as working-pc-check" ok "$(jq -r .outcome <<<"$(last_line)")"
-check "with what it read" full "$(jq -r .stats.check_scope <<<"$(last_line)")"
+check "with what it read" "100% of data" "$(jq -r .stats.check_scope <<<"$(last_line)")"
 check "and sends nothing" "" "$(cat "$ALERTS_SENT")"
 
-# --- another run holds the exclusive lock, and lets go while the check waits
+# --- another run holds the exclusive lock
 #
 # A real restic holds it: `key passwd` locks before it reads the new password,
 # and reads it from a fifo, so the test decides when it lets go.
@@ -75,13 +88,17 @@ check "and sends nothing" "" "$(cat "$ALERTS_SENT")"
 mkfifo "$work/new-password"
 restic --repo "$repo" --password-file "$work/pw" key passwd --new-password-file "$work/new-password" >/dev/null 2>&1 &
 holder=$!
-deadline=$(( $(date +%s) + 60 ))
-until ls "$repo/locks/" 2>/dev/null | grep -qv -- -tmp- || [ "$(date +%s)" -ge "$deadline" ]; do sleep 0.2; done
+await holds_lock || { fail "the holder took the lock" "$(ls -la "$repo/locks" 2>&1)"; finish; }
+
+RESTIC_CHECK_LOCK_WAIT=2s "$script" "$conf" >"$work/out.txt" 2>&1
+check "a lock held for the whole wait exits 0" 0 "$?"
+check "and is a skip, not damage" skip "$(jq -r .outcome <<<"$(last_line)")"
+check "that sends nothing" "" "$(cat "$ALERTS_SENT")"
 
 "$script" "$conf" >"$work/out.txt" 2>&1 &
 checker=$!
-until grep -q 'waiting up to' "$work/out.txt" || [ "$(date +%s)" -ge "$deadline" ]; do sleep 0.2; done
-check "the check waits for the lock" yes "$(grep -q 'waiting up to' "$work/out.txt" && echo yes || cat "$work/out.txt")"
+await says_waiting
+check "the check waits for the lock" yes "$(says_waiting && echo yes || cat "$work/out.txt")"
 cat "$work/pw" >"$work/new-password"
 wait "$holder"
 wait "$checker"
@@ -96,9 +113,19 @@ printf 'X' | dd of="$pack" bs=1 seek=100 conv=notrunc status=none
 "$script" "$conf" >"$work/out.txt" 2>&1
 check "a damaged repository exits 1" 1 "$?"
 check "and is logged fail" fail "$(jq -r .outcome <<<"$(last_line)")"
-check "naming what was read" "full integrity check failed" "$(jq -r .reason <<<"$(last_line)")"
+check "naming what was read" "100% of data integrity check failed" "$(jq -r .reason <<<"$(last_line)")"
 check "and notifies, naming the unit" "⚠️ working-pc-check - Integrity Check Failed" "$(cat "$ALERTS_SENT")"
 check "and the run log says the alert was delivered" delivered "$(jq -r .stats.alert <<<"$(last_line)")"
+
+# --- a config that names no subset to read
+
+grep -v local_check_data "$conf" >"$work/working/bare.conf"
+: >"$ALERTS_SENT"
+"$script" "$work/working/bare.conf" >"$work/out.txt" 2>&1
+check "a config without local_check_data exits 1" 1 "$?"
+check "and its run log names the variable" "missing config variable local_check_data" \
+    "$(jq -r .reason <<<"$(tail -1 "$RUN_LOG_DIR/working-bare-check.jsonl")")"
+check "and it notifies" "❌ working-bare-check - Check Failed" "$(cat "$ALERTS_SENT")"
 
 # --- the age key still encrypted
 

@@ -4,19 +4,23 @@
 #
 # Usage: restic_check.sh <config_file>
 #
-# Reads the repository at repo_path_local in the config, reading back what
-# local_check_data asks for: "true" for all of it, or a subset such as "1%".
+# Reads the repository at repo_path_local in the config, reading back the
+# subset of its data local_check_data names, such as "1%".
 # Each run appends its outcome to the run log (bin/run-log) as the unit
 # <config name>-check, working-pc-check for backup/restic/working/pc.conf. A
 # damaged repository is mailed (bin/alert-send); an age key still encrypted,
 # or a lock another run held for the whole wait, is a skip.
+#
+# Environment:
+#   RESTIC_CHECK_LOCK_WAIT  how long to wait for a lock another run holds
+#                           (default 1h)
 
 set -uo pipefail
 case ${1:-} in -h|--help) awk 'NR>1 && !/^#/{exit} NR>1{sub(/^# ?/,""); print}' "$0"; exit 0 ;; esac
 
 # Long enough for the backup that writes the repository to finish, prune and
 # check included: restic check locks the repository exclusively.
-LOCK_WAIT=1h
+lock_wait="${RESTIC_CHECK_LOCK_WAIT:-1h}"
 
 bin_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../bin" && pwd)"
 
@@ -32,9 +36,18 @@ log_run() {
     "$bin_dir/run-log" "$unit" "$@" || true
 }
 
+# Deliver one alert and print what happened to it, for the run log's stats.
+deliver_alert() {
+    if "$bin_dir/alert-send" "$@"; then
+        echo delivered
+    else
+        echo "delivery failed (alert-send exited $?)"
+    fi
+}
+
 fail_out() {  # $1 one-line reason, $2 the alert's text
     local alert
-    if "$bin_dir/alert-send" "❌ $unit - Check Failed" <<<"$2"; then alert=delivered; else alert="delivery failed"; fi
+    alert=$(deliver_alert "❌ $unit - Check Failed" <<<"$2")
     log_run fail --reason "$1" --stats "$(jq -n --arg alert "$alert" '$ARGS.named')"
     echo "$2" >&2
     exit 1
@@ -54,11 +67,7 @@ if [ ! -f "$SOPS_AGE_KEY_FILE" ]; then
     exit 0
 fi
 
-if [ "$local_check_data" = true ]; then
-    read_data=(--read-data); scope="full"
-else
-    read_data=(--read-data-subset="$local_check_data"); scope="$local_check_data of data"
-fi
+scope="$local_check_data of data"
 
 log_dir="$HOME/logs/backup"
 mkdir -p "$log_dir"
@@ -69,14 +78,14 @@ echo "Checking $repo_path_local ($scope)..."
 start=$(date +%s)
 # The cache stays off tmpfs, for the reason restic_backup.sh gives at its check.
 restic check --repo "$repo_path_local" --password-command "$password_command" \
-    --retry-lock "$LOCK_WAIT" --cache-dir "$HOME/.cache/restic-check" "${read_data[@]}" 2>&1 | tee "$check_output"
+    --retry-lock "$lock_wait" --cache-dir "$HOME/.cache/restic-check" --read-data-subset="$local_check_data" 2>&1 | tee "$check_output"
 rc=${PIPESTATUS[0]}
 stats=$(jq -n --arg check_scope "$scope" --argjson duration_s "$(( $(date +%s) - start ))" '$ARGS.named')
 
 # restic 0.19.1 exits 11 when it could not lock the repository.
 if [ "$rc" -eq 11 ]; then
-    echo "Skipping $unit: the repository stayed locked for $LOCK_WAIT"
-    log_run skip --reason "repository stayed locked for $LOCK_WAIT" --stats "$stats"
+    echo "Skipping $unit: the repository stayed locked for $lock_wait"
+    log_run skip --reason "repository stayed locked for $lock_wait" --stats "$stats"
     exit 0
 fi
 if [ "$rc" -eq 0 ]; then
@@ -95,11 +104,7 @@ message="❌ Repository integrity check failed!
 $(tail -n 40 "$check_log")
 
 Full output attached; local copy: $check_log"
-if "$bin_dir/alert-send" "⚠️ $unit - Integrity Check Failed" --attach "$check_log" <<<"$message"; then
-    alert=delivered
-else
-    alert="delivery failed (alert-send exited $?)"
-fi
+alert=$(deliver_alert "⚠️ $unit - Integrity Check Failed" --attach "$check_log" <<<"$message")
 log_run fail --reason "$scope integrity check failed" \
     --stats "$(jq --arg check_log "$check_log" --arg alert "$alert" '. + {check: "failed"} + $ARGS.named' <<<"$stats")"
 exit 1
