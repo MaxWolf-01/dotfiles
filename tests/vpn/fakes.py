@@ -654,8 +654,8 @@ class World:
     def loss(self, through: bool) -> Any:
         """The Network port's loss measurement, past the exit node alone when not `through`. A ping through the
         exit node is lost where one past it is, and then where the node loses it; all are lost through a node that
-        carries nothing, and none go out without a network. Those that come back take `direct_ms` past the node,
-        and as much longer through it as the node adds. It takes no time, though the real one takes a second, or
+        carries nothing, and none go out without a network. Those that come back take `direct_ms` past the node
+        and 0, 1, 2 ms more in turn, and as much longer through it as the node adds. It takes no time, though the real one takes a second, or
         six when a ping is lost, so that the minutes the watcher measures at stay round."""
         past = self.past_loss_pct
         host = self.hosts.get(self.exit or "")
@@ -664,7 +664,7 @@ class World:
                   100.0 - (100.0 - past) * (100.0 - (host.loses_pct if host else 0.0)) / 100 if carries else 100.0)
 
         def trips(pct: float | None, ms: float) -> tuple[float, ...]:
-            return () if pct is None else (ms,) * round(vpn.PINGS * (100 - pct) / 100)
+            return () if pct is None else tuple(ms + i % 3 for i in range(round(vpn.PINGS * (100 - pct) / 100)))
 
         direct = self.direct_ms or 0.0
         return vpn.Loss(tunnel, past, trips(tunnel, direct + (host.adds_ms if host else 0.0)), trips(past, direct))
