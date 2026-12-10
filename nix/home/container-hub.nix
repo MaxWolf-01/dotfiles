@@ -46,6 +46,10 @@
 # them pulled at once by the hub, which starts the session-copies service
 # (./session-copies.nix) rather than running a pull of its own: one place
 # says how this host pulls, and a run under way is waited out, not doubled.
+#
+# The profiles the hub's start form offers are declared here, not in the hub:
+# a change is a commit and a switch. The hub reads the file at each opening of
+# the form, so a switch needs no restart of it.
 { config, pkgs, lib, ... }:
 let
   cfg = config.containerHub;
@@ -99,6 +103,40 @@ in
         (lib.filter (m: m.sessions) config.machines));
       description = "The hosts that run max's sessions, by name: the machines of ./machines.nix that run them.";
     };
+    profiles = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule {
+        options = {
+          dir = lib.mkOption {
+            type = lib.types.str;
+            description = "Its Claude Code config dir, `~` the home directory. One this host lacks is not offered here.";
+          };
+          paths = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ ];
+            description = "The directories it owns: a project under one starts under it, the longest one winning.";
+          };
+          colour = lib.mkOption {
+            type = lib.types.enum [ "blue" "ochre" "violet" "cyan" "rose" "olive" ];
+            description = "Its colour in the hub tab.";
+          };
+          hidden = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = "Retired: never offered when starting a session, its sessions still on the rail.";
+          };
+        };
+      });
+      default = {
+        personal = { dir = "~/.claude"; colour = "blue"; };
+        helferline = { dir = "~/.claude-helferline"; paths = [ "~/work/helferline" ]; colour = "ochre"; };
+      };
+      description = "The profiles a session starts under, by name.";
+    };
+    defaultProfile = lib.mkOption {
+      type = lib.types.str;
+      default = "personal";
+      description = "The profile a project no profile owns starts under.";
+    };
     peers = lib.mkOption {
       type = lib.types.attrs;
       readOnly = true;
@@ -120,7 +158,17 @@ in
       assertion = cfg.tailnet == null || cfg.loopback;
       message = "containerHub: tailnet serves the loopback port, so it needs loopback";
     }
+    {
+      assertion = cfg.profiles ? ${cfg.defaultProfile} && !cfg.profiles.${cfg.defaultProfile}.hidden;
+      message = "containerHub: defaultProfile ${cfg.defaultProfile} is none of the shown profiles (${lib.concatStringsSep ", " (lib.attrNames cfg.profiles)})";
+    }
   ];
+
+  # where the hub reads them (PROFILES in bin/container-hub)
+  config.xdg.configFile."container-hub/profiles.json".text = builtins.toJSON {
+    default = cfg.defaultProfile;
+    inherit (cfg) profiles;
+  };
 
   config.systemd.user.services = {
     container-hub = {
