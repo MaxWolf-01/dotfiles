@@ -167,7 +167,9 @@ if [ $first -ne 0 ]; then
         pane=$(pane_of "$pid")
         [ -z "$pane" ] || break
     done
-    notify raise "$key" --while "$PPID" ${pane:+--tmux "$pane"} "Touch a YubiKey for $hosts" "$message"
+    # Without the lock: the holder notify leaves running inherits it, and an end before the unlock below would leave
+    # it held for as long as the notification is up, by the holder, which only the withdraw that waits on it ends.
+    notify raise "$key" --while "$PPID" ${pane:+--tmux "$pane"} "Touch a YubiKey for $hosts" "$message" {lock}>&-
 fi
 flock -u "$lock"
 
