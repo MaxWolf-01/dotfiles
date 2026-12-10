@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# tier: full-path (restic)
+# Drive backup/restic_check.sh against a throwaway repository: a sound one
+# passes in silence, a damaged one notifies, and one another run holds locked is
+# waited for rather than failed. Run it directly; no framework.
+
+set -uo pipefail
+
+script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/restic_check.sh"
+. "$(dirname "${BASH_SOURCE[0]}")/../tests/check.sh"
+needs restic jq
+
+work=$(mktemp -d)
+trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$work"' EXIT
+
+export HOME="$work/home"
+export RUN_LOG_DIR="$work/runs"
+export SOPS_AGE_KEY_FILE="$work/age-key.txt"
+export PATH="$work/stub:$PATH"
+mkdir -p "$HOME/.dotfiles/secrets/monitoring" "$work/stub" "$work/src" "$work/working"
+touch "$SOPS_AGE_KEY_FILE"
+printf 'testpw\n' >"$work/pw"
+head -c 200000 /dev/urandom >"$work/src/a.bin"
+
+# Alerts go through the real bin/alert-send onto a stub curl, as in
+# restic_backup.test: each one leaves its subject in $ALERTS_SENT.
+cat >"$HOME/.dotfiles/secrets/monitoring/alert.conf" <<'CONF'
+smtp_url="smtp://localhost:587"
+smtp_user="test@example.invalid"
+password_command="echo test-token"
+mail_from="test@example.invalid"
+mail_to="test@example.invalid"
+CONF
+cat >"$work/stub/curl" <<'STUB'
+#!/usr/bin/env bash
+prev=""
+for a in "$@"; do
+    [ "$prev" = "--upload-file" ] && sed -n 's/^Subject: =?UTF-8?B?\(.*\)?=$/\1/p' "$a" | base64 -d >>"$ALERTS_SENT"
+    prev="$a"
+done
+exit 0
+STUB
+chmod +x "$work/stub/curl"
+export ALERTS_SENT="$work/alerts.log"
+: >"$ALERTS_SENT"
+
+repo="$work/repo"
+restic init --repo "$repo" --password-file "$work/pw" >/dev/null 2>&1
+restic backup --repo "$repo" --password-file "$work/pw" "$work/src" >/dev/null 2>&1
+
+# The config's directory and stem make the unit: working/pc.conf is working-pc-check.
+conf="$work/working/pc.conf"
+cat >"$conf" <<CONF
+repo_path="sftp:pc:/nowhere"
+repo_path_local="$repo"
+password_command="cat $work/pw"
+local_check_data="true"
+CONF
+
+last_line() { tail -1 "$RUN_LOG_DIR/working-pc-check.jsonl" 2>/dev/null; }
+
+# --- a sound repository
+
+"$script" "$conf" >"$work/out.txt" 2>&1
+check "a sound repository exits 0" 0 "$?"
+check "and is logged ok as working-pc-check" ok "$(jq -r .outcome <<<"$(last_line)")"
+check "with what it read" full "$(jq -r .stats.check_scope <<<"$(last_line)")"
+check "and sends nothing" "" "$(cat "$ALERTS_SENT")"
+
+# --- another run holds the exclusive lock, and lets go while the check waits
+#
+# A real restic holds it: `key passwd` locks before it reads the new password,
+# and reads it from a fifo, so the test decides when it lets go.
+
+mkfifo "$work/new-password"
+restic --repo "$repo" --password-file "$work/pw" key passwd --new-password-file "$work/new-password" >/dev/null 2>&1 &
+holder=$!
+deadline=$(( $(date +%s) + 60 ))
+until ls "$repo/locks/" 2>/dev/null | grep -qv -- -tmp- || [ "$(date +%s)" -ge "$deadline" ]; do sleep 0.2; done
+
+"$script" "$conf" >"$work/out.txt" 2>&1 &
+checker=$!
+until grep -q 'waiting up to' "$work/out.txt" || [ "$(date +%s)" -ge "$deadline" ]; do sleep 0.2; done
+check "the check waits for the lock" yes "$(grep -q 'waiting up to' "$work/out.txt" && echo yes || cat "$work/out.txt")"
+cat "$work/pw" >"$work/new-password"
+wait "$holder"
+wait "$checker"
+check "and passes once it is free" 0 "$?"
+check "and is logged ok" ok "$(jq -r .outcome <<<"$(last_line)")"
+
+# --- a damaged pack
+
+pack=$(find "$repo/data" -type f | head -1)
+chmod u+w "$pack"
+printf 'X' | dd of="$pack" bs=1 seek=100 conv=notrunc status=none
+"$script" "$conf" >"$work/out.txt" 2>&1
+check "a damaged repository exits 1" 1 "$?"
+check "and is logged fail" fail "$(jq -r .outcome <<<"$(last_line)")"
+check "naming what was read" "full integrity check failed" "$(jq -r .reason <<<"$(last_line)")"
+check "and notifies, naming the unit" "⚠️ working-pc-check - Integrity Check Failed" "$(cat "$ALERTS_SENT")"
+check "and the run log says the alert was delivered" delivered "$(jq -r .stats.alert <<<"$(last_line)")"
+
+# --- the age key still encrypted
+
+rm "$SOPS_AGE_KEY_FILE"
+: >"$ALERTS_SENT"
+"$script" "$conf" >"$work/out.txt" 2>&1
+check "a locked age key exits 0" 0 "$?"
+check "and is a skip" skip "$(jq -r .outcome <<<"$(last_line)")"
+check "that sends nothing" "" "$(cat "$ALERTS_SENT")"
+
+finish

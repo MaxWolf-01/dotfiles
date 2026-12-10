@@ -29,6 +29,10 @@ set -uo pipefail
 # Reached relative to this script, not through PATH: the systemd units pin
 # their own PATH and none of them carries ~/bin.
 bin_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../bin" && pwd)"
+# How long the commands that lock the repository wait for a lock another host
+# holds, rather than failing on it: pc's own check of a repository it stores
+# (backup/restic_check.sh) locks it exclusively while it reads.
+lock_wait=30m
 run_log_bin="$bin_dir/run-log"
 unreachable_reason="$bin_dir/restic-unreachable-reason"
 alert_send_bin="$bin_dir/alert-send"
@@ -257,7 +261,7 @@ if [ -n "${exclude_file:-}" ]; then
 fi
 
 sed "s|^|$base_path/|" "$backup_dirs_file" | \
-   restic --repo "$repo_path" backup \
+   restic --repo "$repo_path" --retry-lock "$lock_wait" backup \
     --option compression="$compression" \
     --files-from-verbatim - \
     --password-command "$password_command" \
@@ -323,7 +327,7 @@ prune removes it. Nothing was pruned by this run."
     # calendar. Each repository here backs up a single host, so host alone is
     # the whole grouping.
     echo "Pruning old snapshots..."
-    restic --repo "$repo_path" forget --prune \
+    restic --repo "$repo_path" --retry-lock "$lock_wait" forget --prune \
         --group-by host \
         --keep-last "$keep_last" \
         --keep-daily "$keep_daily" \
@@ -381,7 +385,7 @@ ${stats_error:-nothing}" >&2
     # tmpfs here. On 2026-09-09 writes into it failed part-way through two runs,
     # and because restic reports a failed cache write as a failed load, both
     # repositories were reported damaged while being intact.
-    if restic check --repo "$repo_path" --password-command "$password_command" --cache-dir "$HOME/.cache/restic-check" $check_args >"$check_output" 2>&1; then
+    if restic check --repo "$repo_path" --password-command "$password_command" --retry-lock "$lock_wait" --cache-dir "$HOME/.cache/restic-check" $check_args >"$check_output" 2>&1; then
         check_status="passed"
     else
         check_log="$log_dir/restic_check_${config_name}_$(date +%Y%m%d_%H%M%S).log"
