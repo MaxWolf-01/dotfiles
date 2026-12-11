@@ -13,6 +13,8 @@
   xdg.dataFile."gnome-shell/extensions/vpn-dot@maxwolf-01".source = ../../desktop/vpn-dot;
   # The update dot: a reviewed flake lock bump waiting (bin/update-review).
   xdg.dataFile."gnome-shell/extensions/update-dot@maxwolf-01".source = ../../desktop/update-dot;
+  # The quota spender on pc (bin/quota-spender), followed over ssh.
+  xdg.dataFile."gnome-shell/extensions/spender-dot@maxwolf-01".source = ../../desktop/spender-dot;
 
   dconf.settings = {
     "org/gnome/shell/keybindings" = {
@@ -41,6 +43,7 @@
         "tilingshell@ferrarodomenico.com"
         "vpn-dot@maxwolf-01"
         "update-dot@maxwolf-01"
+        "spender-dot@maxwolf-01"
       ];
       # The order is what switch-to-application-N counts; Ghostty stays first.
       favorite-apps = [

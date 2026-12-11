@@ -1,0 +1,328 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["tyro"]
+# ///
+# tier: fast
+"""The quota spender's promises: the pace line and the drain's mode in each of its regions (P1, P3); what the
+hypervisor is told, and when; the week read from a reply's rate-limit headers, never guessed; the drain's tickets
+found by their filing commit's trailer and its burn split from max's against a hand-computed log (P4); and the
+controller telling a stub hypervisor of two accounts' drains through a pause, a failed delivery and a reply without the headers, on a stub
+API in a scratch HOME."""
+
+import http.server
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from check import BIN, bin_module, check, finish, settles
+
+qs = bin_module("quota-spender")
+S = qs.Settings()
+
+# --- P1: the line
+
+check("the line starts 24 hours before the reset at six sevenths of the week", round(600 / 7, 9), round(qs.line(24, S), 9))
+check("before it, there is no line", None, qs.line(24.01, S))
+check("two hours before the reset, the line is the whole week", 100.0, qs.line(2, S))
+check("just before those two hours, it is one minus t over 168", 100 * (1 - 2.5 / 168), qs.line(2.5, S))
+check("past the reset, there is no line", None, qs.line(0, S))
+
+# --- the drain's mode in each region
+
+check("the drain's mode: before the window, behind the line, on it, in the last two hours, paused either way, "
+      "and with no reading",
+      ["idle", "spending", "armed", "spending", "paused", "paused", "idle"],
+      [qs.mode(30, 0, None, S), qs.mode(12, 50, None, S), qs.mode(12, 100 * (1 - 12 / 168), None, S),
+       qs.mode(1.5, 99, None, S), qs.mode(12, 50, "spawn", S), qs.mode(30, 0, "run", S), qs.mode(None, None, None, S)])
+
+# --- what the hypervisor is told, given what it was told last
+
+R = "2026-12-11T05:00:00Z"
+D = qs.drain_id("alpha", R)
+open_ = qs.Drain(D, "spending", None, 30.0, 90.0)
+
+
+def told(before, now):
+    return qs.message(before, now, S)
+
+
+check("a drain is named by its account and its reset", "alpha@2026-12-11T05:00:00Z", D)
+check("a drain that opens is told with its account, points, line and reset, and where the guidance is",
+      f"Usage drain {D}: 30 points of the alpha account's week are spendable now, the line at 90.0% and rising to 100% at "
+      f"the reset, {D}. File the work by your instructions' Usage drain.", told(None, open_))
+check("a gap that moves by less than tell_step is not told again", None,
+      told(open_, qs.Drain(D, "spending", None, 26.0, 90.5)))
+check("one that moves by tell_step is", True, "25 points" in (told(open_, qs.Drain(D, "spending", None, 25.0, 91)) or ""))
+check("catching up with the line stops new work, and lets what runs finish",
+      f"Usage drain {D} caught up with the line: start nothing new for it; its running runs finish.",
+      told(open_, qs.Drain(D, "armed", None, 0.0, 91)))
+check("a window on or past the line from the start tells nothing", None, told(None, qs.Drain(D, "armed", None, 0, 91)))
+check("a pause on spawn starts nothing new, and what runs finishes",
+      f"Usage drain {D} is paused: start nothing new for it; its running runs finish.",
+      told(open_, qs.Drain(D, "paused", "spawn", 30.0, 90)))
+stopped = qs.Drain(D, "paused", "run", 30.0, 90)
+check("a pause on run stops the drain's live runs through its orchestrators", True,
+      "stop its live runs resumably" in told(open_, stopped))
+check("a resume after it resumes them, and says what is spendable", (True, True),
+      tuple(w in told(stopped, open_) for w in ("resume the runs the pause stopped", "30 points")))
+check("nothing is told of a drain that is not open", None, told(None, qs.Drain(None, "idle")))
+check("the reset ends the drain the hypervisor was told of",
+      f"Usage drain {D} is over: the week reset. File nothing more for it; its running runs finish.",
+      told(open_, qs.Drain(None, "idle")))
+
+# --- the week, from a reply's rate-limit headers
+
+check("the week from the headers: 0.1 is 10% used, the reset on its minute",
+      {"used": 10.0, "resets_at": R},
+      qs.week_from_headers({"anthropic-ratelimit-unified-7d-utilization": "0.1",
+                            "anthropic-ratelimit-unified-7d-reset": str(int(qs.parse(R)) + 1)}))
+try:
+    qs.week_from_headers({"anthropic-ratelimit-unified-5h-utilization": "0.2"})
+    unread = None
+except qs.UsageUnread as e:
+    unread = str(e)
+check("a reply without them is unread, never 0% used", "the reply carried no weekly rate-limit headers", unread)
+
+# --- P4: the burn, from a log computed by hand
+#
+# The week stands at 10, 12, 20 and 21 at the four snapshots; a drain run ending between the second and third spent
+# 1 M input, 0.2 M output, 10 M cache reads and 0.8 M cache writes, 1 + 1 + 1 + 1 = 4 M weighted. The 8 points of that
+# interval over its 4 M bound the rate at 2 points per M, so the drain's 8 of the 11 points used, and max's 3.
+
+TOKENS = {"input": 1_000_000, "output": 200_000, "cache_read": 10_000_000, "cache_write": 800_000}
+LOG = [
+    {"at": "2026-12-10T06:00:00Z", "type": "snapshot", "used": 10},
+    {"at": "2026-12-10T07:00:00Z", "type": "snapshot", "used": 12},
+    {"at": "2026-12-10T07:30:00Z", "type": "tokens", "repo": "code", "ticket": "a", "tokens": TOKENS},
+    {"at": "2026-12-10T08:00:00Z", "type": "snapshot", "used": 20},
+    {"at": "2026-12-10T09:00:00Z", "type": "snapshot", "used": 21},
+]
+got = qs.attribute(LOG, S)
+check("the bound rate gives the drain 8 of the 11 points and max 3",
+      (11.0, 4.0, 2.0, "bound", 8.0, 3.0),
+      (got["used"], round(got["mtok"], 9), round(got["rate"], 9), got["rate_from"], round(got["spender"], 9),
+       round(got["max"], 9)))
+got = qs.attribute(LOG, qs.Settings(points_per_mtok=1.5))
+check("a set rate gives the drain 6 and max 5", ("setting", 6.0, 5.0),
+      (got["rate_from"], round(got["spender"], 9), round(got["max"], 9)))
+got = qs.attribute(LOG, qs.Settings(points_per_mtok=5))
+check("a rate that would give the drain more than was used gives it all 11 and max none", (11.0, 0.0),
+      (got["spender"], got["max"]))
+check("the last hour's burn: the 8 points from 07:00 to 08:00, all the drain's at the bound rate",
+      {"hours": 1.0, "used": 8.0, "spender": 8.0, "max": 0.0}, qs.burn_rate(LOG, S, qs.parse("2026-12-10T08:00:00Z")))
+check("an hour with no drain tokens has no split", {"hours": 1.0, "used": 1.0, "spender": None, "max": None},
+      qs.burn_rate(LOG, S, qs.parse("2026-12-10T09:00:00Z")))
+
+# --- the drain's tickets: those a commit carrying its trailer filed, and the model runs on them
+
+t = Path(tempfile.mkdtemp())
+agent = t / "code" / "agent"
+git = lambda *a: subprocess.run(["git", "-C", str(agent), "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True,
+                                capture_output=True)
+agent.mkdir(parents=True)
+git("init", "-q")
+(agent / "tickets").mkdir()
+for slug, trailer in (("a", f"\n\nUsage-drain: {D}"), ("b", ""), ("c", "\n\nUsage-drain: alpha@2026-12-04T05:00:00Z"),
+                      ("d", f"\n\nUsage-drain: {qs.drain_id('beta', R)}")):
+    (agent / "tickets" / f"{slug}.md").write_text(slug)
+    git("add", ".")
+    git("commit", "-q", "-m", f"file {slug}{trailer}")
+runs = t / "runs.jsonl"
+runs.write_text("".join(json.dumps(r) + "\n" for r in [
+    {"at": "2026-12-10T07:20:00Z", "duration_s": 600, "repo": "code", "ticket": "a", "tokens": TOKENS},
+    {"at": "2026-12-10T07:25:00Z", "duration_s": 60, "repo": "code", "ticket": "b", "tokens": TOKENS},
+    {"at": "2026-12-10T07:25:00Z", "duration_s": 60, "repo": "code", "ticket": "c", "tokens": TOKENS},
+    {"at": "2026-12-10T07:25:00Z", "duration_s": 60, "repo": "other", "ticket": "a", "tokens": TOKENS},
+    {"at": "2026-12-10T07:25:00Z", "duration_s": 60, "repo": "code", "ticket": "d", "tokens": TOKENS},
+]))
+found = qs.drain_runs(D, qs.Settings(agent_repos=(str(agent),), runs_log=str(runs)))
+check("the drain's runs: on the ticket its trailer filed, in that repo, at the run's end; not another reset's, nor "
+      "another account's at the same reset",
+      [("2026-12-10T07:30:00Z", "code", "a")], [(r["at"], r["repo"], r["ticket"]) for r in found])
+check("listed by ticket with their weighted tokens", [{"repo": "code", "ticket": "a", "runs": 1, "mtok": 4.0}],
+      [{**x, "mtok": round(x["mtok"], 9)} for x in qs.tickets_of(found, S)])
+
+# --- the state's words, which the panel dot and the hub's rail show as they are
+
+said = qs.described_account({"account": "alpha", "mode": "spending", "pause": None, "used": 60, "line": 91.07, "gap": 31.07,
+                     "resets_at": D, "drain": D, "pending": None, "error": None,
+                     "told": {"at": "2026-12-10T05:00:00Z", "said": "Usage drain …"},
+                     "burn": {"hours": 1.0, "used": 4.0, "spender": 3.0, "max": 1.0}})
+check("in one line: its mode, gap and burn", "spending · gap 31.1 · 4.0/h (drain 3.0)", said["says"])
+check("in a line per fact", f"spending: the drain is open\nweek 60% used, resets {D}\nline 91.1%, gap 31.1 points\n"
+      "burn 4.0 points/h over 1.0 h: drain 3.0, max 1.0\ntold the hypervisor at 2026-12-10T05:00:00Z: Usage drain …",
+      said["detail"])
+check("an error leads the line", "error · armed",
+      qs.described_account({"mode": "armed", "error": "no usage reading"})["says"])
+check("paused on run says what stops", "paused, runs stopped",
+      qs.described_account({"mode": "paused", "pause": "run"})["says"])
+beta = qs.described_account({"account": "beta", "mode": "armed", "error": "no usage reading"})
+whole = qs.described({"mode": qs.most_active(None, [said, beta]), "pause": None, "accounts": [said, beta]})
+check("the whole state leads with its most active account's mode, and names the first account's error",
+      ("spending", "beta: no usage reading"), (whole["mode"], whole["error"]))
+check("its line and its lines are each account's, under its name",
+      ("alpha: spending · gap 31.1 · 4.0/h (drain 3.0) | beta: error · armed", "alpha:\n  spending: the drain is open",
+       True), (whole["says"], "\n".join(whole["detail"].split("\n")[:2]),
+               whole["detail"].endswith("\nbeta:\n  armed: on or past the line\n  no usage reading")))
+check("a pause leads it whatever the accounts' modes", ("paused", "idle", "armed"),
+      (qs.most_active("spawn", [said]), qs.most_active(None, [{"mode": "idle"}]),
+       qs.most_active(None, [{"mode": "idle"}, {"mode": "armed"}])))
+
+# --- the accounts drained: a private list, the personal account without one
+
+check("with no accounts file, the personal account", ("personal",), qs.load_accounts(t / "absent.toml"))
+(t / "listed.toml").write_text('accounts = ["alpha", "beta"]\n')
+check("with one, the accounts it lists", ("alpha", "beta"), qs.load_accounts(t / "listed.toml"))
+(t / "public.toml").write_text('accounts = ["alpha"]\n')
+public = subprocess.run([str(BIN / "quota-spender"), "burn", "--settings", str(t / "public.toml")], capture_output=True,
+                        text=True, timeout=60, check=False)
+check("accounts in the public settings are refused, naming where they belong", (2, True),
+      (public.returncode, "belong in" in public.stderr and "accounts.toml" in public.stderr))
+
+# --- when the controller wakes: the line's boundaries come before a later poll
+
+qs.DIR = t / "wake"
+c = qs.Account("alpha")
+wake_at = lambda now: c.wake_at(now, S)
+now = float(int(time.time()))  # iso() keeps whole seconds
+c.reading, c.next_poll = {"used": 0, "resets_at": qs.iso(now + 25 * 3600)}, now + 10 * 3600
+check("a day and an hour out, it wakes as the window opens", round(now + 3600), round(wake_at(now)))
+c.reading, c.next_poll = {"used": 0, "resets_at": qs.iso(now + 10 * 3600)}, now + 300
+check("inside the window, at the next poll", round(now + 300), round(wake_at(now)))
+c.next_poll = now + 9 * 3600
+check("and at the two hours before the reset, where those come first", round(now + 8 * 3600), round(wake_at(now)))
+
+# --- the controller, end to end
+
+reset = int(now + 10 * 3600) // 60 * 60
+# alpha's week is at 50%, behind the line at 94%; beta's at 95%, past it.
+api = {"headers": True, "used": {"Bearer tok-alpha": "0.5", "Bearer tok-beta": "0.95"}, "asked": []}
+
+
+class Anthropic(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        api["asked"].append((self.headers["authorization"], self.headers["anthropic-beta"], body["model"],
+                             body["max_tokens"]))
+        self.send_response(200)
+        if api["headers"]:
+            self.send_header("anthropic-ratelimit-unified-7d-utilization", api["used"][self.headers["authorization"]])
+            self.send_header("anthropic-ratelimit-unified-7d-reset", str(reset))
+        self.send_header("content-type", "application/json")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    def log_message(self, *_):
+        pass
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Anthropic)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+
+home, stubs, state_dir = t / "home", t / "stubs", t / "state"
+creds = home / ".dotfiles/secrets/creds/env"
+creds.mkdir(parents=True)
+for account in ("alpha", "beta"):
+    (creds / f"claude-{account}.env").write_text("CLAUDE_CODE_OAUTH_TOKEN=ENC[stub]\n")
+stubs.mkdir()
+(stubs / "sops").write_text('#!/bin/sh\ncase "$*" in *claude-beta.env*) echo CLAUDE_CODE_OAUTH_TOKEN=tok-beta;; '
+                            '*) echo CLAUDE_CODE_OAUTH_TOKEN=tok-alpha;; esac\n')
+# The stub hypervisor: each message a line of $t/told, refused while $t/asleep exists, as a sleeping laptop refuses.
+(stubs / "hv-tell").write_text(f"""#!/bin/sh
+[ -e {t / "asleep"} ] && {{ echo "ssh: connect to host zephylux: No route to host" >&2; exit 255; }}
+tr '\\n' ' ' >> {t / "told"}; echo >> {t / "told"}
+""")
+for stub in ("sops", "hv-tell"):
+    (stubs / stub).chmod(0o755)
+(t / "accounts.toml").write_text('accounts = ["alpha", "beta"]\n')
+(t / "settings.toml").write_text(f'poll_minutes = 0.01\nagent_repos = ["{agent}"]\nruns_log = "{runs}"\n')
+uv = {k: subprocess.run(["uv", *cmd], capture_output=True, text=True, check=False).stdout.strip()
+      for k, cmd in (("UV_CACHE_DIR", ["cache", "dir"]), ("UV_PYTHON_INSTALL_DIR", ["python", "dir"]))}
+env = os.environ | uv | {"HOME": str(home), "PATH": f"{stubs}:{os.environ['PATH']}", "QUOTA_SPENDER_DIR": str(state_dir),
+                         "QUOTA_SPENDER_API": f"http://127.0.0.1:{server.server_port}",
+                         "QUOTA_SPENDER_TELL": str(stubs / "hv-tell"),
+                         "QUOTA_SPENDER_ACCOUNTS": str(t / "accounts.toml")}
+
+
+def spender(*args):
+    return subprocess.run([str(BIN / "quota-spender"), *args], env=env, capture_output=True, text=True, timeout=60,
+                          check=False)
+
+
+def state():
+    try:
+        return json.loads((state_dir / "state.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def told_lines():
+    try:
+        return (t / "told").read_text().splitlines()
+    except OSError:
+        return []
+
+
+drain = qs.drain_id("alpha", qs.iso(reset))
+
+
+def accounts(*keys):
+    return [tuple(a.get(k) for k in keys) for a in state().get("accounts", [])]
+
+
+controller = subprocess.Popen([str(BIN / "quota-spender"), "run", "--settings", str(t / "settings.toml")], env=env,
+                              stdout=(t / "controller.log").open("w"), stderr=subprocess.STDOUT,
+                              start_new_session=True)
+try:
+    settles("ten hours before the reset, the account behind the line spends its drain, the one past it is armed",
+            [("alpha", "spending", drain), ("beta", "armed", qs.drain_id("beta", qs.iso(reset)))],
+            lambda: accounts("account", "mode", "drain"),
+            within=30)
+    check("and the state leads with the more active", "spending", state().get("mode"))
+    settles("the hypervisor is told what is spendable, on which account", True,
+            lambda: any(f"Usage drain {drain}: 44 points of the alpha account's week" in x for x in told_lines()))
+    check("and nothing of the account past the line", [], [x for x in told_lines() if "beta" in x])
+    check("each week was read on its own account's setup-token, one token of haiku, as Claude Code's OAuth client",
+          {("Bearer tok-alpha", "oauth-2025-04-20", "claude-haiku-5-5", 1),
+           ("Bearer tok-beta", "oauth-2025-04-20", "claude-haiku-5-5", 1)}, set(api["asked"]))
+    spender("pause", "run")
+    settles("paused on run, the hypervisor is told to stop the drain's runs", True,
+            lambda: "stop its live runs resumably" in (told_lines() or [""])[-1])
+    check("and every account shows paused", ("paused", ["paused", "paused"]),
+          (state().get("mode"), [m for (m,) in accounts("mode")]))
+    (t / "asleep").touch()
+    spender("resume")
+    settles("a resume the hypervisor cannot get waits, and says why, naming the account", (True, True),
+            lambda: (bool(accounts("pending")[0][0]), (state().get("error") or "").startswith("alpha: ")
+                     and "No route to host" in state()["error"]))
+    (t / "asleep").unlink()
+    settles("it gets through at a later poll", (None, True),
+            lambda: (accounts("pending")[0][0], "resume the runs the pause stopped" in (told_lines() or [""])[-1]))
+    api["headers"] = False
+    settles("a reply without the weekly headers is an error the state shows", True,
+            lambda: "no weekly rate-limit headers" in (state().get("error") or ""))
+    check("and keeps the last reading rather than reading 0%", [(50.0,), (95.0,)], accounts("used"))
+    api["headers"] = True
+    settles("the next reply with them clears it", None, lambda: state().get("error"))
+    burn = json.loads(spender("burn", "--json", "--settings", str(t / "settings.toml")).stdout)
+    check("burn has a drain per account", [("alpha", drain), ("beta", qs.drain_id("beta", qs.iso(reset)))],
+          [(r["account"], r["drain"]) for r in burn])
+    controller.send_signal(signal.SIGTERM)
+    controller.wait(timeout=60)
+    check("stopped, the controller and each account say off", ("off", [("off",), ("off",)]),
+          (state().get("mode"), accounts("mode")))
+finally:
+    if controller.poll() is None:
+        os.killpg(controller.pid, signal.SIGKILL)
+    server.shutdown()
+    print((t / "controller.log").read_text())
+
+finish()

@@ -25,6 +25,11 @@ let
   # bin/hosts, which says which host runs each backup.
   watchdogPath = "${backupPath}:${lib.makeBinPath [ pkgs.systemd pkgs.uv ]}";
 
+  # The quota spender: uv runs it, bash and sops read each drained account's
+  # setup-token through claude-accounts.sh, git reads the drain's trailers, and
+  # ssh tells the hypervisor on the laptop.
+  spenderPath = lib.makeBinPath (with pkgs; [ bash coreutils uv git sops openssh ]);
+
   # ssh-agent socket (managed by services.ssh-agent in common.nix)
   sshAuthSock = "/run/user/1000/ssh-agent";
 in
@@ -418,4 +423,30 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
+  # --- Quota spender ---
+  # Opens a usage drain on each account it watches while that account's week is
+  # behind the pace line before its reset, and tells the hypervisor, which runs on
+  # the laptop, what it may spend: `quota-spender --help`. Runs continuously, waking on a pause, the
+  # line's boundaries and its usage polls. hv needs node, which a non-interactive
+  # ssh finds only in the Nix profile; hv reads the message on stdin.
+
+  systemd.user.services.quota-spender = {
+    Unit = {
+      Description = "Open a usage drain for the weekly Claude quota that would lapse at the reset";
+      After = [ "network-online.target" "ssh-agent.service" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Environment = [
+        "PATH=${spenderPath}"
+        "PYTHONUNBUFFERED=1"
+        "SSH_AUTH_SOCK=${sshAuthSock}"
+        "QUOTA_SPENDER_TELL=ssh -o BatchMode=yes -o ConnectTimeout=20 zephylux PATH=$HOME/.nix-profile/bin:$PATH repos/github/MaxWolf-01/agents/hypervisor/hv tell --ping"
+      ];
+      ExecStart = "${dotfiles}/bin/quota-spender run";
+      Restart = "on-failure";
+      RestartSec = "30s";
+    };
+    Install.WantedBy = [ "default.target" ];
+  };
 }
