@@ -1,0 +1,141 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.11"
+# ///
+# tier: fast
+"""`clawd quota` for profiles whose account has a minted setup-token, against a stub API in a scratch HOME: the week
+comes from the token's rate-limit headers; the login's other buckets join it only where the login is the same
+account; a login of another account lends it nothing; a token with no login, or a refused one, says so."""
+
+import http.server
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from check import BIN, check, finish, needs
+
+needs("uv")
+
+RESET = 1797109200  # 2026-12-12T21:00:00Z
+ORG = {"tok-personal": "org-personal", "tok-helferline": "org-helferline", "tok-solo": "org-solo",
+       "login-personal": "org-personal", "login-on-helferline": "org-personal"}
+WEEK = {"tok-personal": "0.32", "tok-helferline": "0.52", "tok-solo": "0.07"}
+asked = []
+
+
+class Anthropic(http.server.BaseHTTPRequestHandler):
+    def bearer(self) -> str:
+        return self.headers["authorization"].removeprefix("Bearer ")
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["content-length"]))
+        asked.append(("messages", self.bearer()))
+        if self.bearer() not in WEEK:
+            return self.reply(401, {})
+        self.send_response(200)
+        self.send_header("anthropic-ratelimit-unified-7d-utilization", WEEK[self.bearer()])
+        self.send_header("anthropic-ratelimit-unified-7d-reset", str(RESET))
+        self.send_header("anthropic-organization-id", ORG[self.bearer()])
+        self.send_header("content-type", "application/json")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    def do_GET(self):
+        asked.append((self.path, self.bearer()))
+        if self.bearer() not in ORG or self.bearer().startswith("tok-"):
+            return self.reply(403, {})
+        if self.path == "/api/oauth/profile":
+            return self.reply(200, {"account": {"uuid": "a"}, "organization": {"uuid": ORG[self.bearer()]}})
+        # The personal account's usage: a week the token reads differently, and two buckets only the endpoint gives.
+        return self.reply(200, {
+            "seven_day": {"utilization": 31.0, "resets_at": "2026-12-12T21:00:00+00:00"},
+            "five_hour": {"utilization": 12.0, "resets_at": "2026-12-11T08:00:00+00:00"},
+            "iguana_necktie": {"utilization": 40.0, "resets_at": "2027-01-01T00:00:00+00:00",
+                               "remaining_dollars": 150.0, "limit_dollars": 250}})
+
+    def reply(self, status: int, body: dict):
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
+    def log_message(self, *_):
+        pass
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Anthropic)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+
+t = Path(tempfile.mkdtemp())
+home, stubs = t / "home", t / "stubs"
+creds = home / ".dotfiles/secrets/creds/env"
+creds.mkdir(parents=True)
+stubs.mkdir()
+# personal and helferline as on the laptop: both minted, and ~/.claude-helferline holding a login to personal.
+# solo has a token and no login; refused a token the API turns away.
+for account in ("personal", "helferline", "solo", "refused"):
+    (creds / f"claude-{account}.env").write_text("CLAUDE_CODE_OAUTH_TOKEN=ENC[stub]\n")
+(home / ".claude-solo").mkdir()
+(home / ".claude-refused").mkdir()
+for profile, token in ((".claude", "login-personal"), (".claude-helferline", "login-on-helferline")):
+    (home / profile).mkdir()
+    (home / profile / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+        "accessToken": token, "expiresAt": 9_999_999_999_999, "subscriptionType": "max"}}))
+(stubs / "sops").write_text('#!/bin/sh\nfor a; do f=$a; done\nf=${f##*/claude-}\n'
+                            'echo "CLAUDE_CODE_OAUTH_TOKEN=tok-${f%.env}"\n')
+(stubs / "sops").chmod(0o755)
+
+uv = {k: subprocess.run(["uv", *cmd], capture_output=True, text=True, check=False).stdout.strip()
+      for k, cmd in (("UV_CACHE_DIR", ["cache", "dir"]), ("UV_PYTHON_INSTALL_DIR", ["python", "dir"]))}
+env = os.environ | uv | {"HOME": str(home), "PATH": f"{stubs}:{os.environ['PATH']}", "TZ": "UTC",
+                         "CLAWD_QUOTA_API": f"http://127.0.0.1:{server.server_port}", "CC_QUOTA_ORG_KEY": "",
+                         "CLAWD_QUOTA_NOW": "1796961600"}  # 2026-12-11T04:00:00Z
+
+
+def quota(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([str(BIN / "clawd"), "quota", *args], env=env, capture_output=True, text=True, timeout=60,
+                          check=False)
+
+
+done = quota("--json")
+report = {p["name"]: p for p in json.loads(done.stdout or "{}").get("profiles", [])} if not done.returncode else {}
+if done.returncode:
+    print(done.stderr)
+
+
+def rows(name: str) -> dict:
+    return {b["name"]: b["used"] for b in report.get(name, {}).get("buckets", [])}
+
+
+check("helferline's week is its token's 52%, never its login's account's 31% or 32%", {"seven_day": 52},
+      rows("helferline"))
+check("...and it says why the login's buckets are left out",
+      "its login is another account's, so only its token's week is shown", report.get("helferline", {}).get("note"))
+check("...and its login's usage is never asked, nor its plan taken", ([], "?"),
+      ([a for a in asked if a == ("/api/oauth/usage", "login-on-helferline")], report.get("helferline", {}).get("plan")))
+check("personal's week is its token's, the login of the same account adding the buckets only it gives",
+      {"seven_day": 32, "five_hour": 12, "iguana_necktie": 40}, rows("personal"))
+check("...with the login's plan and no note", ("max", None),
+      (report.get("personal", {}).get("plan"), report.get("personal", {}).get("note")))
+check("the week's reset comes from the token's headers", "2026-12-12T21:00:00Z",
+      report.get("helferline", {}).get("buckets", [{}])[0].get("resets_at"))
+check("a token with no login here reports its week alone, saying so",
+      ({"seven_day": 7}, "no login here to read its other buckets from"), (rows("solo"), report.get("solo", {}).get("note")))
+check("a token the API refuses is named in its profile's place",
+      "its setup-token's week is unread: the Messages call was refused (HTTP 401)", report.get("refused", {}).get("error"))
+check("no setup-token is sent to the usage or profile endpoint", [],
+      [a for a in asked if a[0] != "messages" and a[1].startswith("tok-")])
+
+lines = quota().stdout.splitlines()
+check("the text names the note under helferline's heading, its plan unknown",
+      ["helferline", "  its login is another account's, so only its token's week is shown"],
+      lines[lines.index("helferline"):][:2] if "helferline" in lines else lines)
+
+server.shutdown()
+subprocess.run(["rm", "-rf", str(t)], check=False)
+finish()
