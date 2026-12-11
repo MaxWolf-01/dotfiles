@@ -15,9 +15,11 @@
 
     // A tab's browser carries its permanentKey across a move to another
     // window and across an unload (Tabbrowser swaps it with the docshell), so
-    // an id keyed on it lives as long as the tab does.
+    // an id keyed on it lives as long as the tab does. The count goes on from
+    // the last start's, so an id from before a restart names no tab after it.
     const ids = new WeakMap();
-    let lastId = 0;
+    const LAST_ID = "firefox-tabs.last-id";
+    let lastId = Services.prefs.getIntPref(LAST_ID, 0);
     const idOf = (tab) => {
       const key = tab.linkedBrowser.permanentKey;
       if (!ids.has(key)) ids.set(key, ++lastId);
@@ -142,7 +144,12 @@
         const run = commands[request.cmd];
         if (!run) throw new Error(`unknown command ${JSON.stringify(request.cmd)}`);
         // With no window open, no tab is open for a command to act on.
-        return { ok: true, ...(await (windows().length ? fromTimer(() => run(request)) : run(request))) };
+        const result = await (windows().length ? fromTimer(() => run(request)) : run(request));
+        if (lastId !== Services.prefs.getIntPref(LAST_ID, 0)) {
+          Services.prefs.setIntPref(LAST_ID, lastId);
+          Services.prefs.savePrefFile(null); // before the reply hands the new ids out
+        }
+        return { ok: true, ...result };
       } catch (e) {
         return { ok: false, error: String(e.message ?? e), ...(e.missing ? { missing: e.missing } : {}) };
       }
@@ -179,6 +186,7 @@
     const socket = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
     socket.initWithPath(home + "/.local/state/firefox-tabs");
     if (!socket.exists()) socket.create(Ci.nsIFile.DIRECTORY_TYPE, 0o700);
+    socket.permissions = 0o700; // firejail's mkdir may have made it, with a mode of its own
     socket.append("socket");
     if (socket.exists()) socket.remove(false); // left by the Firefox before this one
     const server = Cc["@mozilla.org/network/server-socket;1"].createInstance(Ci.nsIServerSocket);
