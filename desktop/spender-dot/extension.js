@@ -1,7 +1,9 @@
 // The spender dot: the quota spender on pc, as `quota-spender watch` streams
-// its state over ssh (`quota-spender --help` has the modes and the fields). A
-// click pauses the drain from starting anything new, a right click also stops
-// its running runs, and a click on a paused dot resumes it.
+// its state over ssh (`quota-spender --help` has the modes and the fields): one
+// dot for every account it drains, in the whole state's mode, its hover each
+// account's detail. A click pauses every drain from starting anything new, a
+// right click also stops their running runs, and a click on a paused dot
+// resumes them.
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
