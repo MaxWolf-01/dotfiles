@@ -59,15 +59,33 @@ printf '%s\\n' "$@" > "$RECORD.tmp" && mv "$RECORD.tmp" "$RECORD"
 
 @contextlib.contextmanager
 def no_hub(how: str):
-    """A hub socket with no hub on it: nothing listening, a socket that never answers, or a server that is not one."""
+    """A hub socket with no hub on it: nothing listening, a socket that never answers, or a server that is not one.
+    Yields the socket's path and the seconds each caller held a connection to the silent one before it gave up."""
     path = Path(tempfile.mkdtemp(prefix="hub.", dir="/tmp")) / "hub.sock"  # SCRATCH can be too deep for a socket's path
+    held: list[float] = []
     if how == "nothing":
-        yield path
+        yield path, held
         return
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.bind(str(path))
     s.listen(8)
     stop = False
+    holders: list[threading.Thread] = []
+    if how == "silent":
+        def hold(conn):
+            with conn:
+                since = time.monotonic()
+                while conn.recv(65536):
+                    pass
+                held.append(time.monotonic() - since)
+
+        def serve():
+            while not stop:
+                with contextlib.suppress(OSError):
+                    holders.append(threading.Thread(target=hold, args=(s.accept()[0],), daemon=True))
+                    holders[-1].start()
+
+        threading.Thread(target=serve, daemon=True).start()
     if how == "foreign":
         def serve():
             while not stop:
@@ -79,10 +97,12 @@ def no_hub(how: str):
 
         threading.Thread(target=serve, daemon=True).start()
     try:
-        yield path
+        yield path, held
     finally:
         stop = True
         s.close()
+        for holder in holders:  # each ends when its caller hangs up; the caller has exited by now
+            holder.join(timeout=30)
 
 
 def port_beside_live_hub() -> int:
@@ -117,17 +137,16 @@ def no_hub_plain_tab():
         """One case, with a record of its own: the cases run at once, since a socket that never answers holds each
         for as long as container-hub open waits on it."""
         record = home / f"record-{n}"
-        with no_hub(how) as hub_socket:
+        with no_hub(how) as (hub_socket, held):
             env = fakes.tools_env(home, CONTAINER_HUB_SOCKET=str(hub_socket), RECORD=str(record),
                            CLAUDE_CODE_SESSION_ID="00000000-0000-4000-8000-000000000003",
                            PATH=f"{stubs}:{BIN}:{os.environ['PATH']}")
-            started = time.monotonic()
             run = subprocess.run([BIN / "container-hub", "open", *args], env=env, cwd=home / "repos" / "alpha",
                                  capture_output=True, text=True, timeout=30, check=False)
-            took = time.monotonic() - started
         at = f"container-hub open {' '.join(args)} with {how} on the hub's socket"
         assert run.returncode == 0, f"{at} exited {run.returncode}: {run.stderr}"
-        assert took < 10, f"{at} took {took:.1f} s"
+        assert sum(held) < 10, f"{at} waited on it {sum(held):.1f} s"
+        assert how != "silent" or held, f"{at} never asked it"
         deadline = time.monotonic() + 10
         while not record.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
