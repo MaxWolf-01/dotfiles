@@ -10,9 +10,10 @@
 #   profile  (pc) the profile's account. An account with no file, or a file
 #            whose token is empty (not minted yet), runs on whatever login the
 #            profile holds.
-#   switch   (zephylux) none: each profile runs on its own /login, unless
-#            `clawd use <account>` switched the personal profile, which puts it
-#            on that account's token. No other profile is ever switched. A
+#   switch   (zephylux) the personal profile runs on its own /login, unless
+#            `clawd use <account>` switched it, which puts it on that account's
+#            token; every other profile runs on its account's token, as in
+#            profile mode, and on its own /login only where none is minted. A
 #            switched account with no token stops claude rather than start it on
 #            the profile's own login. A caller with CLAUDE_ACCOUNT_SWITCH=ignore
 #            (the scheduled units) is never switched.
@@ -59,10 +60,10 @@ switched=""
 case $mode in
     profile) ;;
     switch)
-        if [ "$account" = personal ] && [ "${CLAUDE_ACCOUNT_SWITCH:-}" != ignore ]; then
-            switched=$(claude_switched_account)
+        if [ "$account" = personal ]; then
+            [ "${CLAUDE_ACCOUNT_SWITCH:-}" = ignore ] || switched=$(claude_switched_account)
+            account=$switched
         fi
-        account=$switched
         ;;
     *)
         echo "claude: unknown wrapper mode '$mode' (profile or switch; see $self)" >&2
