@@ -125,10 +125,9 @@
     // callback, the mutation observers Tabbrowser relies on run in the middle
     // of it (a new tab group, still empty, removes itself), and run inside a
     // microtask, its nested event loops never settle (closing a whole group).
-    // With no window open, there is no tab for a command to act on.
     const fromTimer = (run) =>
       new Promise((done, failed) =>
-        (windows()[0] ?? globalThis).setTimeout(() => {
+        windows()[0].setTimeout(() => {
           try {
             Promise.resolve(run()).then(done, failed);
           } catch (e) {
@@ -142,7 +141,8 @@
         const request = JSON.parse(line);
         const run = commands[request.cmd];
         if (!run) throw new Error(`unknown command ${JSON.stringify(request.cmd)}`);
-        return { ok: true, ...(await fromTimer(() => run(request))) };
+        // With no window open, no tab is open for a command to act on.
+        return { ok: true, ...(await (windows().length ? fromTimer(() => run(request)) : run(request))) };
       } catch (e) {
         return { ok: false, error: String(e.message ?? e), ...(e.missing ? { missing: e.missing } : {}) };
       }
@@ -180,16 +180,10 @@
     socket.initWithPath(home + "/.local/state/firefox-tabs");
     if (!socket.exists()) socket.create(Ci.nsIFile.DIRECTORY_TYPE, 0o700);
     socket.append("socket");
-    if (socket.exists()) socket.remove(false); // left by a Firefox that crashed
+    if (socket.exists()) socket.remove(false); // left by the Firefox before this one
     const server = Cc["@mozilla.org/network/server-socket;1"].createInstance(Ci.nsIServerSocket);
     server.initWithFilename(socket, 0o600, -1);
     server.asyncListen({ onSocketAccepted: (_, transport) => serve(transport), onStopListening() {} });
-    Services.obs.addObserver(() => {
-      try {
-        server.close();
-        socket.remove(false);
-      } catch (e) {}
-    }, "quit-application");
     globalThis.firefoxTabsServer = server;
   } catch (e) {}
 })();
