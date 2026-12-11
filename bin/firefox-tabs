@@ -1,0 +1,260 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["tyro>=1.0.14"]
+# ///
+"""List the open Firefox tabs, and close, focus, move, group, unload or save the ones named by id.
+
+Firefox's startup script (desktop/firefox-tabs.js) answers on the Unix socket
+~/.local/state/firefox-tabs/socket. A tab's id lasts as long as the tab, across
+moves and unloads, and is new each time Firefox starts. A command that names an
+id no open tab has acts on none of them and names the missing ids.
+
+JSON schema (list --json):
+
+    [{"id": "int", "window": "int", "index": "int", "title": "str", "url": "str",
+      "pinned": "bool", "unloaded": "bool", "selected": "bool", "group": "str|null",
+      "lastAccessed": "int (ms since the epoch)"}]
+
+Examples:
+
+    firefox-tabs list
+    firefox-tabs list --json | jq '.[] | select(.url | test("youtube"))'
+    firefox-tabs close 12 40 41 --dry-run
+    firefox-tabs close 12 40 41
+    firefox-tabs move 3 7 --window new
+    firefox-tabs group 3 7 --name reading
+    firefox-tabs save 12 40 --to ~/notes/later.md --close
+"""
+
+import json
+import os
+import shutil
+import socket
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Annotated, Literal
+
+import tyro
+
+SOCKET = Path.home() / ".local/state/firefox-tabs/socket"
+REPLY_WITHIN = 120
+"""Seconds to wait for Firefox's answer: closing a page with unsaved input waits on max's answer to its prompt."""
+
+Ids = Annotated[tuple[int, ...], tyro.conf.Positional, tyro.conf.arg(metavar="ID...", help="Tab ids, as `list` shows them; at least one.")]
+
+
+class Refused(Exception):
+    """What the user reads on stderr before the command exits 1."""
+
+
+class NotRunning(Refused):
+    pass
+
+
+# --- commands
+
+
+@dataclass
+class List:
+    """Every open tab, by window."""
+
+    json: bool = False
+    """Print JSON (schema above)."""
+    plain: bool = False
+    """Tab-separated id, window, group, title, url; no colour."""
+
+    def run(self) -> None:
+        tabs = request("list")["tabs"]
+        if self.json:
+            print(json.dumps(tabs, ensure_ascii=False))
+        elif self.plain or not person_reads():
+            for t in tabs:
+                print("\t".join("" if v is None else str(v) for v in (t["id"], t["window"], t["group"], t["title"], t["url"])))
+        else:
+            print(table(tabs))
+
+
+@dataclass
+class Close:
+    """Close the tabs named. They stay in Firefox's recently closed tabs."""
+
+    ids: Ids
+    dry_run: bool = False
+    """List the tabs the ids name and close none."""
+
+    def run(self) -> None:
+        if self.dry_run:
+            return show(named(self.ids))
+        request("close", ids=list(self.ids))
+
+
+@dataclass
+class Focus:
+    """Select the tab and raise its window."""
+
+    id: Annotated[int, tyro.conf.Positional, tyro.conf.arg(metavar="ID", help="A tab id, as `list` shows it.")]
+
+    def run(self) -> None:
+        request("focus", ids=[self.id])
+
+
+@dataclass
+class Move:
+    """Move the tabs, in the order named, to the end of a window, or into a new one."""
+
+    ids: Ids
+    window: int | Literal["new"]
+    """The window's id, as `list` shows it, or `new`."""
+
+    def run(self) -> None:
+        print(request("move", ids=list(self.ids), window=self.window)["window"])
+
+
+@dataclass
+class Group:
+    """Put the tabs into a new tab group. They must share a window."""
+
+    ids: Ids
+    name: str
+    """The group's label."""
+
+    def run(self) -> None:
+        request("group", ids=list(self.ids), name=self.name)
+
+
+@dataclass
+class Unload:
+    """Unload the tabs: they stay open and reload when selected."""
+
+    ids: Ids
+
+    def run(self) -> None:
+        request("unload", ids=list(self.ids))
+
+
+@dataclass
+class Save:
+    """Append the tabs to a markdown file as a list of links, creating it if missing."""
+
+    ids: Ids
+    to: Path
+    """The markdown file."""
+    close: bool = False
+    """Close the tabs once they are written."""
+    dry_run: bool = False
+    """Print the lines that would be appended, and write and close nothing."""
+
+    def run(self) -> None:
+        lines = "".join(markdown_link(t) for t in named(self.ids))
+        if self.dry_run:
+            return print(lines, end="")
+        with self.to.expanduser().open("a") as f:
+            f.write(lines)
+        if self.close:
+            request("close", ids=list(self.ids))
+
+
+Command = (
+    Annotated[List, tyro.conf.subcommand("list")]
+    | Annotated[Close, tyro.conf.subcommand("close")]
+    | Annotated[Focus, tyro.conf.subcommand("focus")]
+    | Annotated[Move, tyro.conf.subcommand("move")]
+    | Annotated[Group, tyro.conf.subcommand("group")]
+    | Annotated[Unload, tyro.conf.subcommand("unload")]
+    | Annotated[Save, tyro.conf.subcommand("save")]
+)
+
+
+def main() -> None:
+    command = tyro.cli(Command, description=__doc__)
+    try:
+        if getattr(command, "ids", None) == ():
+            raise Refused("name at least one tab id (`firefox-tabs list` shows them)")
+        command.run()
+    except Refused as e:
+        sys.exit(f"firefox-tabs: {e}")
+
+
+# --- the channel
+
+
+def request(cmd: str, **args) -> dict:
+    """Firefox's answer to one command; raises Refused with Firefox's reason when it refuses."""
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(REPLY_WITHIN)
+            s.connect(str(SOCKET))
+            s.sendall((json.dumps({"cmd": cmd, **args}) + "\n").encode())
+            line = s.makefile(encoding="utf-8").readline()
+    except (FileNotFoundError, ConnectionRefusedError):
+        raise NotRunning(
+            f"Firefox is not running: nothing answers on {SOCKET}. A Firefox started before desktop/firefox-tabs.js "
+            "was installed has to be restarted."
+        ) from None
+    except TimeoutError:
+        raise Refused(f"Firefox did not answer within {REPLY_WITHIN} s; is a dialog waiting in it?") from None
+    if not line:
+        raise Refused("Firefox closed the connection without answering")
+    reply = json.loads(line)
+    if not reply["ok"]:
+        hint = " (`firefox-tabs list` shows the open tabs)" if "missing" in reply else ""
+        raise Refused(reply["error"] + hint)
+    return reply
+
+
+def named(ids: tuple[int, ...]) -> list[dict]:
+    """The open tabs the ids name, in their order; refuses all of them when one names no open tab."""
+    by_id = {t["id"]: t for t in request("list")["tabs"]}
+    missing = [i for i in ids if i not in by_id]
+    if missing:
+        raise Refused(f"no open tab has id {', '.join(map(str, missing))} (`firefox-tabs list` shows the open tabs)")
+    return [by_id[i] for i in ids]
+
+
+# --- output
+
+
+def markdown_link(tab: dict) -> str:
+    title = (tab["title"] or tab["url"]).replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+    url = tab["url"]
+    if any(c in url for c in " ()<>"):
+        url = "<" + url.replace("<", "%3C").replace(">", "%3E") + ">"
+    return f"- [{title}]({url})\n"
+
+
+def person_reads() -> bool:
+    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def paint(text: str, *codes: str) -> str:
+    """text in the SGR codes given, where a person reads it."""
+    return f"\033[{';'.join(codes)}m{text}\033[0m" if person_reads() else text
+
+
+def table(tabs: list[dict]) -> str:
+    width = shutil.get_terminal_size().columns
+    id_width = max((len(str(t["id"])) for t in tabs), default=1)
+    out = []
+    for window in dict.fromkeys(t["window"] for t in tabs):
+        in_window = [t for t in tabs if t["window"] == window]
+        out.append(paint(f"window {window}", "1", "36") + paint(f"  {len(in_window)} tabs", "2"))
+        for t in in_window:
+            marks = "".join(m for m, on in (("*", t["selected"]), ("p", t["pinned"]), ("z", t["unloaded"])) if on)
+            group = f"[{t['group']}] " if t["group"] else ""
+            head = f"  {str(t['id'] if t['id'] is not None else '-'):>{id_width}} {marks:<3} {group}{t['title']}"
+            room = width - len(head) - 2
+            url = t["url"] if len(t["url"]) <= room else t["url"][: max(room - 1, 0)] + "…"
+            out.append(head + (paint("  " + url, "2") if room > 10 else ""))
+    windows = len({t["window"] for t in tabs})
+    out.append(paint(f"{len(tabs)} tabs in {windows} windows   * selected  p pinned  z unloaded", "2"))
+    return "\n".join(out)
+
+
+def show(tabs: list[dict]) -> None:
+    print(table(tabs) if person_reads() else "\n".join(f"{t['id']}\t{t['title']}\t{t['url']}" for t in tabs))
+
+
+if __name__ == "__main__":
+    main()
