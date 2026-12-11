@@ -441,7 +441,9 @@ in
         "PATH=${spenderPath}"
         "PYTHONUNBUFFERED=1"
         "SSH_AUTH_SOCK=${sshAuthSock}"
-        "QUOTA_SPENDER_TELL=ssh -o BatchMode=yes -o ConnectTimeout=20 zephylux PATH=$HOME/.nix-profile/bin:$PATH repos/github/MaxWolf-01/agents/hypervisor/hv tell --ping"
+        # Quoted whole: systemd splits an unquoted value at its spaces, and the remote PATH= in it then overrode this
+        # unit's own PATH.
+        "\"QUOTA_SPENDER_TELL=ssh -o BatchMode=yes -o ConnectTimeout=20 zephylux PATH=$HOME/.nix-profile/bin:$PATH repos/github/MaxWolf-01/agents/hypervisor/hv tell --ping\""
       ];
       ExecStart = "${dotfiles}/bin/quota-spender run";
       Restart = "on-failure";
