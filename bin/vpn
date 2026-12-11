@@ -22,7 +22,7 @@ A slow node is shown, never moved off: the top-bar dot turns amber while the nod
 
 A lossy node is shown the same way, and never moved off either. The loss a node adds is how many more of 20 pings to am.i.mullvad.net are lost through it than past it, on the same interface, both at once; a lossy line under the node loses pings on both paths, so it never reads as a lossy node. The watcher measures it with the delay, and calls the node lossy on the median of its last few measurements.
 
-Every change of exit node, the watcher's own and every one made outside vpn, is one line in ~/logs/runs/vpn.jsonl (bin/run-log), and so is a silence the watcher did not move off, a node turning slow and turning fast again, and a lossy episode starting and ending. Every loss measurement that lost a ping, through the node or past it, is one line in ~/logs/runs/vpn-loss.jsonl. The watcher also writes an hourly heartbeat to ~/logs/runs/vpn-watch.jsonl.
+Every change of exit node, the watcher's own and every one made outside vpn, is one line in ~/logs/runs/vpn.jsonl (bin/run-log), and so is a silence the watcher did not move off, a node turning slow and turning fast again, and a lossy episode starting and ending. Every loss measurement is one line in ~/logs/runs/vpn-line.jsonl, with the round trips of its pings, so that file is the line's history, minute by minute. With no exit node set, or one that is silent or reports itself offline, the watcher still pings past it once a minute, and logs that too. The watcher also writes an hourly heartbeat to ~/logs/runs/vpn-watch.jsonl.
 
 Needs the tailscale operator grant (no sudo).
 
@@ -53,7 +53,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -207,8 +207,8 @@ VESKTOP_LOCK = Path.home() / ".config/vesktop/SingletonLock"
 
 NODE_UNIT = "vpn"
 WATCH_UNIT = "vpn-watch"
-LOSS_UNIT = "vpn-loss"
-"""The run log of every loss measurement that lost a ping on either path."""
+LINE_UNIT = "vpn-line"
+"""The run log of every loss measurement: the line's history."""
 RUN_LOG = Path(__file__).resolve().parent / "run-log"
 """Reached relative to this script, not through PATH: the systemd unit pins its own PATH and it does not carry ~/bin."""
 
@@ -393,15 +393,37 @@ def held(found: list[float], samples: int, above: float, below: float, was: bool
 @dataclass(frozen=True)
 class Loss:
     """One loss measurement: the share of PINGS pings to LOSS_TARGET lost through the exit node and past it, in
-    percent; None for a path whose pings could not go out."""
+    percent; None for a path whose pings could not go out or that was not pinged."""
 
     tunnel: float | None
     direct: float | None
+    tunnel_ms: tuple[float, ...] = ()
+    """The round trips of the pings that came back through the exit node, in ms, in the order they went out."""
+    direct_ms: tuple[float, ...] = ()
+    """The same past it."""
 
     @property
     def extra(self) -> float | None:
         """The loss the exit node adds; None when either path went unmeasured, which says nothing about the node."""
         return None if self.tunnel is None or self.direct is None else self.tunnel - self.direct
+
+
+def trip_stats(trips: Sequence[float]) -> dict[str, float | None]:
+    """The min, median and max of round trips in ms, in the order their pings went out, and their jitter: the mean
+    absolute difference between consecutive round trips, RFC 3550's |D(i-1,i)| without its smoothing. Each None
+    where there is no round trip to take it from; jitter needs two."""
+    figures = (min(trips), median(trips), max(trips)) if trips else (None,) * 3
+    jitter = sum(abs(b - a) for a, b in zip(trips, trips[1:])) / (len(trips) - 1) if len(trips) > 1 else None
+    return {key: None if v is None else round(v, 1)
+            for key, v in zip(("min_ms", "median_ms", "max_ms", "jitter_ms"), (*figures, jitter))}
+
+
+def history_stats(node: str | None, loss: Loss) -> dict:
+    """One line of LINE_UNIT: the exit node, null for none, the pings sent on each path, and per path, through it
+    and past it, the share lost and `trip_stats` of the pings that came back."""
+    through = {f"through_{k}": v for k, v in ({"pct": loss.tunnel} | trip_stats(loss.tunnel_ms)).items()}
+    past = {f"past_{k}": v for k, v in ({"pct": loss.direct} | trip_stats(loss.direct_ms)).items()}
+    return {"node": node, "pings": PINGS} | through | past
 
 
 def counted(losses: Iterable[Loss]) -> list[Loss]:
@@ -652,8 +674,8 @@ class Network:
     egress: Callable[[], dict]
     delay: Callable[[], Delay]
     """One delay measurement, its two connects at once."""
-    loss: Callable[[], Loss]
-    """One loss measurement, its two paths' pings at once."""
+    loss: Callable[[bool], Loss]
+    """One loss measurement, its two paths' pings at once; past the exit node alone when given False."""
 
 
 @dataclass(frozen=True)
@@ -1212,7 +1234,7 @@ class Watch:
     delays: deque[Delay] = field(default_factory=deque)
     """Its last DELAYS_KEPT delay measurements, oldest first."""
     measure_at: float = 0.0
-    """When its next delay measurement is due."""
+    """When the next measurement is due: the exit node's delay and loss, or with none set, the loss past it."""
     slow: bool = False
     """The slow verdict on it."""
     losses: deque[Loss] = field(default_factory=deque)
@@ -1701,10 +1723,15 @@ def look(w: Watch, ports: Ports) -> float:
     record_silence(w, live)
     if state.id != w.measured:
         start_measuring(w, state.id, now)
+    silence = w.silence
+    moves_off: Why | None = (None if not state.id or now < w.backoff_until else "offline" if state.online is False
+                             else "silent" if silence is not None and node is not None and now >= silence.retry_at
+                             else None)
     if state.id and state.online is not False and not w.looked_silent:
         measure(w, ports)
+    elif moves_off is None:
+        measure_line(w, ports)
     prefs = ports.tailscaled.prefs()
-    silence = w.silence
     shows = vpn_state(prefs, poll, w.looked_silent, silence is not None and silence.stranded, w.slow,
                       extra_loss(w.losses) if w.lossy else None)
     delay = extra_delay(w.delays) if shows[0] in ("up", "slow") else None
@@ -1713,13 +1740,10 @@ def look(w: Watch, ports: Ports) -> float:
     if not state.id or now < w.backoff_until:
         return wait_until_due(w, now, live.streaming(), state)
 
-    if state.online is False:
-        recover(w, "offline", ports)
-        return FALLBACK_SECS
-
-    if silence is not None and node is not None and now >= silence.retry_at:
-        recover(w, "silent", ports)
-        return 1.0  # the dot shows where the move left things at once
+    if moves_off is not None:
+        recover(w, moves_off, ports)
+        # after a move off a silent node, the dot shows where the move left things at once
+        return FALLBACK_SECS if moves_off == "offline" else 1.0
 
     if vesktop and (state.id != w.verified_id or now - w.last_check >= RECHECK_SECS):
         w.last_check = now
@@ -1769,12 +1793,20 @@ def measure(w: Watch, ports: Ports) -> None:
                   f"every round trip, the median of its last {SLOW_SAMPLES} delay measurements")
         print(reason)
         log_node("ok", "slow", "watch", name, name, reason=reason, slow=w.slow, delay_ms=delay)
-    loss = ports.network.loss()
+    loss = ports.network.loss(True)
     w.losses.append(loss)
-    if loss.tunnel or loss.direct:
-        log_run(LOSS_UNIT, "ok", "", {"node": name, "pings": PINGS, "through_pct": loss.tunnel,
-                                      "past_pct": loss.direct})
+    log_run(LINE_UNIT, "ok", "", history_stats(name, loss))
     record_loss(w, loss, ports.clock.now())
+
+
+def measure_line(w: Watch, ports: Ports) -> None:
+    """With no exit node set, or one silent or reporting itself offline, measure the loss past it alone once
+    DELAY_SECS have passed since the last measurement, for the line log. No verdict is taken: a node that
+    carries nothing says nothing about how slow or lossy it is."""
+    if ports.clock.now() < w.measure_at:
+        return
+    w.measure_at = ports.clock.now() + DELAY_SECS
+    log_run(LINE_UNIT, "ok", "", history_stats(w.names.get(w.measured), ports.network.loss(False)))
 
 
 def record_loss(w: Watch, loss: Loss, now: float) -> None:
@@ -1891,6 +1923,8 @@ def wait_until_due(w: Watch, now: float, streaming: bool, state: ExitState) -> f
         due.append(FALLBACK_SECS)
     if state.id:
         due.append(LOOK_SECS)
+    else:
+        due.append(w.measure_at - now)  # `measure_line`'s next measurement
     if w.silence is not None and w.silence.stranded:
         due.append(w.silence.retry_at - now)
     return max(1.0, min(due))
@@ -2095,9 +2129,9 @@ def measure_delay() -> Delay:
         return Delay(took.get(tunnel), took.get(direct))
 
 
-def measure_loss() -> Loss:
-    """Ping LOSS_TARGET PINGS times through the exit node and as many times past it, both at once, and count
-    the pings no reply came back to.
+def measure_loss(through: bool) -> Loss:
+    """Ping LOSS_TARGET PINGS times past the exit node and, when `through`, as many times through it, both at
+    once, and count the pings no reply came back to and time those one did.
 
     The pings go out on unprivileged ICMP sockets, which net.ipv4.ping_group_range has to allow this user. The
     ones past the node leave as `measure_delay`'s connect past it does."""
@@ -2106,22 +2140,23 @@ def measure_loss() -> Loss:
     except OSError:
         return Loss(None, None)
     with tunnel, direct:
+        paths = [tunnel] if through else []
         try:
             device = main_interface(Path("/proc/net/route").read_text())
             if device is None:
                 raise OSError("no default route in the main table")
             direct.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode())
-            paths = [tunnel, direct]
+            paths.append(direct)
         except OSError:
-            paths = [tunnel]
-        replies = ping_replies(paths, LOSS_TARGET)
-        lost = {sock: 100 * (PINGS - len(seqs)) / PINGS for sock, seqs in replies.items()}
-        return Loss(lost.get(tunnel), lost.get(direct))
+            pass
+        replies = ping_replies(paths, LOSS_TARGET) if paths else {}
+        lost = {sock: 100 * (PINGS - len(trips)) / PINGS for sock, trips in replies.items()}
+        return Loss(lost.get(tunnel), lost.get(direct), replies.get(tunnel, ()), replies.get(direct, ()))
 
 
-def ping_replies(socks: list[socket.socket], target: str) -> dict[socket.socket, set[int]]:
-    """Send PINGS echo requests to `target` on each of `socks`, and return the sequence numbers each got a reply
-    to, as `count_replies` counts them. A socket that could not send is missing."""
+def ping_replies(socks: list[socket.socket], target: str) -> dict[socket.socket, tuple[float, ...]]:
+    """Send PINGS echo requests to `target` on each of `socks`, and return the round trips of those that got a
+    reply, as `count_replies` times them. A socket that could not send is missing."""
     selector = selectors.DefaultSelector()
     for sock in socks:
         sock.setblocking(False)
@@ -2157,19 +2192,21 @@ P = TypeVar("P")
 
 
 def count_replies(paths: list[P], send: Callable[[int, list[P]], list[P]],
-                     receive: Callable[[float], list[tuple[P, int]]], now: Callable[[], float]) -> dict[P, set[int]]:
-    """Send PINGS pings on every path at once, PING_GAP_SECS apart, and return the sequence numbers each path got
-    a reply to within PING_REPLY_SECS of sending it; a path the first send it failed drops is missing.
+                  receive: Callable[[float], list[tuple[P, int]]],
+                  now: Callable[[], float]) -> dict[P, tuple[float, ...]]:
+    """Send PINGS pings on every path at once, PING_GAP_SECS apart, and return, per path, the round trip in ms of
+    each ping it got a reply to within PING_REPLY_SECS of sending it, timed when `receive` returned it, in the
+    order the pings went out; a path the first send it failed drops is missing.
 
     `send(seq, paths)` sends ping `seq` on `paths` and returns those it went out on. `receive(until)` returns the
     replies that arrived, as (path, seq), once some have or `until` has come."""
     sent: dict[int, float] = {}
-    got: dict[P, set[int]] = {path: set() for path in paths}
+    got: dict[P, dict[int, float]] = {path: {} for path in paths}
 
     def take(until: float) -> None:
         for path, seq in receive(until):
-            if path in got and seq in sent and now() - sent[seq] <= PING_REPLY_SECS:
-                got[path].add(seq)
+            if path in got and seq in sent and (trip := now() - sent[seq]) <= PING_REPLY_SECS:
+                got[path].setdefault(seq, trip)
 
     began = now()
     for seq in range(PINGS):
@@ -2180,7 +2217,7 @@ def count_replies(paths: list[P], send: Callable[[int, list[P]], list[P]],
     while ((unanswered := [seq for seq in sent if any(seq not in seqs for seqs in got.values())])
            and now() < (until := sent[unanswered[-1]] + PING_REPLY_SECS)):
         take(until)
-    return got
+    return {path: tuple(1000 * trips[seq] for seq in sorted(trips)) for path, trips in got.items()}
 
 
 def main_interface(routes: str) -> str | None:
@@ -2472,7 +2509,7 @@ def status(args: StatusArgs) -> None:
     delays: list[Delay] = []
     while exit_state(reading).id and len(delays) < STATUS_DELAYS and (not delays or delays[-1].extra is not None):
         delays.append(ports.network.delay())  # a failed connect waits DELAY_CONNECT_SECS; one is enough
-    loss = ports.network.loss() if exit_state(reading).id else None
+    loss = ports.network.loss(True) if exit_state(reading).id else None
     seen = ports.network.egress()
     through_mullvad = bool(seen.get("mullvad_exit_ip_hostname"))
     report = {
@@ -2619,12 +2656,12 @@ def watch() -> None:
 
     `vpn on`, `to`, `next` and `off` send it their request over $XDG_RUNTIME_DIR/vpn.sock and print the lines it streams back. It serves one request at a time: a newer request, the client going away (Ctrl-C) or a change of exit node made outside vpn stops the move a request is running, before its next step. A newer request or a client going away puts the exit node back as it was before the request; an outside change is left in place. The watcher's own moves stop the same way.
 
-    - No exit node set: it only records changes.
+    - No exit node set: it records changes, and pings past the exit node once a minute for the line log, as it does while the node is silent or reports itself offline.
     - The exit node reports itself offline: it moves off it, as `vpn --help` describes, with the Discord check only while Vesktop runs.
     - While Vesktop runs: it runs the Discord check on every new node and every 10 minutes. When a 403 persists past the confirmation wait, or the check gets no answer and the node fails the traffic proof, it moves off the node.
     - The exit node goes silent (traffic went into its tunnel 20 s ago and nothing has come back since): it moves off it. When no node answers that move's probe, it stays, the dot says no Mullvad node answers, and it probes again every 30 s until the silence ends or a probe finds a node. A gap between engine updates longer than 20 s, a suspend for one, starts the count over, and while the stream is closed no node counts as silent.
     - The exit node is slow: it stays on it, and the dot turns amber. At the first look a minute after the last, it measures the delay the node adds, as `vpn --help` describes, and a new node at its first look. A measurement with a connect that failed, or took over 2 s, says nothing, and none is taken while the node is silent or reports itself offline. The node turns slow once the median of its last 5 measurements that said something exceeds 150 ms, and fast again once it falls below 100 ms; with fewer than 5 the verdict stays as it was. When a node turns slow and when it is fast again, the node log gets a line, event `slow`, whose stats carry the verdict (`slow`) and the median extra delay (`delay_ms`).
-    - The exit node is lossy: it stays on it, and the dot turns amber, its reason naming the loss. With each delay measurement it measures the loss the node adds, as `vpn --help` describes. The pings of a path that could not send them say nothing; a ping with no reply within 5 s of going out counts as lost, so a slow line reads as slow, not lossy. The node turns lossy once the median of its last 3 measurements that said something exceeds 20 % (five pings of 20), and lossless again once it falls below 10 %; with fewer than 3 the verdict stays as it was. A lossy episode, from turning lossy to turning lossless again or leaving the node, is two lines in the node log, event `lossy`: at its start the verdict (`lossy`), the median extra loss (`loss_pct`) and the median loss through the node and past it (`through_pct`, `past_pct`); at its end the same, plus how long it lasted (`secs`) and the highest extra loss one of its measurements found (`worst_pct`). Each measurement that lost a ping on either path is a line in ~/logs/runs/vpn-loss.jsonl, with the node, the pings sent on each path (`pings`), and the share lost through it and past it (`through_pct`, `past_pct`, null for a path that sent none).
+    - The exit node is lossy: it stays on it, and the dot turns amber, its reason naming the loss. With each delay measurement it measures the loss the node adds, as `vpn --help` describes. The pings of a path that could not send them say nothing; a ping with no reply within 5 s of going out counts as lost, so a slow line reads as slow, not lossy. The node turns lossy once the median of its last 3 measurements that said something exceeds 20 % (five pings of 20), and lossless again once it falls below 10 %; with fewer than 3 the verdict stays as it was. A lossy episode, from turning lossy to turning lossless again or leaving the node, is two lines in the node log, event `lossy`: at its start the verdict (`lossy`), the median extra loss (`loss_pct`) and the median loss through the node and past it (`through_pct`, `past_pct`); at its end the same, plus how long it lasted (`secs`) and the highest extra loss one of its measurements found (`worst_pct`). Every loss measurement is a line in ~/logs/runs/vpn-line.jsonl, with the node (`node`), the pings sent on each path (`pings`), and for each path, `through` the node and `past` it: the share lost (`<path>_pct`), and the min, median and max round trip in ms of the pings that came back and their jitter, the mean absolute difference between consecutive round trips (`<path>_min_ms`, `_median_ms`, `_max_ms`, `_jitter_ms`). A figure is null for a path that sent no ping or got none back, and jitter needs two. With no exit node set, or one that is silent or reports itself offline, the watcher pings past it alone, once a minute, and logs that with every `through_` figure null, and `node` null when none is set; it measures no delay then, and takes no verdict. A look that starts a move off such a node skips that measurement, so the move waits on no pings. Its lines from before this change (2026-12-11) are only the measurements that lost a ping, and carry no round trips.
 
     After a move of its own that pinned nothing, other than one off a silent node that no node answered, it starts no other for 5 minutes. It records every exit-node change it did not make itself, once, and writes an hourly heartbeat, which fails when an exit node is set and no engine update has come for 60 seconds.
 
