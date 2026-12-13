@@ -1,0 +1,232 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: full-path (Firefox, Chromium, two live hubs)
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""Many hub tabs in one browser profile on one hub, which relays a peer's: each loads, and each hears both hubs.
+
+pc's hub listens on a loopback port, as a laptop's browser reaches its own, and relays a laptop's hub at its socket.
+Each host runs sessions of its own, each a `sleep` this test starts. A browser opens at most six connections to one
+HTTP/1.1 origin, so the count of established connections at pc's port is the oracle for what the tabs hold open.
+
+Runs in Firefox, then Chromium. The browsers are the ones nixpkgs builds for Playwright, through the Playwright of the
+same version (nix builds and names them); skips with no nix.
+
+Examples:
+
+    tests/container-hub/tabs.test
+"""
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import fakes  # noqa: E402
+from check import BIN, check, fail, finish, free_port, needs, settles, skip  # noqa: E402
+
+REPO = BIN.parent
+TABS = 10
+READY = """(sid) => {
+  const f = document.querySelector('#session-frames > .current iframe');
+  return window.wc && wc.current === sid && f?.contentDocument?.readyState !== 'loading' && f.contentDocument.URL !== 'about:blank' && f.contentDocument.body?.childElementCount > 0;
+}"""
+
+
+def nix(*args: str) -> str:
+    return subprocess.run(["nix", *args, "--inputs-from", str(REPO)], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def until(read, what: str, within: float = 30):
+    deadline = time.monotonic() + within
+    while not (got := read()):
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"gave up waiting for {what}")
+        time.sleep(0.05)
+    return got
+
+
+def established(port: int) -> int:
+    """The connections a client holds open to the port, as the kernel lists them on the listening side."""
+    count = 0
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        for line in Path(table).read_text().splitlines()[1:]:
+            local, state = line.split()[1], line.split()[3]
+            count += state == "01" and int(local.rsplit(":", 1)[1], 16) == port
+    return count
+
+
+def steady(port: int) -> int:
+    """established() once it has held for two seconds: a fetch's connection closes once it is answered."""
+    seen, since = established(port), time.monotonic()
+    while time.monotonic() - since < 2:
+        time.sleep(0.1)
+        if (now := established(port)) != seen:
+            seen, since = now, time.monotonic()
+    return seen
+
+
+class Hosts:
+    """pc's hub on a port, relaying laptop's at its socket, each on a scratch HOME of its own."""
+
+    def __init__(self, scratch: Path, trellis: Path):
+        self.scratch, self.port = scratch, free_port()
+        self.origin = f"http://127.0.0.1:{self.port}"
+        self.sleeps, self.hubs = [], {}
+        self.homes = {h: scratch / h for h in ("pc", "laptop")}
+        for home in self.homes.values():
+            (home / ".claude/sessions").mkdir(parents=True)
+            (home / ".cache/container-hub").mkdir(parents=True)
+            (home / ".cache/container-hub" / trellis.name).symlink_to(trellis)
+        self.args = {
+            "laptop": ["--socket", str(scratch / "lap.sock"), "--url", "http://laptop.invalid", "--host", "laptop"],
+            "pc": ["--socket", str(scratch / "pc.sock"), "--port", str(self.port), "--host", "pc",
+                   "--peer", f"laptop={scratch / 'lap.sock'}"],
+        }
+        self.start("laptop")
+        self.start("pc")
+
+    def start(self, host: str) -> None:
+        args = [str(BIN / "container-hub"), *self.args[host], "--state", str(self.scratch / f"{host}-state"),
+                "--tmux-socket", str(self.scratch / "no-tmux.sock")]
+        self.hubs[host] = subprocess.Popen(args, env=fakes.scrubbed(self.homes[host]), stdout=subprocess.DEVNULL,
+                                           stderr=(self.scratch / f"{host}.log").open("a"), start_new_session=True)
+        until(lambda: self.answers(host), f"{host}'s hub to answer (its log: {self.scratch / host}.log)", within=60)
+
+    def answers(self, host: str) -> bool:
+        try:
+            if host == "pc":
+                return urllib.request.urlopen(self.origin + "/.health", timeout=2).status == 200
+            return subprocess.run(["curl", "-sf", "--unix-socket", str(self.scratch / "lap.sock"), "http://hub/.health"],
+                                  capture_output=True).returncode == 0
+        except OSError:
+            return False
+
+    def stop(self, host: str) -> None:
+        os.killpg(self.hubs[host].pid, signal.SIGKILL)  # `uv run` leads the group; the server is its child
+        self.hubs[host].wait()
+        until(lambda: not self.answers(host), f"{host}'s hub to go")
+
+    def session(self, host: str, n: int) -> str:
+        """A session starting on the host, by its key in the hub tab."""
+        sid = f"{n:08x}-0000-4000-8000-{n:012x}"
+        transcript = self.homes[host] / ".claude/projects/-work" / f"{sid}.jsonl"  # a session a person started
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        transcript.write_text(fakes.transcript(sid, self.homes[host]))
+        sleep = subprocess.Popen(["sleep", "600"], env={k: v for k, v in os.environ.items() if k != "DISPATCH_WORKLOG"})  # a worker's is no unit
+        self.sleeps.append(sleep)
+        (self.homes[host] / ".claude/sessions" / f"{sleep.pid}.json").write_text(json.dumps({
+            "pid": sleep.pid, "procStart": fakes.started(sleep.pid), "sessionId": sid, "status": "idle",
+            "statusUpdatedAt": int(time.time() * 1000)}))
+        return sid if host == "pc" else f"{host}/{sid}"
+
+    def close(self) -> None:
+        for host, hub in self.hubs.items():
+            if hub.poll() is None:
+                os.killpg(hub.pid, signal.SIGKILL)
+                hub.wait()
+        for sleep in self.sleeps:
+            sleep.kill()
+            sleep.wait()
+
+
+def shows(tabs, key: str) -> list[bool]:
+    return [t.evaluate("(k) => wc.state.units.some((u) => u.unit === k)", key) for t in tabs]
+
+
+def every_tab_hears(what: str, tabs, hosts: Hosts, host: str, n: int) -> None:
+    key = hosts.session(host, n)
+    settles(what, [True] * len(tabs), lambda: shows(tabs, key), within=20)
+
+
+def opened(context, hosts: Hosts, sid: str):
+    tab = context.new_page()
+    tab.goto(f"{hosts.origin}/u/{sid}", wait_until="commit")  # the load event waits on the fonts, which may never come
+    tab.wait_for_function(READY, arg=sid, timeout=20000)
+    tab.evaluate("window.notReloaded = true")
+    return tab
+
+
+def many_tabs(browser, scratch: Path, trellis: Path, name: str) -> None:
+    """hub-tabs-share-one-set-of-streams, P1 to P3."""
+    hosts = Hosts(scratch / name, trellis)
+    context = browser.new_context()
+    try:
+        sid = hosts.session("pc", 1)
+        hosts.session("laptop", 2)
+        tabs = [opened(context, hosts, sid)]
+        one = steady(hosts.port)
+        try:
+            while len(tabs) <= TABS:
+                tabs.append(opened(context, hosts, sid))
+        except Exception as e:  # PlaywrightError, whose module this file imports only once it runs under Playwright
+            return fail(f"{name}: with {TABS} hub tabs open, one more loads and shows a session's page",
+                        f"tab {len(tabs) + 1}: {str(e).splitlines()[0]}")
+        check(f"{name}: with {TABS} hub tabs open, one more loads and shows a session's page", True, True)
+        check(f"{name}: {len(tabs)} hub tabs hold the connections one holds", one, steady(hosts.port))
+        every_tab_hears(f"{name}: a session starting on this host's hub reaches every tab", tabs, hosts, "pc", 3)
+        every_tab_hears(f"{name}: ...and one on the peer's", tabs, hosts, "laptop", 4)
+        n = 5
+        while len(tabs) > 1:
+            tabs.pop(0).close()
+            every_tab_hears(f"{name}: the first tab open closed, the {len(tabs)} left hear this host", tabs, hosts, "pc", n)
+            every_tab_hears(f"{name}: ...and the peer", tabs, hosts, "laptop", n + 1)
+            n += 2
+        tabs += [opened(context, hosts, sid) for _ in range(2)]
+        tabs.pop(0).close()
+        tabs[0].reload()
+        tabs[0].wait_for_function(READY, arg=sid, timeout=20000)
+        tabs[0].evaluate("window.notReloaded = true")
+        every_tab_hears(f"{name}: a tab closed and one reloaded, the rest hear this host", tabs, hosts, "pc", n)
+        hosts.stop("pc")
+        key = hosts.session("pc", n + 1)
+        hosts.start("pc")
+        settles(f"{name}: the hub restarted, every tab catches up with what it missed, with no reload", [[True, True]] * len(tabs),
+                lambda: [[t.evaluate("(k) => wc.state.units.some((u) => u.unit === k)", key), t.evaluate("window.notReloaded === true")]
+                         for t in tabs], within=20)
+        every_tab_hears(f"{name}: ...and hears it from then on", tabs, hosts, "pc", n + 2)
+    finally:
+        context.close()
+        hosts.close()
+
+
+def main() -> None:
+    if "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:  # the browsers nix builds, and the Playwright that drives them
+        needs("nix")
+        browsers, version = nix("build", "--no-link", "--print-out-paths", "nixpkgs#playwright-driver.browsers"), \
+            nix("eval", "--raw", "nixpkgs#playwright-driver.version")
+        os.execvpe("uv", ["uv", "run", "--quiet", "--no-project", "--with", f"playwright=={version}", "python", __file__],
+                   {**os.environ, "PLAYWRIGHT_BROWSERS_PATH": browsers})
+    from playwright.sync_api import sync_playwright
+
+    scratch = Path(tempfile.mkdtemp(prefix="hub-tabs."))
+    # trellis, which a hub fetches on its first use into its HOME's cache: fetched once, online, by the first hub
+    trellis = scratch / f"trellis-{re.search(r'TRELLIS_VERSION = "(.+)"', (BIN / 'container-hub').read_text())[1]}"
+    trellis.mkdir()
+    try:
+        with sync_playwright() as pw:
+            for name, kind in (("firefox", pw.firefox), ("chromium", pw.chromium)):
+                browser = kind.launch()
+                try:
+                    many_tabs(browser, scratch, trellis, name)
+                finally:
+                    browser.close()
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    finish()
+
+
+if __name__ == "__main__":
+    for stop in (signal.SIGTERM, signal.SIGHUP):  # so a stopped run still kills its hubs
+        signal.signal(stop, lambda n, _: sys.exit(128 + n))
+    main()
