@@ -214,7 +214,7 @@ class Proxy:
         self.to, self.server = to, socket.create_server(("127.0.0.1", 0))
         self.origin = f"http://127.0.0.1:{self.server.getsockname()[1]}"
         self.named = (self.origin.removeprefix("http://").encode(), f"127.0.0.1:{to}".encode())
-        self.conns, self.streams_opened, self.holding = [], 0, False
+        self.conns, self.streams_opened, self.holding, self.refusing, self.refused = [], 0, False, None, 0
         threading.Thread(target=self.accept, daemon=True).start()
 
     def accept(self) -> None:
@@ -224,7 +224,7 @@ class Proxy:
             except OSError:
                 return  # closed
             conn = {"client": client, "hub": socket.create_connection(("127.0.0.1", self.to)), "path": None,
-                    "swallowed": False, "open": True, "keepalives": 0}
+                    "swallowed": False, "open": True, "keepalives": 0, "events": 0}
             self.conns.append(conn)
             threading.Thread(target=self.pump, args=(conn, "client", "hub"), daemon=True).start()
             threading.Thread(target=self.pump, args=(conn, "hub", "client"), daemon=True).start()
@@ -236,10 +236,15 @@ class Proxy:
                     conn["path"] = data.split(b" ", 2)[1].decode()
                     self.streams_opened += self.stream(conn)
                     conn["swallowed"] = self.holding and self.stream(conn)
+                    if conn["path"] == self.refusing:  # the hub's answer to a stream it will not give
+                        self.refused += 1
+                        conn["client"].sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        break
                 if src == "client":
                     data = data.replace(*self.named)
                 else:
                     conn["keepalives"] += data.count(b"event: keepalive")
+                    conn["events"] += data.count(b"data: ") - data.count(b'data: {"type": "keepalive"}')
                 if not (src == "hub" and conn["swallowed"]):
                     conn[dst].sendall(data)
         except OSError:
@@ -260,6 +265,13 @@ class Proxy:
         self.holding = hold
         for conn in self.conns:
             conn["swallowed"] = conn["swallowed"] or conn["open"]
+
+    def refuse(self, path: str | None) -> None:
+        """Every request for `path` answered with a 404 from now on, and the streams of it open now dropped; None stops."""
+        self.refusing = path
+        for conn in self.conns:
+            if path and conn["open"] and conn["path"] == path:
+                conn["client"].shutdown(socket.SHUT_RDWR)
 
     def live(self) -> list[dict]:
         """The event streams open through it whose bytes it passes."""
@@ -289,10 +301,11 @@ def older_hub(scratch: Path) -> Path:
 
 def stalled(browser, scratch: Path, trellis: Path, name: str, shared: bool = True) -> None:
     """hub-tabs-share-one-set-of-streams: a stream that stalls with its connection open is opened anew, and so is one
-    then stuck connecting, and every tab following it reads what it missed, with no reload. pc's hub sends a quiet
-    stream a keepalive every second; the laptop's is an older hub's, whose comment keepalive no page hears. Without
+    then stuck connecting, and every tab following it reads what it missed, with no reload; and a stream the hub
+    refused, opened anew on a reload before its clock ran out, is the only one of it. pc's hub sends a quiet stream a
+    keepalive every three seconds; the laptop's is an older hub's, whose comment keepalive no page hears. Without
     `shared`, the browser has no shared worker, and each tab a worker of its own."""
-    hosts = Hosts(scratch / name, trellis, keepalive={"pc": 1}, bins={"laptop": older_hub(scratch / name)})
+    hosts = Hosts(scratch / name, trellis, keepalive={"pc": 3}, bins={"laptop": older_hub(scratch / name)})
     proxy = Proxy(hosts.port)
     context = browser.new_context()
     if not shared:
@@ -306,16 +319,32 @@ def stalled(browser, scratch: Path, trellis: Path, name: str, shared: bool = Tru
         heard = [c["keepalives"] for c in quiet]
         # an absence, so waited out: until each stream has passed one keepalive more than the worker's margin of three
         settles(f"{name}: every quiet stream is sent keepalives, the older peer's by its relay", True,
-                lambda: all(c["keepalives"] - h > 3 for c, h in zip(quiet, heard)), within=20)
+                lambda: all(c["keepalives"] - h > 3 for c, h in zip(quiet, heard)), within=40)
         check(f"{name}: a quiet stream is not opened anew, the older peer's included", opens, proxy.streams_opened)
         proxy.swallow(hold=True)
         settles(f"{name}: a stream stalled with its connection open is opened anew, and again once that never opens", True,
-                lambda: proxy.streams_opened >= opens + 2 * streams, within=20)
+                lambda: proxy.streams_opened >= opens + 2 * streams, within=40)
         proxy.swallow()
         every_tab_hears(f"{name}: ...and every tab catches up with this host", tabs, hosts, "pc", 2)
         every_tab_hears(f"{name}: ...and the peer", tabs, hosts, "laptop", 3)
         settles(f"{name}: ...on streams opened anew, the peer's included", streams, lambda: len(proxy.live()))
         check(f"{name}: ...with no reload", [True] * len(tabs), [t.evaluate("window.notReloaded === true") for t in tabs])
+        # the peer's stream refused, which the browser closes for good, and a tab reloaded before the clock runs out
+        peer, followers = "/h/laptop/events", 1 if shared else len(tabs)
+        proxy.refuse(peer)
+        until(lambda: proxy.refused >= followers, "the peer's stream refused")
+        proxy.refuse(None)
+        tabs[0].reload()
+        tabs[0].wait_for_function(READY, arg=sid, timeout=20000)
+        quiet = proxy.live()
+        heard = [c["keepalives"] for c in quiet]
+        settles(f"{name}: a refused stream opened anew on a reload, and past its clock", True,  # past the clock: an absence, waited out
+                lambda: all(c["keepalives"] - h > 3 for c, h in zip(quiet, heard)), within=30)
+        check(f"{name}: ...the hub holds one connection per stream", streams, len(proxy.live()))
+        told = {id(c): c["events"] for c in proxy.live()}
+        every_tab_hears(f"{name}: ...and an event of the peer's reaches every tab", tabs, hosts, "laptop", 4)
+        check(f"{name}: ...once", followers,
+              sum(c["events"] > told.get(id(c), 0) for c in proxy.conns if c["path"] == peer and c["open"]))
     finally:
         context.close()
         proxy.close()

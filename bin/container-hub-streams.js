@@ -32,12 +32,19 @@ function connected(port) {
 if ("onconnect" in self) onconnect = (e) => connected(e.ports[0]);
 else connected(self);
 
+// A stream opened anew retires the one it replaces, which never tells or opens anything again.
 function open(url, ports = new Set()) {
+  streams.get(url)?.retire();
   const s = { source: new EventSource(url), ports, code: null, timer: null };
-  const tell = (kind, data) => s.ports.forEach((p) => p.postMessage({ url, kind, data, state: s.source.readyState }));
+  const live = () => streams.get(url) === s;
+  s.retire = () => {
+    clearTimeout(s.timer);
+    s.source.close();
+  };
+  const tell = (kind, data) => live() && s.ports.forEach((p) => p.postMessage({ url, kind, data, state: s.source.readyState }));
   const heard = () => {
     clearTimeout(s.timer);
-    s.timer = setTimeout(stalled, EVERY * MISSED * 1000);
+    if (live()) s.timer = setTimeout(stalled, EVERY * MISSED * 1000);
   };
   const stalled = () => {
     s.source.close();
@@ -55,7 +62,7 @@ function open(url, ports = new Set()) {
     tell("message", e.data);
   };
   s.source.addEventListener("keepalive", heard);
-  heard(); // from its start, so one that never connects is opened anew too
   streams.set(url, s);
+  heard(); // from its start, so one that never connects is opened anew too
   return s;
 }
