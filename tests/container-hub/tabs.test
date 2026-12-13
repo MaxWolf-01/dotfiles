@@ -12,7 +12,8 @@ HTTP/1.1 origin, so the count of established connections at pc's port is the ora
 
 Runs in Firefox, then Chromium, then in Firefox again inside a network namespace holding loopback alone, as the laptop is
 with no network at all. The browsers are the ones nixpkgs builds for Playwright, through the Playwright of the same
-version (nix builds and names them); skips with no nix or no unshare.
+version (nix builds and names them), since Playwright drives a Firefox only of its own build, and its own version's;
+skips with no nix or no unshare.
 
 Examples:
 
@@ -24,6 +25,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -34,7 +36,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import fakes  # noqa: E402
-from check import BIN, check, fail, finish, free_port, needs, settles, skip  # noqa: E402
+from check import BIN, check, fail, finish, free_port, needs, settles, until  # noqa: E402
 
 REPO = BIN.parent
 TABS = 10
@@ -48,15 +50,6 @@ def nix(*args: str) -> str:
     return subprocess.run(["nix", *args, "--inputs-from", str(REPO)], capture_output=True, text=True, check=True).stdout.strip()
 
 
-def until(read, what: str, within: float = 30):
-    deadline = time.monotonic() + within
-    while not (got := read()):
-        if time.monotonic() > deadline:
-            raise RuntimeError(f"gave up waiting for {what}")
-        time.sleep(0.05)
-    return got
-
-
 def established(port: int) -> int:
     """The connections a client holds open to the port, as the kernel lists them on the listening side."""
     count = 0
@@ -65,16 +58,6 @@ def established(port: int) -> int:
             local, state = line.split()[1], line.split()[3]
             count += state == "01" and int(local.rsplit(":", 1)[1], 16) == port
     return count
-
-
-def steady(port: int) -> int:
-    """established() once it has held for two seconds: a fetch's connection closes once it is answered."""
-    seen, since = established(port), time.monotonic()
-    while time.monotonic() - since < 2:
-        time.sleep(0.1)
-        if (now := established(port)) != seen:
-            seen, since = now, time.monotonic()
-    return seen
 
 
 class Hosts:
@@ -91,14 +74,15 @@ class Hosts:
             (home / ".cache/container-hub" / trellis.name).symlink_to(trellis)
         self.args = {
             "laptop": ["--socket", str(scratch / "lap.sock"), "--url", "http://laptop.invalid", "--host", "laptop"],
-            "pc": ["--socket", str(scratch / "pc.sock"), "--port", str(self.port), "--host", "pc",
-                   "--peer", f"laptop={scratch / 'lap.sock'}"],
+            "pc": ["--socket", str(scratch / "pc.sock"), "--port", str(self.port), "--host", "pc"],
         }
         self.start("laptop")
         self.start("pc")
 
-    def start(self, host: str) -> None:
-        args = [str(BIN / "container-hub"), *self.args[host], "--state", str(self.scratch / f"{host}-state"),
+    def start(self, host: str, peers: bool = True) -> None:
+        """The host's hub; pc's relaying laptop's unless `peers` is false."""
+        relays = ["--peer", f"laptop={self.scratch / 'lap.sock'}"] if host == "pc" and peers else []
+        args = [str(BIN / "container-hub"), *self.args[host], *relays, "--state", str(self.scratch / f"{host}-state"),
                 "--tmux-socket", str(self.scratch / "no-tmux.sock")]
         self.hubs[host] = subprocess.Popen(args, env=fakes.scrubbed(self.homes[host]), stdout=subprocess.DEVNULL,
                                            stderr=(self.scratch / f"{host}.log").open("a"), start_new_session=True)
@@ -154,6 +138,7 @@ def opened(context, hosts: Hosts, sid: str):
     tab = context.new_page()
     tab.goto(f"{hosts.origin}/u/{sid}", wait_until="commit")  # the load event waits on the fonts, which may never come
     tab.wait_for_function(READY, arg=sid, timeout=20000)
+    tab.wait_for_function("document.getElementById('status').textContent === 'hub: connected'", timeout=10000)
     tab.evaluate("window.notReloaded = true")
     return tab
 
@@ -165,16 +150,17 @@ def many_tabs(browser, scratch: Path, trellis: Path, name: str) -> None:
     try:
         sid = hosts.session("pc", 1)
         hosts.session("laptop", 2)
+        streams = 2  # what one tab follows: this hub's /events, and the peer's through its relay
         tabs = [opened(context, hosts, sid)]
-        one = steady(hosts.port)
+        settles(f"{name}: a hub tab holds a connection for each stream it follows", streams, lambda: established(hosts.port))
         try:
             while len(tabs) <= TABS:
                 tabs.append(opened(context, hosts, sid))
         except Exception as e:  # PlaywrightError, whose module this file imports only once it runs under Playwright
             return fail(f"{name}: with {TABS} hub tabs open, one more loads and shows a session's page",
                         f"tab {len(tabs) + 1}: {str(e).splitlines()[0]}")
-        check(f"{name}: with {TABS} hub tabs open, one more loads and shows a session's page", True, True)
-        check(f"{name}: {len(tabs)} hub tabs hold the connections one holds", one, steady(hosts.port))
+        check(f"{name}: with {TABS} hub tabs open, one more loads and shows a session's page", TABS + 1, len(tabs))
+        settles(f"{name}: {len(tabs)} hub tabs hold the connections one holds", streams, lambda: established(hosts.port))
         every_tab_hears(f"{name}: a session starting on this host's hub reaches every tab", tabs, hosts, "pc", 3)
         every_tab_hears(f"{name}: ...and one on the peer's", tabs, hosts, "laptop", 4)
         n = 5
@@ -196,17 +182,26 @@ def many_tabs(browser, scratch: Path, trellis: Path, name: str) -> None:
                 lambda: [[t.evaluate("(k) => wc.state.units.some((u) => u.unit === k)", key), t.evaluate("window.notReloaded === true")]
                          for t in tabs], within=20)
         every_tab_hears(f"{name}: ...and hears it from then on", tabs, hosts, "pc", n + 2)
+        # the relay refusing the peer's stream, which the browser then closes for good, until a tab reloads
+        hosts.stop("pc")
+        hosts.start("pc", peers=False)
+        settles(f"{name}: the relay refusing the peer's stream, the browser closes it", streams - 1, lambda: established(hosts.port))
+        hosts.stop("pc")
+        hosts.start("pc")
+        tabs[0].reload()
+        tabs[0].wait_for_function(READY, arg=sid, timeout=20000)
+        every_tab_hears(f"{name}: a stream the hub refused opens again for every tab once one reloads", tabs, hosts, "laptop", n + 3)
     finally:
         context.close()
         hosts.close()
 
 
 def offline(browser, scratch: Path, trellis: Path) -> None:
-    """With nothing but loopback, and the fonts' host taking a connection and never answering, as on a network that
-    drops what leaves the laptop: the hubs start and a tab loads, shows a session's page and follows it."""
+    """With nothing but loopback, and every request that leaves the laptop taken and never answered, as on a network
+    that drops them: the hubs start and a tab loads, shows a session's page and follows it."""
     hosts = Hosts(scratch / "offline", trellis)
-    context = browser.new_context()
-    context.route("https://**/*", lambda route: None)  # never answered
+    nowhere = socket.create_server(("127.0.0.1", 0))  # a proxy that takes every connection into its backlog, and says nothing
+    context = browser.new_context(proxy={"server": f"http://127.0.0.1:{nowhere.getsockname()[1]}", "bypass": "127.0.0.1"})
     try:
         sid = hosts.session("pc", 1)
         start = time.monotonic()
@@ -218,8 +213,8 @@ def offline(browser, scratch: Path, trellis: Path) -> None:
         every_tab_hears("offline: ...and follows this host's sessions", [tab], hosts, "pc", 2)
         every_tab_hears("offline: ...and the peer's", [tab], hosts, "laptop", 3)
     finally:
-        context.unroute_all(behavior="ignoreErrors")  # the requests it holds unanswered
         context.close()
+        nowhere.close()
         hosts.close()
 
 

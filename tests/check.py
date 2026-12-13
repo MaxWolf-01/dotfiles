@@ -41,6 +41,16 @@ def settles(what: str, expected, read: Callable[[], object], within: float = 10)
     check(what, expected, actual)
 
 
+def until(read: Callable[[], object], what: str, within: float = 30):
+    """What read() returns once it is truthy; a scenario that never gets there stops, saying what it waited for."""
+    deadline = time.monotonic() + within
+    while not (got := read()):
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"gave up waiting for {what}")
+        time.sleep(0.05)
+    return got
+
+
 def passed(what: str) -> None:
     print(f"ok   {what}", file=OUT)
 
