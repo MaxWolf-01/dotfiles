@@ -9,19 +9,20 @@
 // have told it. A stream the browser closed for good (an answer other than a stream, say) opens again on the next
 // follow, a tab's reload, for every tab that followed it.
 
-const streams = new Map(); // url -> {source, ports, code, every, timer}
+const streams = new Map(); // url -> {source, ports, code, timer}
 
-// A clock, since nothing tells of a stream that stalls with its connection open: a hub tells a stream that went quiet
-// a keepalive every `every` seconds (bin/container-hub, keepalive), so one that has told nothing for MISSED of them,
-// or has not opened again by then, is opened again, and every tab following it hears it drop and open, and reads
-// again what it missed. A stream that has told no keepalive yet, of a hub too old to send one, has no clock.
+// A clock, since nothing tells of a stream that stalls with its connection open: the hub that serves this sends a
+// stream that went quiet a keepalive every EVERY seconds (its --keepalive), a peer's through its relay included, so a
+// stream that has told nothing for MISSED of them, or has not opened by then, is opened anew, and every tab following
+// it hears it drop and open, and reads again what it missed. So is one the browser closed for good.
+const EVERY = +"__KEEPALIVE__";
 const MISSED = 3;
 
 function connected(port) {
   port.onmessage = ({ data }) => {
     if (data.bye) return streams.forEach((s) => s.ports.delete(port));
     const was = streams.get(data.follow);
-    const s = was && was.source.readyState !== EventSource.CLOSED ? was : open(data.follow, was?.ports, was?.every);
+    const s = was && was.source.readyState !== EventSource.CLOSED ? was : open(data.follow, was?.ports);
     s.ports.add(port);
     if (s.source.readyState !== EventSource.OPEN) return;
     port.postMessage({ url: data.follow, kind: "open", state: EventSource.OPEN });
@@ -31,36 +32,30 @@ function connected(port) {
 if ("onconnect" in self) onconnect = (e) => connected(e.ports[0]);
 else connected(self);
 
-function open(url, ports = new Set(), every = null) {
-  const s = { source: new EventSource(url), ports, code: null, every, timer: null };
+function open(url, ports = new Set()) {
+  const s = { source: new EventSource(url), ports, code: null, timer: null };
   const tell = (kind, data) => s.ports.forEach((p) => p.postMessage({ url, kind, data, state: s.source.readyState }));
   const heard = () => {
     clearTimeout(s.timer);
-    if (s.every) s.timer = setTimeout(stalled, s.every * MISSED * 1000);
+    s.timer = setTimeout(stalled, EVERY * MISSED * 1000);
   };
   const stalled = () => {
     s.source.close();
     tell("error");
-    open(url, s.ports, s.every);
+    open(url, s.ports);
   };
   s.source.onopen = () => {
     heard();
     tell("open");
   };
-  s.source.onerror = () => {
-    if (s.source.readyState === EventSource.CLOSED) clearTimeout(s.timer);
-    tell("error");
-  };
+  s.source.onerror = () => tell("error");
   s.source.onmessage = (e) => {
     heard();
     if (JSON.parse(e.data).type === "code") s.code = e.data;
     tell("message", e.data);
   };
-  s.source.addEventListener("keepalive", (e) => {
-    s.every = JSON.parse(e.data).every;
-    heard();
-  });
-  heard(); // a stream opened again that never opens is opened again too
+  s.source.addEventListener("keepalive", heard);
+  heard(); // from its start, so one that never connects is opened anew too
   streams.set(url, s);
   return s;
 }
