@@ -64,6 +64,9 @@ The laptop runs BIOS 310; ASUS's last for it is 311 (2023-02).
 kdump (`./setup kdump`) boots a spare kernel on a panic, which writes the kernel log and a filtered, compressed memory dump to `/var/crash/<timestamp>/` and reboots; it keeps the newest three.
 `dmesg.<timestamp>` there is the panic's log, the first thing to read.
 
+rasdaemon (`./setup rasdaemon`) records the hardware errors the machine survives, such as ones the CPU corrected itself.
+`sudo ras-mc-ctl --summary` counts them by kind and `sudo ras-mc-ctl --errors` lists each with its time and the unit that reported it; repeated errors from one unit point at failing hardware.
+
 On 2026-11-30, before kdump was on, the laptop panicked with `Timeout: Not all CPUs entered broadcast exception handler`: a fatal machine check (a hardware error the CPU reports itself), where some cores never reached the handler that reads the error registers, so the error itself was never logged.
 It was on AC at 66 °C, the kernel log showed nothing before it, the firmware left no BERT record, and the reset cleared the error registers.
 
