@@ -411,6 +411,9 @@ class Args:
     """Seconds a hand-off waits, after the /clear it typed, for the new session to start."""
     start_wait: float = 30.0
     """Seconds a start or a resume waits, after typing Claude Code into its new window, for the session to register."""
+    keepalive: float = 15.0
+    """Seconds an event stream goes quiet before the hub tells it a keepalive, by which a hub tab tells a stream that
+    stalled with its connection open (bin/container-hub-streams.js)."""
     host: str = HOSTNAME
     """This host's name, which the hub tab gives each of its units' rows where it shows more than one host."""
     peer: tuple[str, ...] = ()
@@ -3395,6 +3398,7 @@ def reload_round() -> None:
 # --------------------------------------------------------------------------
 
 CLEAR_WAIT = Args.clear_wait
+KEEPALIVE = Args.keepalive
 def pickup_line(handoff: str) -> str:
     """What starts the new session's first turn: the line the handoff skill gives the user to type, naming the handoff,
     since the mx plugin's SessionStart hook finds none outside the agent repo of the session's working directory."""
@@ -4787,7 +4791,7 @@ LONG_WAIT = 330.0
 """Seconds a peer has to answer anything else: a start, a resume or a hand-off waits on a session there first, and a
 diff renders on its first open in up to 300."""
 SILENT_STREAM = 45.0
-"""Seconds of silence after which a peer's event stream counts as gone: a hub sends a keepalive every 15."""
+"""Seconds of silence after which a peer's event stream counts as gone: a hub sends a keepalive every 15 by default."""
 PEER_HEARD: dict[str, float] = {}
 """When each peer last answered anything, its event stream included, by time.monotonic()."""
 SLOW_PEERS: set[str] = set()
@@ -5574,15 +5578,15 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"retry: 1000\n: connected\n\n" + f"data: {json.dumps(code_versions())}\n\n".encode())  # a dropped stream is back within a second
             self.wfile.flush()
-            quiet = 0
+            told = time.monotonic()
             while not self.peer_gone() and not RESTARTING.is_set():
                 try:
-                    self.wfile.write(f"data: {json.dumps(q.get(timeout=1))}\n\n".encode())
+                    self.wfile.write(f"data: {json.dumps(q.get(timeout=min(1, KEEPALIVE)))}\n\n".encode())
                 except queue.Empty:
-                    if (quiet := quiet + 1) < 15:
+                    if time.monotonic() - told < KEEPALIVE:
                         continue
-                    self.wfile.write(b": keepalive\n\n")
-                quiet = 0
+                    self.wfile.write(keepalive())
+                told = time.monotonic()
                 self.wfile.flush()
         except OSError:
             pass
@@ -5716,9 +5720,10 @@ class Handler(BaseHTTPRequestHandler):
             heard(host, asked_at)
             self.wfile.write(b'data: {"type": "reached"}\n\n' + rest)
             self.wfile.flush()
-            last = PEER_HEARD[host]
+            last = told = PEER_HEARD[host]
+            between = rest.endswith(b"\n\n") or not rest  # between two of the peer's events, where one of the relay's fits
             while not RESTARTING.is_set():
-                ready = select.select([peer, self.connection], [], [], 1)[0]
+                ready = select.select([peer, self.connection], [], [], min(1, KEEPALIVE))[0]
                 if self.connection in ready and self.peer_gone():
                     return
                 if peer in ready:
@@ -5727,8 +5732,14 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(got)
                     self.wfile.flush()
                     last = PEER_HEARD[host] = time.monotonic()
+                    between = got.endswith(b"\n\n")
                 elif time.monotonic() - last > SILENT_STREAM:  # a peer gone to sleep behind a forward that holds
                     return
+                # the relay's own keepalive, for a peer whose hub sends one no page hears (an older hub's comment)
+                if between and time.monotonic() - told >= KEEPALIVE:
+                    self.wfile.write(keepalive())
+                    self.wfile.flush()
+                    told = time.monotonic()
         except OSError:
             pass  # the hub tab went
         finally:
@@ -6328,6 +6339,13 @@ def code_versions() -> dict:
     return {"type": "code", "hub": tab, "diffview": diffview.template_version() if diffview else None}
 
 
+def keepalive() -> bytes:
+    """What a quiet event stream is told: an event of its own name, which a page's script hears only by asking for it
+    by name, since EventSource's onmessage hears unnamed events alone; so a page running older code hears nothing of
+    it. It says how often it comes."""
+    return f"event: keepalive\ndata: {json.dumps({'every': KEEPALIVE})}\n\n".encode()
+
+
 PAGES_TOLD = tuple(map(stamp, PAGE_CODE))
 """The pages' code on disk as every stream was last told of it."""
 
@@ -6428,7 +6446,7 @@ def repair(data: dict) -> bool:
 
 
 def main(args: Args) -> None:
-    global STATE, TOKEN, TMUX_SOCKET, CLEAR_WAIT, START_WAIT, RELOADS_UNREAD, URL, TAILNET, HOST, COPIES, PULL
+    global STATE, TOKEN, TMUX_SOCKET, CLEAR_WAIT, START_WAIT, KEEPALIVE, RELOADS_UNREAD, URL, TAILNET, HOST, COPIES, PULL
     if (handed := os.environ.get(LISTENING, "")).isdigit() and args.port is None:
         # a hub from before the socket ran this code on its unit's bare argv, handing over its port alone: keep it
         with socket.socket(fileno=os.dup(int(handed))) as port:
@@ -6454,7 +6472,7 @@ def main(args: Args) -> None:
             sys.exit(f"container-hub: --peer {peer} is no <host>=<socket> of another host")
         PEERS[name] = Path(path).expanduser()
     TMUX_SOCKET = tmux_server(STATE, args.tmux_socket)
-    CLEAR_WAIT, START_WAIT = args.clear_wait, args.start_wait
+    CLEAR_WAIT, START_WAIT, KEEPALIVE = args.clear_wait, args.start_wait, args.keepalive
     STATE.mkdir(parents=True, exist_ok=True)
     TOKEN = load_token()
     (STATE / "seen.json").unlink(missing_ok=True)  # the seen marks an earlier hub kept

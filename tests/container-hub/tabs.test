@@ -4,13 +4,14 @@
 # requires-python = ">=3.12"
 # dependencies = []
 # ///
-"""Many hub tabs in one browser profile on one hub, which relays a peer's: each loads, and each hears both hubs.
+"""Many hub tabs in one browser profile on one hub, which relays a peer's: each loads, each hears both hubs, and each
+recovers from a stream that stalls with its connection open.
 
 pc's hub listens on a loopback port, as a laptop's browser reaches its own, and relays a laptop's hub at its socket.
 Each host runs sessions of its own, each a `sleep` this test starts. A browser opens at most six connections to one
 HTTP/1.1 origin, so the count of established connections at pc's port is the oracle for what the tabs hold open.
 
-Runs in Firefox, then Chromium, then in Firefox again inside a network namespace holding loopback alone, as the laptop is
+Runs in Firefox, then Chromium, a browser with no shared worker played in Firefox for the stall, then in Firefox again inside a network namespace holding loopback alone, as the laptop is
 with no network at all. The browsers are the ones nixpkgs builds for Playwright, through the Playwright of the same
 version (nix builds and names them), since Playwright drives a Firefox only of its own build, and its own version's;
 skips with no nix or no unshare.
@@ -29,6 +30,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -63,7 +65,7 @@ def established(port: int) -> int:
 class Hosts:
     """pc's hub on a port, relaying laptop's at its socket, each on a scratch HOME of its own."""
 
-    def __init__(self, scratch: Path, trellis: Path):
+    def __init__(self, scratch: Path, trellis: Path, keepalive: dict[str, float] | None = None):
         self.scratch, self.port = scratch, free_port()
         self.origin = f"http://127.0.0.1:{self.port}"
         self.sleeps, self.hubs = [], {}
@@ -76,6 +78,8 @@ class Hosts:
             "laptop": ["--socket", str(scratch / "lap.sock"), "--url", "http://laptop.invalid", "--host", "laptop"],
             "pc": ["--socket", str(scratch / "pc.sock"), "--port", str(self.port), "--host", "pc"],
         }
+        for host, every in (keepalive or {}).items():
+            self.args[host] += ["--keepalive", str(every)]
         self.start("laptop")
         self.start("pc")
 
@@ -134,9 +138,9 @@ def every_tab_hears(what: str, tabs, hosts: Hosts, host: str, n: int) -> None:
     settles(what, [True] * len(tabs), lambda: shows(tabs, key), within=20)
 
 
-def opened(context, hosts: Hosts, sid: str):
+def opened(context, origin: str, sid: str):
     tab = context.new_page()
-    tab.goto(f"{hosts.origin}/u/{sid}", wait_until="commit")  # the load event waits on the fonts, which may never come
+    tab.goto(f"{origin}/u/{sid}", wait_until="commit")  # the load event waits on the fonts, which may never come
     tab.wait_for_function(READY, arg=sid, timeout=20000)
     tab.wait_for_function("document.getElementById('status').textContent === 'hub: connected'", timeout=10000)
     tab.evaluate("window.notReloaded = true")
@@ -151,11 +155,11 @@ def many_tabs(browser, scratch: Path, trellis: Path, name: str) -> None:
         sid = hosts.session("pc", 1)
         hosts.session("laptop", 2)
         streams = 2  # what one tab follows: this hub's /events, and the peer's through its relay
-        tabs = [opened(context, hosts, sid)]
+        tabs = [opened(context, hosts.origin, sid)]
         settles(f"{name}: a hub tab holds a connection for each stream it follows", streams, lambda: established(hosts.port))
         try:
             while len(tabs) <= TABS:
-                tabs.append(opened(context, hosts, sid))
+                tabs.append(opened(context, hosts.origin, sid))
         except Exception as e:  # PlaywrightError, whose module this file imports only once it runs under Playwright
             return fail(f"{name}: with {TABS} hub tabs open, one more loads and shows a session's page",
                         f"tab {len(tabs) + 1}: {str(e).splitlines()[0]}")
@@ -169,7 +173,7 @@ def many_tabs(browser, scratch: Path, trellis: Path, name: str) -> None:
             every_tab_hears(f"{name}: the first tab open closed, the {len(tabs)} left hear this host", tabs, hosts, "pc", n)
             every_tab_hears(f"{name}: ...and the peer", tabs, hosts, "laptop", n + 1)
             n += 2
-        tabs += [opened(context, hosts, sid) for _ in range(2)]
+        tabs += [opened(context, hosts.origin, sid) for _ in range(2)]
         tabs.pop(0).close()
         tabs[0].reload()
         tabs[0].wait_for_function(READY, arg=sid, timeout=20000)
@@ -197,6 +201,95 @@ def many_tabs(browser, scratch: Path, trellis: Path, name: str) -> None:
         hosts.close()
 
 
+class Proxy:
+    """A port in front of pc's hub that passes every connection through, until it swallows: from then on, what the hub
+    sends on each connection open at that moment reaches nobody, the connection held open, as a stream stalls behind
+    something between that stops passing its bytes. A connection made after passes through. A request names the hub's
+    address in place of the proxy's, since the hub answers no Host but its own."""
+
+    def __init__(self, to: int):
+        self.to, self.server = to, socket.create_server(("127.0.0.1", 0))
+        self.origin = f"http://127.0.0.1:{self.server.getsockname()[1]}"
+        self.named = (self.origin.removeprefix("http://").encode(), f"127.0.0.1:{to}".encode())
+        self.conns, self.streams_opened = [], 0
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self) -> None:
+        while True:
+            try:
+                client, _ = self.server.accept()
+            except OSError:
+                return  # closed
+            conn = {"client": client, "hub": socket.create_connection(("127.0.0.1", self.to)), "path": None,
+                    "swallowed": False, "open": True}
+            self.conns.append(conn)
+            threading.Thread(target=self.pump, args=(conn, "client", "hub"), daemon=True).start()
+            threading.Thread(target=self.pump, args=(conn, "hub", "client"), daemon=True).start()
+
+    def pump(self, conn: dict, src: str, dst: str) -> None:
+        try:
+            while data := conn[src].recv(65536):
+                if src == "client" and conn["path"] is None:
+                    conn["path"] = data.split(b" ", 2)[1].decode()
+                    self.streams_opened += conn["path"].endswith("/events")
+                if src == "client":
+                    data = data.replace(*self.named)
+                if not (src == "hub" and conn["swallowed"]):
+                    conn[dst].sendall(data)
+        except OSError:
+            pass
+        finally:
+            conn["open"] = False
+            for end in ("client", "hub"):
+                try:
+                    conn[end].shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def swallow(self) -> None:
+        for conn in self.conns:
+            conn["swallowed"] = conn["swallowed"] or conn["open"]
+
+    def live_streams(self) -> int:
+        """The event streams open through it whose bytes it passes."""
+        return sum(c["open"] and not c["swallowed"] and (c["path"] or "").endswith("/events") for c in self.conns)
+
+    def close(self) -> None:
+        self.server.close()
+        for conn in self.conns:
+            for end in ("client", "hub"):
+                conn[end].close()
+
+
+def stalled(browser, scratch: Path, trellis: Path, name: str, shared: bool = True) -> None:
+    """hub-tabs-share-one-set-of-streams: a stream that stalls with its connection open is opened again, and every tab
+    following it reads what it missed, with no reload. pc's hub tells a quiet stream a keepalive every second; the
+    laptop's sends none in the test's time, as an older hub's comment keepalive is none a page hears. Without `shared`,
+    the browser has no shared worker, and each tab a worker of its own."""
+    hosts = Hosts(scratch / name, trellis, keepalive={"pc": 1, "laptop": 3600})
+    proxy = Proxy(hosts.port)
+    context = browser.new_context()
+    if not shared:
+        context.add_init_script("delete window.SharedWorker")
+    try:
+        sid = hosts.session("pc", 1)
+        tabs = [opened(context, proxy.origin, sid) for _ in range(3 if shared else 2)]  # three alone hold all six connections
+        streams = 2 * (1 if shared else len(tabs))
+        settles(f"{name}: the tabs follow their streams through the proxy", streams, proxy.live_streams)
+        opens = proxy.streams_opened
+        time.sleep(5)  # past the worker's margin of three keepalives: what must not happen can only be waited out
+        check(f"{name}: a quiet stream is not opened again, the peer's, whose hub sends no keepalive, included", opens, proxy.streams_opened)
+        proxy.swallow()
+        every_tab_hears(f"{name}: a stream stalled with its connection open, every tab catches up with this host", tabs, hosts, "pc", 2)
+        every_tab_hears(f"{name}: ...and the peer", tabs, hosts, "laptop", 3)
+        settles(f"{name}: ...on streams opened again, the peer's included", streams, proxy.live_streams)
+        check(f"{name}: ...with no reload", [True] * len(tabs), [t.evaluate("window.notReloaded === true") for t in tabs])
+    finally:
+        context.close()
+        proxy.close()
+        hosts.close()
+
+
 def offline(browser, scratch: Path, trellis: Path) -> None:
     """With nothing but loopback, and every request that leaves the laptop taken and never answered, as on a network
     that drops them: the hubs start and a tab loads, shows a session's page and follows it."""
@@ -207,7 +300,7 @@ def offline(browser, scratch: Path, trellis: Path) -> None:
         sid = hosts.session("pc", 1)
         start = time.monotonic()
         try:
-            tab = opened(context, hosts, sid)
+            tab = opened(context, hosts.origin, sid)
             check("offline: a hub tab loads and shows a session's page within 10 s", True, time.monotonic() - start < 10)
         except Exception as e:
             return fail("offline: a hub tab loads and shows a session's page", str(e).splitlines()[0])
@@ -248,6 +341,9 @@ def main() -> None:
                 browser = kind.launch()
                 try:
                     many_tabs(browser, scratch, trellis, name)
+                    stalled(browser, scratch, trellis, f"{name}-stall")
+                    if name == "firefox":
+                        stalled(browser, scratch, trellis, "firefox-own-worker", shared=False)
                 finally:
                     browser.close()
         sys.stdout.flush()  # before what the run in the namespace prints
