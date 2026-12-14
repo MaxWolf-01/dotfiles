@@ -9,6 +9,13 @@
     config.lib.file.mkOutOfStoreSymlink
       "${config.home.homeDirectory}/.nix-profile/share/gnome-shell/extensions/tilingshell@ferrarodomenico.com";
 
+  # systemd-oomd relieves memory pressure by killing one whole unit, and killing
+  # the shell ends every other program in the session with it.
+  xdg.configFile."systemd/user/org.gnome.Shell@.service.d/oomd.conf".text = ''
+    [Service]
+    ManagedOOMPreference=omit
+  '';
+
   # The VPN state dot. Wayland loads a changed extension only at the next login.
   xdg.dataFile."gnome-shell/extensions/vpn-dot@maxwolf-01".source = ../../desktop/vpn-dot;
   # The update dot: a reviewed flake lock bump waiting (bin/update-review).
