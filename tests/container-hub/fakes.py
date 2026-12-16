@@ -5,7 +5,7 @@ bin/container-hub reads the wall clock through its `time` module, and a test han
 module reads once, as it loads, so a test moves HOME before it loads one. The rest that main() sets from its flags
 before it serves, the test sets as it needs: `load` sets the state directory, and a test that types into tmux sets
 TMUX_SOCKET and CLEAR_WAIT. A module loaded anew on the same state is the hub restarted, as far as what it keeps on
-disk goes: main()'s own start-up (the old containers moved in, each unit repaired) runs only in a hub process.
+disk goes: main()'s own start-up (each unit's opened pages served again) runs only in a hub process.
 """
 
 import atexit
