@@ -1,20 +1,20 @@
 # DNS
 
-Filtered hosts resolve through Control D's free resolver `freedns.controld.com/p2`
-(`76.76.2.2`), which drops ads, trackers and malware domains. Mullvad ran the one
-before it and [shut it down](https://mullvad.net/en/blog/2026/9/3/shutting-down-our-public-encrypted-dns-servers-and-sponsoring-quad9-instead);
+Filtered hosts resolve through Quad9 (`dns.quad9.net`, `9.9.9.9`), which refuses
+malware and phishing domains; ads are left to the browsers' blockers (uBlock
+Origin in Firefox, Shields in Brave). Mullvad ran the resolver
+before it, which also blocked ads, and [shut it down](https://mullvad.net/en/blog/2026/9/3/shutting-down-our-public-encrypted-dns-servers-and-sponsoring-quad9-instead);
 it stopped answering on 2026-12-14. Two mechanisms deliver it:
 
 | Host | Path |
 | --- | --- |
 | zephylux | local failover chain, `bin/dns-failover-install` |
-| phone | tailnet DNS: tailscaled forwards to Control D over DoH |
+| phone | tailnet DNS: tailscaled forwards to Quad9 over DoH |
 | xmg19 | unfiltered beyond Quad9's malware list: Quad9 over opportunistic DoT, and the LAN router |
 | pc | unfiltered: the LAN router, via dhcpcd + resolvconf |
 | jarvis, yapit-prod | unfiltered: each VPS's own resolver |
 
-Control D publishes several list flavours, one IP each:
-<https://controld.com/free-dns>. The tailnet
+Quad9's services: <https://quad9.net/service/service-addresses-and-features>. The tailnet
 config lives in `secrets/tailscale/dns.json`, pushed with `tailnet dns push`
 (`bin/tailnet`); the failover chain names the same resolver in
 `bin/dns-failover-install`.
@@ -22,9 +22,9 @@ config lives in `secrets/tailscale/dns.json`, pushed with `tailnet dns push`
 ## zephylux: the failover chain
 
 systemd-resolved hands every name to a local dnsproxy front
-(`127.0.0.1:5300`). It asks Control D over DoH through the exit node, and when
-that fails, per query, two others at once: Control D past the tunnel, and
-AdGuard's filtering resolver, a different company. Mechanics and rationale: the
+(`127.0.0.1:5300`). It asks Quad9 over DoH through the exit node, and when that
+fails, per query, two others at once: Quad9 past the tunnel, and Control D's
+malware-blocking resolver, a different company. Mechanics and rationale: the
 comments in `bin/dns-failover-install`.
 
 What follows from the shape:
@@ -32,8 +32,8 @@ What follows from the shape:
 - A dead tunnel costs ~3 s per uncached lookup instead of an outage. The chain
   exists because tailnet DNS died three times in one day of tunnel trouble:
   `agent/tickets/dns-fails-closed-on-flaky-link.md`.
-- A dead provider costs the same ~3 s per uncached lookup, answered by AdGuard.
-- Every failure path still filters ads and trackers.
+- A dead provider costs the same ~3 s per uncached lookup, answered by Control D.
+- Every failure path still blocks malware domains.
 - Queries carry the real source IP only while the tunnel path is failing.
 - `journalctl -u dnsproxy-direct` shows exactly the queries the tunnel path
   failed — it is the tunnel-outage log.
@@ -45,7 +45,7 @@ What follows from the shape:
 
 tailscaled claims all DNS on a device that accepts tailnet DNS: applications
 talk to the local stub, the stub hands everything to `100.100.100.100`, and
-tailscaled forwards to Control D over DoH — the plain IPs in `dns.json` are
+tailscaled forwards to Quad9 over DoH — the plain IPs in `dns.json` are
 upgraded via its table of well-known DoH endpoints
 (`net/dns/publicdns/publicdns.go`). On Android the same config arrives through
 the Tailscale app; nothing is set in the phone's own Private DNS.
@@ -104,7 +104,7 @@ SERVFAIL (unlike NXDOMAIN) makes glibc, musl and Go all fall through to the next
 nameserver.
 
 When DoH is unreachable, tailscaled falls back to plain port 53
-(`net/dns/resolver/forwarder.go`), where Control D still filters.
+(`net/dns/resolver/forwarder.go`), where Quad9 still filters.
 
 ### No global `Domains=~.` beside tailscaled
 
@@ -114,7 +114,7 @@ sends the query "to **all** DNS servers of any links or the globally
 configured DNS servers associated with this best matching routing domain" — a
 global `~.` and `tailscale0`'s `~.` both match, both are queried in parallel,
 and an unfiltered answer can win. Filtering then looks completely broken while
-`dig @100.100.100.100 doubleclick.net` still returns `0.0.0.0`. (zephylux sets a global `~.` deliberately — there tailscaled is
+`dig @100.100.100.100 isitblocked.org` still returns `NXDOMAIN`. (zephylux sets a global `~.` deliberately — there tailscaled is
 out of the DNS path entirely.)
 
 ## Captive portals
@@ -128,10 +128,10 @@ On the phone: toggle Tailscale off in quick settings, log in, toggle it back.
 
 ## Is this domain blocked?
 
-A blocked name resolves to `0.0.0.0`. `dns-blocked` still asks Mullvad and
+Quad9 answers a blocked name with NXDOMAIN, as it does a typo. `dns-blocked` still asks Mullvad and
 answers nothing: `agent/tickets/last-tools-off-mullvad-dns.md`.
 
-To get past a block on zephylux, `dns-filter off [minutes]` asks Control D's
+To get past a block on zephylux, `dns-filter off [minutes]` asks Quad9's
 unfiltered resolver instead for that long, then turns filtering back on by
 itself; `dns-filter on` turns it back on at once.
 
@@ -144,7 +144,7 @@ it waits on that page, alongside the exit-node changes `vpn` recorded.
 ## Verify
 
 ```
-resolvectl query doubleclick.net       # blocked: 0.0.0.0
+resolvectl query isitblocked.org       # blocked: "Name 'isitblocked.org' not found"
 resolvectl query github.com            # resolves
 dig @127.0.0.1 -p 5300 doubleclick.net # zephylux: what the front alone says
 dig @127.0.0.1 -p 5301 github.com      # zephylux: the bypass path alone
