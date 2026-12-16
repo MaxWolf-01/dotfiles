@@ -1324,6 +1324,18 @@ Don't hibernate or suspend until then. The kernel logged: $line"
     Install.WantedBy = [ "default.target" ];
   };
 
+  # GNOME's own low-battery warning says neither that the laptop hibernates
+  # itself at UPower's action level nor when (docs/zephyrus.md, Battery).
+  systemd.user.services.battery-hibernate-warning = {
+    Unit.Description = "Warn at the low battery level when the laptop will hibernate";
+    Service.Environment = "PATH=${pkgs.glib.bin}/bin:${pkgs.libnotify}/bin:/usr/bin:/bin"; # busctl is Ubuntu's
+    Service.ExecStart = "${dotfiles}/bin/battery-hibernate-warning";
+    # Also retries a missing UPower config until `./setup critical_battery` writes it.
+    Service.Restart = "on-failure";
+    Service.RestartSec = 60;
+    Install.WantedBy = [ "default.target" ];
+  };
+
   # --- Tailnet Lock: keep Mullvad exit nodes signed ---
   # A user timer suffices here: zephylux grants max the tailscale operator role,
   # which carries the write access `lock sign` needs. pc has no operator, so its
