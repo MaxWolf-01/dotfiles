@@ -128,8 +128,9 @@ On the phone: toggle Tailscale off in quick settings, log in, toggle it back.
 
 ## Is this domain blocked?
 
-Quad9 answers a blocked name with NXDOMAIN, as it does a typo. `dns-blocked` still asks Mullvad and
-answers nothing: `agent/tickets/last-tools-off-mullvad-dns.md`.
+Quad9 answers a blocked name with NXDOMAIN, as it does a typo, and names no list.
+`dns-blocked <domain>` tells the two apart by asking Quad9's unfiltered resolver
+(`dns10.quad9.net`) as well: a name that exists there is a block.
 
 To get past a block on zephylux, `dns-filter off [minutes]` asks Quad9's
 unfiltered resolver instead for that long, then turns filtering back on by
@@ -140,6 +141,14 @@ something on this machine keeps retrying — read
 `~/Documents/dashboards/dns-vpn.html`. A newly blocked domain notifies nobody;
 it waits on that page, alongside the exit-node changes `vpn` recorded.
 `docs/monitoring.md` covers how that page is built and kept fresh.
+
+## The exit node's delay
+
+Mullvad's resolver was also what `vpn`'s watcher timed its connects against to
+tell a slow exit node, the dot's amber.
+It now connects to `am.i.mullvad.net` (`45.83.223.233:443`), which it already
+pings for loss: the connect past the exit node shows this machine's real IP to
+Mullvad alone, which sees it anyway. `vpn --help` says how the delay is measured.
 
 ## Verify
 
