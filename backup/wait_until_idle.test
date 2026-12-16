@@ -14,6 +14,7 @@ his phone's hotspot, a backup holds until he is back on an unmetered one, and ne
 """
 
 import os
+import queue
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,8 @@ class Gnome:
         self.idletime_asked = 0
         self.watches: list[tuple[str, int, int]] = []  # (who, interval in ms, id)
         self.watched = threading.Event()
+        self.active_watches: list[tuple[str, int]] = []  # (who, id), each fired once on the next input
+        self.active_watched = threading.Event()
         self.conn = open_dbus_connection(address)
         for name in ("org.gnome.Mutter.IdleMonitor", "org.gnome.ScreenSaver"):
             self.conn.send_and_get_reply(message_bus.RequestName(name, 4))
@@ -76,6 +79,11 @@ class Gnome:
                 self.watches.append((msg.header.fields[HeaderFields.sender], msg.body[0], id))
                 self.conn.send(new_method_return(msg, "u", (id,)))
                 self.watched.set()
+            elif member == "AddUserActiveWatch":
+                id = 90 + len(self.active_watches)
+                self.active_watches.append((msg.header.fields[HeaderFields.sender], id))
+                self.conn.send(new_method_return(msg, "u", (id,)))
+                self.active_watched.set()
             else:
                 self.conn.send(new_error(msg, "org.freedesktop.DBus.Error.UnknownMethod"))
 
@@ -83,6 +91,16 @@ class Gnome:
         self.locked = locked
         self.conn.send(new_signal(DBusAddress("/org/gnome/ScreenSaver", interface="org.gnome.ScreenSaver"),
                                   "ActiveChanged", "b", (locked,)))  # fmt: skip
+
+    def use(self) -> None:
+        """Input, after the session went idle: Mutter tells the owner of the watch on the next input."""
+        if not self.active_watched.wait(5):
+            raise TimeoutError("the wait added no watch on the next input")
+        who, id = self.active_watches[-1]
+        signal = new_signal(DBusAddress("/org/gnome/Mutter/IdleMonitor/Core", interface="org.gnome.Mutter.IdleMonitor"),
+                            "WatchFired", "u", (id,))  # fmt: skip
+        signal.header.fields[HeaderFields.destination] = who
+        self.conn.send(signal)
 
     def fire(self, id: int | None = None) -> None:
         """Mutter tells the watch's owner alone that its idle time is up."""
@@ -150,17 +168,31 @@ class Wait:
         while (line := self.proc.stderr.readline()) and not line.startswith("waiting:"):
             pass
         self.started = time.monotonic()
+        self.said: queue.Queue[str] = queue.Queue()
+        self.err = ""
+        self.reader = threading.Thread(target=lambda: [self.said.put(line) for line in self.proc.stderr], daemon=True)
+        self.reader.start()
 
-    def says(self, line: str) -> None:
+    def says(self, line: str, within: float = 10) -> None:
         """Until it says a line that starts so, as it does once it has taken in a suspend, a wake, a change of
-        connection or the start of a hold."""
-        while (said := self.proc.stderr.readline()) and not said.startswith(line):
-            pass
+        connection or the start of a hold; a wait that never says it is stopped."""
+        end = time.monotonic() + within
+        try:
+            while not (said := self.said.get(timeout=max(end - time.monotonic(), 0))).startswith(line):
+                self.err += said
+        except queue.Empty:
+            self.proc.kill()
+            raise TimeoutError(f"the wait never said {line!r}") from None
+        self.err += said
 
     def released(self) -> tuple[str, str]:
         """What ended the wait, and when: before the deadline, at it, or late."""
-        out, self.err = self.proc.communicate(timeout=30)
+        self.proc.wait(timeout=30)
         took = time.monotonic() - self.started
+        out = self.proc.stdout.read()
+        self.reader.join()
+        while not self.said.empty():
+            self.err += self.said.get()
         return out.strip(), "before" if took < DEADLINE else "at the deadline" if took < DEADLINE + 1 else "late"
 
 
@@ -244,6 +276,7 @@ def metered_cases(session: str, system: str) -> None:
 
     def start(*flags: str) -> Wait:
         gnome.watched.clear()
+        gnome.active_watched.clear()
         return Wait(session, system, *flags)
 
     hold = ("--deadline", "600", "--metered-limit", "600")
@@ -287,8 +320,34 @@ def metered_cases(session: str, system: str) -> None:
     gnome.fire()
     check("the hold ends at its limit, on a metered connection still", ("metered-limit", "at the deadline"),
           wait.released())  # fmt: skip
-    check("...and says when it began and what released the session",
-          True, any(line.startswith("held since 20") and "released by idle" in line for line in wait.err.splitlines()))
+    check("...and says when it began and what released the session", ["released by idle, on a metered connection"],
+          [line.split(": ", 1)[1] for line in wait.err.splitlines() if line.startswith("held since 20")])  # fmt: skip
+
+    wait = start("--deadline", str(DEADLINE), "--metered-limit", "1")
+    check("the hold's limit counts from the start of the wait, not of the hold", held, wait.released())
+
+    wait = start(*hold)
+    gnome.fire()
+    wait.says("held since")
+    gnome.use()
+    wait.says("active")
+    nm.set(2)
+    wait.says("unmetered")
+    gnome.lock()
+    check("a session used again during the hold has to go idle or lock again once it ends", ("locked", "before"),
+          wait.released())  # fmt: skip
+
+    nm.metered = 1
+    wait = start(*hold)
+    gnome.lock()
+    wait.says("held since")
+    gnome.lock(False)
+    wait.says("active")
+    nm.set(2)
+    wait.says("unmetered")
+    gnome.fire()
+    check("...and so does a session unlocked during the hold", ("idle", "before"), wait.released())
+    nm.metered = 1
 
     wait = start(*hold)
     gnome.fire()
@@ -308,6 +367,15 @@ def metered_cases(session: str, system: str) -> None:
     wait.says("held since")
     nm.conn.close()
     check("NetworkManager stopping ends the hold", ("unmetered", "before"), wait.released())
+
+    wait = start(*hold)
+    nm = NetworkManager(system, metered=1)
+    wait.says("metered")
+    gnome.fire()
+    wait.says("held since")
+    nm.set(2)
+    check("NetworkManager starting during the wait holds it", ("unmetered", "before"), wait.released())
+    nm.conn.close()
     gnome.conn.close()
     logind.conn.close()
 

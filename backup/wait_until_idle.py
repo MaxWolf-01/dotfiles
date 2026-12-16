@@ -18,8 +18,9 @@ desktop to wait for, and it returns at once.
 
 While NetworkManager calls the connection metered (yes or guess-yes), a wait the session has released holds on,
 until the connection is no longer metered or --metered-limit seconds, suspended time included, have passed since the
-wait began. It learns of a change from NetworkManager's PropertiesChanged; with no NetworkManager on the system bus,
-nothing holds.
+wait began. A session used again or suspended during the hold has to go idle or lock again before the wait ends. It
+learns of a change from NetworkManager's PropertiesChanged and from Mutter's watch on the next input; with no
+NetworkManager on the system bus, nothing holds.
 
 It prints one line, what ended the wait: idle, locked, deadline or no-session, or, where a metered connection held it,
 unmetered or metered-limit. It exits 0 whichever it was.
@@ -80,8 +81,8 @@ def main(args: Args) -> None:
 
 
 def wait(events: "queue.Queue[str]", awake: float, latest: float, metered_limit: float) -> Release:
-    """What ends the wait, given the session's and the network's events: idle, locked, sleeping, awake, no-session,
-    metered and unmetered."""
+    """What ends the wait, given the session's and the network's events: idle, locked, active, sleeping, awake,
+    no-session, metered and unmetered."""
     # queue.get times out on the monotonic clock, which stands still while the machine is suspended; time.time()
     # does not, and the wake's own event is what reads it again after one.
     end, end_wall = time.monotonic() + awake, time.time() + latest
@@ -112,10 +113,11 @@ def wait(events: "queue.Queue[str]", awake: float, latest: float, metered_limit:
         if event in ("sleeping", "awake"):
             sleeping = event == "sleeping"
             print(event, file=sys.stderr, flush=True)
-            # An idle or a lock from before a suspend says nothing of the session after it.
-            if sleeping and released in ("idle", "locked"):
-                released = None
-        elif event in ("metered", "unmetered"):
+        # A session used again, or suspended, is no longer the idle or locked one that released the wait.
+        if event in ("active", "sleeping") and released in ("idle", "locked"):
+            print(f"{event}: no longer released by {released}", file=sys.stderr, flush=True)
+            released = None
+        if event in ("metered", "unmetered"):
             if metered != (event == "metered"):
                 print(event, file=sys.stderr, flush=True)
                 last = "unmetered" if metered else last
@@ -126,14 +128,14 @@ def wait(events: "queue.Queue[str]", awake: float, latest: float, metered_limit:
 
 def listen(target, events: "queue.Queue[str]", ready: threading.Event) -> None:
     """A session bus that cannot be reached, or fails during the wait, ends it: a backup is never held by a wait
-    that cannot see the session. Without the system bus, a suspend's own lock counts as a lock, and no metered
-    connection holds the wait."""
+    that cannot see the session. Without the system bus, a suspend's own lock counts as a lock."""
     try:
         target(events, ready)
     except Exception as e:
         bus = "session" if isinstance(target, functools.partial) else "system"
         print(f"{bus} bus: {e!r}", file=sys.stderr, flush=True)
-        events.put("no-session" if bus == "session" else "unmetered")
+        if bus == "session":
+            events.put("no-session")
         ready.set()
 
 
@@ -149,14 +151,19 @@ def session(events: "queue.Queue[str]", ready: threading.Event, idle: float) -> 
     ]
     subscribed = [replies.call(message_bus.AddMatch(rule)) for rule in rules]
     watch: list[int] = []  # the idle watch's id, once Mutter has given one
+    active: list[int] = []  # the watch on the next input, set once the session has gone idle
+
+    def went_idle() -> None:
+        events.put("idle")
+        replies.call(new_method_call(IDLE_MONITOR, "AddUserActiveWatch"), functools.partial(watching, into=active))
 
     def idle_now(reply) -> None:
         if reply.header.message_type == MessageType.method_return and reply.body[0] >= idle * 1000:
-            events.put("idle")
+            went_idle()
 
-    def watching(reply) -> None:
+    def watching(reply, into: list[int] = watch) -> None:
         if reply.header.message_type == MessageType.method_return:
-            watch.append(reply.body[0])
+            into.append(reply.body[0])
 
     def ask_mutter() -> None:
         replies.call(new_method_call(IDLE_MONITOR, "GetIdletime"), idle_now)
@@ -170,12 +177,16 @@ def session(events: "queue.Queue[str]", ready: threading.Event, idle: float) -> 
                 ready.set()
             continue
         member = msg.header.fields.get(HeaderFields.member)
-        if member == "ActiveChanged" and msg.body[0]:
-            events.put("locked")
+        if member == "ActiveChanged":
+            events.put("locked" if msg.body[0] else "active")
         elif member == "WatchFired" and msg.body[0] in watch:
-            events.put("idle")
+            went_idle()
+        elif member == "WatchFired" and msg.body[0] in active:  # Mutter drops this watch once it fires
+            active.remove(msg.body[0])
+            events.put("active")
         elif member == "NameOwnerChanged" and msg.body[2]:
             watch.clear()
+            active.clear()
             ask_mutter()
 
 
