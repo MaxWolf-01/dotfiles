@@ -127,6 +127,13 @@ let
   ]);
 
   sshAuthSock = "/run/user/1000/ssh-agent";
+
+  # A running backup holds off GNOME's idle suspend (sleep-inactive-*-timeout in
+  # gnome.nix), which would otherwise cut it off half an hour into an idle
+  # session, the very time backup-wait-idle starts it. Closing the lid still
+  # suspends: logind's LidSwitchIgnoreInhibited is on by default. The host's own
+  # systemd-inhibit, since this module only runs on the laptop, which is Ubuntu.
+  inhibitSleep = who: "/usr/bin/systemd-inhibit --what=sleep:idle --mode=block --who=${who} --why=backup";
 in
 {
   # TimeoutStartSec on the restic services: Type=oneshot disables the start
@@ -141,14 +148,14 @@ in
     Unit = {
       Description = "Restic backup to rsync.net (working data)";
       X-SwitchMethod = "keep-old";
-      After = [ "network-online.target" "ssh-agent.service" ];
-      Wants = [ "network-online.target" "ssh-agent.service" ];
+      After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
     Service = {
       Type = "oneshot";
       TimeoutStartSec = "2h";
       Environment = [ "PATH=${backupPath}" "SSH_AUTH_SOCK=${sshAuthSock}" ];
-      ExecStart = "${dotfiles}/backup/restic_backup.sh ${secrets}/backup/restic/working/rsyncnet.conf";
+      ExecStart = "${inhibitSleep "working-rsyncnet"} ${dotfiles}/backup/restic_backup.sh ${secrets}/backup/restic/working/rsyncnet.conf";
     };
   };
 
@@ -166,14 +173,14 @@ in
     Unit = {
       Description = "Restic backup to PC (working data)";
       X-SwitchMethod = "keep-old";
-      After = [ "network-online.target" "ssh-agent.service" ];
-      Wants = [ "network-online.target" "ssh-agent.service" ];
+      After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
     Service = {
       Type = "oneshot";
       TimeoutStartSec = "2h";
       Environment = [ "PATH=${backupPath}" "SSH_AUTH_SOCK=${sshAuthSock}" ];
-      ExecStart = "${dotfiles}/backup/restic_backup.sh ${secrets}/backup/restic/working/pc.conf";
+      ExecStart = "${inhibitSleep "working-pc"} ${dotfiles}/backup/restic_backup.sh ${secrets}/backup/restic/working/pc.conf";
     };
   };
 
@@ -191,14 +198,14 @@ in
     Unit = {
       Description = "Restic backup to xmg19 (working data)";
       X-SwitchMethod = "keep-old";
-      After = [ "network-online.target" "ssh-agent.service" ];
-      Wants = [ "network-online.target" "ssh-agent.service" ];
+      After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
     Service = {
       Type = "oneshot";
       TimeoutStartSec = "2h";
       Environment = [ "PATH=${backupPath}" "SSH_AUTH_SOCK=${sshAuthSock}" ];
-      ExecStart = "${dotfiles}/backup/restic_backup.sh ${secrets}/backup/restic/working/xmg19.conf";
+      ExecStart = "${inhibitSleep "working-xmg19"} ${dotfiles}/backup/restic_backup.sh ${secrets}/backup/restic/working/xmg19.conf";
     };
   };
 
@@ -212,14 +219,38 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
+  # Every backup above and below waits on this, which returns once max has left
+  # the laptop alone (backup/wait_until_idle.py --help says what that is). The
+  # backups share the one wait a timer starts, as a start job joins a unit
+  # already starting; Wants rather than Requires, so a wait that fails lets
+  # them go ahead.
+  #
+  # Ten idle minutes: well inside GNOME's 30 on battery, after which it
+  # suspends and nothing would start. Four awake hours or a day at most, which
+  # keeps a daily backup inside every overdue bound (three days and up);
+  # TimeoutStartSec is the backstop on a wait that never returns. keep-old as
+  # on the backups, so a switch never waits on it.
+  systemd.user.services.backup-wait-idle = {
+    Unit = {
+      Description = "Wait until the laptop is idle, for the backups";
+      X-SwitchMethod = "keep-old";
+    };
+    Service = {
+      Type = "oneshot";
+      TimeoutStartSec = "5h";
+      Environment = [ "PATH=${uvScriptPath}" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus" ];
+      ExecStart = "${dotfiles}/backup/wait_until_idle.py --idle 600 --deadline 14400 --latest 86400";
+    };
+  };
+
   # --- Jarvis VPS workspace → rsync.net (via SSHFS) ---
 
   systemd.user.services.jarvis-rsyncnet = {
     Unit = {
       Description = "Restic backup to rsync.net (jarvis workspace via SSHFS)";
       X-SwitchMethod = "keep-old";
-      After = [ "network-online.target" "ssh-agent.service" ];
-      Wants = [ "network-online.target" "ssh-agent.service" ];
+      After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
     Service = {
       Type = "oneshot";
@@ -228,7 +259,7 @@ in
         "PATH=${backupPath}:${lib.makeBinPath [ pkgs.sshfs ]}:/usr/bin"
         "SSH_AUTH_SOCK=${sshAuthSock}"
       ];
-      ExecStart = "${dotfiles}/backup/sshfs_backup.sh ${secrets}/backup/restic/jarvis/rsyncnet.conf";
+      ExecStart = "${inhibitSleep "jarvis-rsyncnet"} ${dotfiles}/backup/sshfs_backup.sh ${secrets}/backup/restic/jarvis/rsyncnet.conf";
     };
   };
 
@@ -251,8 +282,8 @@ in
     Unit = {
       Description = "Restic backup to PC (jarvis workspace via SSHFS)";
       X-SwitchMethod = "keep-old";
-      After = [ "network-online.target" "ssh-agent.service" ];
-      Wants = [ "network-online.target" "ssh-agent.service" ];
+      After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
     Service = {
       Type = "oneshot";
@@ -261,7 +292,7 @@ in
         "PATH=${backupPath}:${lib.makeBinPath [ pkgs.sshfs ]}:/usr/bin"
         "SSH_AUTH_SOCK=${sshAuthSock}"
       ];
-      ExecStart = "${dotfiles}/backup/sshfs_backup.sh ${secrets}/backup/restic/jarvis/pc.conf";
+      ExecStart = "${inhibitSleep "jarvis-pc"} ${dotfiles}/backup/sshfs_backup.sh ${secrets}/backup/restic/jarvis/pc.conf";
     };
   };
 
@@ -281,8 +312,8 @@ in
     Unit = {
       Description = "Restic backup to rsync.net (yapit prod via SSHFS)";
       X-SwitchMethod = "keep-old";
-      After = [ "network-online.target" "ssh-agent.service" ];
-      Wants = [ "network-online.target" "ssh-agent.service" ];
+      After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
     Service = {
       Type = "oneshot";
@@ -291,7 +322,7 @@ in
         "PATH=${backupPath}:${lib.makeBinPath [ pkgs.sshfs ]}:/usr/bin"
         "SSH_AUTH_SOCK=${sshAuthSock}"
       ];
-      ExecStart = "${dotfiles}/backup/sshfs_backup.sh ${secrets}/backup/restic/yapit/rsyncnet.conf";
+      ExecStart = "${inhibitSleep "yapit-rsyncnet"} ${dotfiles}/backup/sshfs_backup.sh ${secrets}/backup/restic/yapit/rsyncnet.conf";
     };
   };
 
