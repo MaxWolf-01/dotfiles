@@ -7,7 +7,7 @@ if [ "${1:-}" = registry ]; then
     home=$2 pane=$3 session=$4 status=$5
     pid=$(tmux display-message -p -t "$pane" '#{pane_pid}')
     mkdir -p "$home/.claude/sessions"
-    printf '{"pid":%s,"sessionId":"%s","tmux":"t:@0.%s","status":"%s","entrypoint":"cli","kind":"interactive"}\n' \
+    printf '{"pid":%s,"sessionId":"%s","tmux":"t:@0.%s","status":"%s","entrypoint":"cli"}\n' \
         "$pid" "$session" "$pane" "$status" > "$home/.claude/sessions/$pid.json.new"
     mv "$home/.claude/sessions/$pid.json.new" "$home/.claude/sessions/$pid.json"
     exit
