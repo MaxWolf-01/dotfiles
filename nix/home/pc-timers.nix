@@ -32,6 +32,28 @@ let
 
   # ssh-agent socket (managed by services.ssh-agent in common.nix)
   sshAuthSock = "/run/user/1000/ssh-agent";
+
+  # Reads a subset of a working repository's data back (backup/restic_check.sh).
+  # No timer: the laptop's backup into the repository starts it over ssh once
+  # it is done with the repository, so the two never hold its lock at once.
+  workingCheck = target: {
+    Unit = {
+      Description = "Read back a sample of the ${target} working repository's data (restic check)";
+      X-SwitchMethod = "keep-old";
+      After = [ "network-online.target" "ssh-agent.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" ];
+    };
+    Service = {
+      Type = "oneshot";
+      # Bounded for the reason timers.nix gives above its restic services.
+      TimeoutStartSec = "2h";
+      Environment = [
+        "PATH=${backupPath}"
+        "SSH_AUTH_SOCK=${sshAuthSock}"
+      ];
+      ExecStart = "${dotfiles}/backup/restic_check.sh ${secrets}/backup/restic/working/${target}.conf";
+    };
+  };
 in
 {
   # --- YouTube download: moved to nix/nixos/pc/youtube-download.nix (system-level, sandboxed) ---
@@ -314,6 +336,11 @@ in
     };
     Install.WantedBy = [ "timers.target" ];
   };
+
+  # --- working: the data read back, on pc's disk and over the home network ---
+
+  systemd.user.services.working-pc-check = workingCheck "pc";
+  systemd.user.services.working-xmg19-check = workingCheck "xmg19";
 
   # --- Catch-up handle ---
   # "The backups can run now." secrets/zshrc starts it on login, when the age key

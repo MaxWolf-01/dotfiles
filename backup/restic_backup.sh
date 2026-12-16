@@ -25,6 +25,7 @@ set -uo pipefail
 #                 gone after it is a failure. Read from the environment as well as the config,
 #                 so a caller that owns the mount can pass it (backup/sshfs_backup.sh)
 # backup_opts - (optional) Extra flags for `restic backup`, word-split (e.g. "--ignore-inode")
+# read_back_host - (optional) ssh host whose <unit>-check this run starts once it is done
 
 # Reached relative to this script, not through PATH: the systemd units pin
 # their own PATH and none of them carries ~/bin.
@@ -402,6 +403,24 @@ ${stats_error:-nothing}" >&2
         fi
     fi
 
+    # Where the conf names a host that reads this repository's data back
+    # (read_back_host), start that host's <unit>-check (backup/restic_check.sh)
+    # now, once every restic command here has let go of the lock: restic check
+    # locks the repository exclusively. A host that cannot be reached costs that
+    # day's read-back and nothing more; the watchdog bounds how long the check
+    # unit may go without a pass.
+    read_back=""
+    if [ -n "${read_back_host:-}" ]; then
+        read_back_unit="$config_name-check"
+        if read_back_error=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$read_back_host" \
+                systemctl --user start --no-block "$read_back_unit" 2>&1); then
+            read_back="started $read_back_unit on $read_back_host"
+        else
+            read_back="could not start $read_back_unit on $read_back_host: $(tail -1 <<<"$read_back_error")"
+        fi
+        echo "Read-back: $read_back"
+    fi
+
     # Unreadable files are reported as JSON error lines, but other exit-3 causes
     # (a missing source dir) only show up as plain stderr — so this count can be
     # zero while the run still had warnings. Whoever reads `warnings` has to be
@@ -435,8 +454,10 @@ ${stats_error:-nothing}" >&2
         --argjson warnings "$warn_count" \
         --arg warning_log "$warning_log" \
         --arg check_log "$check_log" \
+        --arg read_back "$read_back" \
         '$ARGS.named
          | if .warning_log == "" then del(.warning_log) else . end
+         | if .read_back == "" then del(.read_back) else . end
          | if .check_log == "" then del(.check_log) else . end
          | if .check == "interrupted" then del(.check, .check_scope) else del(.check_interrupted) end
          | if .repo_size == null then del(.repo_size, .repo_snapshots) else . end
