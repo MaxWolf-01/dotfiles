@@ -1330,6 +1330,9 @@ Don't hibernate or suspend until then. The kernel logged: $line"
     Unit.Description = "Warn at the low battery level when the laptop will hibernate";
     Service.Environment = "PATH=${pkgs.glib.bin}/bin:${pkgs.libnotify}/bin:/usr/bin:/bin"; # busctl is Ubuntu's
     Service.ExecStart = "${dotfiles}/bin/battery-hibernate-warning";
+    # Also retries a missing UPower config until `./setup critical_battery` writes it.
+    Service.Restart = "on-failure";
+    Service.RestartSec = 60;
     Install.WantedBy = [ "default.target" ];
   };
 
