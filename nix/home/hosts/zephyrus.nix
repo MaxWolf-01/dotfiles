@@ -15,6 +15,13 @@
   # ../../../agent/tickets/hdmi-hotplug-crashes-gnome-shell.md
   home.sessionVariables.MUTTER_DEBUG_MULTI_GPU_FORCE_COPY_MODE = "primary-gpu-cpu";
 
+  # GTK 4's default Vulkan renderer stops drawing a long-lived window after the
+  # monitors change: the window goes fully transparent, only its outline left,
+  # its journal ending on VK_SUBOPTIMAL_KHR (gnome-text-editor, GTK 4.22,
+  # 2026-11-30). The GL renderer has no such swapchain to lose. A systemd user
+  # variable, so it reaches apps GNOME and D-Bus start, not only shells.
+  systemd.user.sessionVariables.GSK_RENDERER = "gl";
+
   claudeToken.mode = "switch";
 
   # This machine's capability record, read by a worker running locally and by
