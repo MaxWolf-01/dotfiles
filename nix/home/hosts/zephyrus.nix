@@ -61,6 +61,7 @@
     ../gnome.nix
     ../greyline.nix
     ../helferline-mirror.nix
+    ../metered-wifi.nix
     ../proc-load.nix
     ../proton-mail.nix
     ../sudo-touch.nix
