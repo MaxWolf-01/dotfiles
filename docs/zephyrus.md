@@ -43,6 +43,13 @@ goes black at once and the journal just stops. That happened three times
 between 2026-09-20 and 2026-09-26, each time during a CUDA job. GPU compute
 belongs on pc or a pod.
 
+## Battery
+
+On battery the laptop hibernates itself at 8 % (`./setup critical_battery`).
+A hibernate here has taken up to about 4.5 minutes: freeing RAM into swap alone took 166 s and 218 s on 2026-12-15, and then the image is written.
+At about 25 W, 5 % of the worn 63 Wh battery left a minute or two to spare, and less where the gauge reads high near empty.
+At 15 % `battery-hibernate-warning` says that it will, and about how many minutes away that is at the current draw.
+
 ## A reset with nothing in the journal
 
 When the journal just stops and the laptop boots again by itself, the last rows of `~/.local/state/host-recorder/<day>.csv` tell the ordinary causes apart: `ac` 0 with `bat_pct` near 0 is a flat battery, a hot `pkg_c` is heat.

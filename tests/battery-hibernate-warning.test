@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# tier: fast
+# Drive bin/battery-hibernate-warning against a stubbed UPower. Run it directly; no framework.
+#
+# The decisions under test: the warning fires only when UPower's warning level changes to low, once per change,
+# and says the action percentage and the minutes left to it, rounded down, from the current draw.
+
+set -uo pipefail
+
+warning="$(cd "$(dirname "${BASH_SOURCE[0]}")/../bin" && pwd)/battery-hibernate-warning"
+stub=$(mktemp -d)
+trap 'rm -rf "$stub"' EXIT
+export PATH="$stub:$PATH" STUB_DIR=$stub
+
+. "$(dirname "${BASH_SOURCE[0]}")/check.sh"
+
+# The stubs stand in for UPower: gdbus plays its property-change signals from a file and ends; busctl answers a
+# property from a file of `Name type value` lines. notify-send records what it was asked to show.
+cat > "$stub/gdbus" <<'EOF'
+#!/usr/bin/env bash
+cat "$STUB_DIR/signals"
+EOF
+cat > "$stub/busctl" <<'EOF'
+#!/usr/bin/env bash
+awk -v p="${@: -1}" '$1 == p { print $2, $3 }' "$STUB_DIR/properties"
+EOF
+cat > "$stub/notify-send" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "${@: -2}" >> "$STUB_DIR/shown"
+EOF
+chmod +x "$stub/gdbus" "$stub/busctl" "$stub/notify-send"
+
+printf '[UPower]\nPercentageLow=15\nPercentageCritical=10\nPercentageAction=8\nCriticalPowerAction=Hibernate\n' > "$stub/upower.conf"
+export BATTERY_HIBERNATE_WARNING_CONF=$stub/upower.conf
+
+device=/org/freedesktop/UPower/devices/DisplayDevice
+signal() { # <properties, as gdbus prints them>
+    echo "$device: org.freedesktop.DBus.Properties.PropertiesChanged ('org.freedesktop.UPower.Device', {$1}, @as [])"
+}
+battery() { # <percentage> <energy full, Wh> <draw, W>
+    printf 'Percentage d %s\nEnergyFull d %s\nEnergyRate d %s\n' "$@" > "$stub/properties"
+}
+run() {
+    rm -f "$stub/shown"
+    "$warning" > /dev/null 2>&1
+    cat "$stub/shown" 2>/dev/null
+}
+
+# --- the fall to the low level: one warning, minutes rounded down
+# 7 % of 54 Wh at 21 W is 10.8 min.
+
+battery 15.0 54.0 21.0
+{
+    signal "'Percentage': <15.0>, 'UpdateTime': <uint64 1797000000>"
+    signal "'Percentage': <15.0>, 'WarningLevel': <uint32 3>"
+    signal "'Percentage': <14.0>, 'UpdateTime': <uint64 1797000060>"
+} > "$stub/signals"
+check "falling to the low level warns once, with the action percentage and minutes rounded down" \
+    "Hibernating at 8 % in about 10 min
+The battery is at 15 % and draws 21 W. Plug in before then to keep the laptop awake." "$(run)"
+
+# --- the levels that are not low stay silent
+
+{
+    signal "'WarningLevel': <uint32 4>"
+    signal "'WarningLevel': <uint32 5>"
+    signal "'WarningLevel': <uint32 1>"
+    signal "'Percentage': <15.0>"
+} > "$stub/signals"
+check "critical, action, none and a change that is not a level warn nothing" "" "$(run)"
+
+# --- unplugged and plugged in again above 8 %: every fall to low is a warning of its own
+
+battery 14.6 63.0 25.0
+{
+    signal "'WarningLevel': <uint32 3>"
+    signal "'WarningLevel': <uint32 1>"
+    signal "'WarningLevel': <uint32 3>"
+} > "$stub/signals"
+check "each fall to the low level warns" 2 "$(run | grep -c '^Hibernating')"
+
+# --- no draw measured yet: the warning without minutes
+
+battery 15.0 54.0 0.0
+signal "'WarningLevel': <uint32 3>" > "$stub/signals"
+check "with no draw measured, the warning names no minutes" \
+    "Hibernating at 8 %
+The battery is at 15 %. Plug in before then to keep the laptop awake." "$(run)"
+
+# --- no action percentage configured: a failure that says where it looked
+
+rm "$stub/upower.conf"
+out=$("$warning" 2>&1)
+check "a missing UPower config fails" 1 "$?"
+check "and names the file and the fix" 1 "$(grep -c "$stub/upower.conf.*setup critical_battery" <<<"$out")"
+
+finish
