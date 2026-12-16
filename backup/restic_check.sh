@@ -64,12 +64,27 @@ if [ -z "${SOPS_AGE_KEY_FILE:-}" ]; then
 fi
 [ -f "$SOPS_AGE_KEY_FILE" ] || skip_out "age key not decrypted at $SOPS_AGE_KEY_FILE"
 
-# The agent is empty from every boot until the passphrase is typed, which
-# restic would report as a rejected key: the same skip restic_backup.sh makes.
+# The agent is empty from every boot until the passphrase is typed, and
+# restic would report that as a rejected key. The same gate as
+# restic_backup.sh's, for the reasons it gives there: wait a few seconds for
+# the socket, skip on an empty agent, fail on none.
 if [[ "$repo" == sftp:* ]]; then
-    agent_state=0
-    ssh-add -l >/dev/null 2>&1 || agent_state=$?
+    agent_deadline=$(( $(date +%s) + 5 ))
+    while :; do
+        agent_state=0
+        ssh-add -l >/dev/null 2>&1 || agent_state=$?
+        [ "$agent_state" -eq 2 ] || break
+        [ "$(date +%s)" -lt "$agent_deadline" ] || break
+        sleep 0.5
+    done
     [ "$agent_state" -ne 1 ] || skip_out "ssh agent holds no key"
+    [ "$agent_state" -ne 2 ] || fail_out "no ssh agent at ${SSH_AUTH_SOCK:-<unset>}" \
+        "No ssh agent answered, so $repo cannot be reached.
+
+SSH_AUTH_SOCK: ${SSH_AUTH_SOCK:-<unset>}
+
+ssh-agent.service should be running and its socket should be the path above.
+Check: systemctl --user status ssh-agent.service"
 fi
 
 scope="$read_back_data of data"
@@ -88,9 +103,16 @@ stats=$(jq -n --arg check_scope "$scope" --argjson duration_s "$(( $(date +%s) -
 
 [ "$rc" -ne 0 ] || { log_run ok --stats "$(jq '. + {check: "passed"}' <<<"$stats")"; exit 0; }
 
-# restic 0.19.1 exits 11 when it could not lock the repository: a backup into
-# it started meanwhile, and the next backup starts this check again.
+# restic 0.19.1's exit codes for a check that never reached the data: 10 no
+# repository, 11 locked (a backup into it started meanwhile, and the next backup
+# starts this check again), 12 a wrong password.
 [ "$rc" -ne 11 ] || skip_out "repository locked by another run"
+[ "$rc" -ne 10 ] || fail_out "no repository at $repo" "$unit: restic found no repository at $repo, so nothing was checked.
+
+$(tail -n 20 "$check_output")"
+[ "$rc" -ne 12 ] || fail_out "wrong password for $repo" "$unit: the password from '$password_command' does not open $repo, so nothing was checked.
+
+$(tail -n 20 "$check_output")"
 if reason=$("$bin_dir/restic-unreachable-reason" --repo "$repo" "$check_output"); then
     skip_out "target unreachable: $reason"
 fi
