@@ -90,6 +90,8 @@
         inherit system;
         specialArgs = { inherit self rime system; };
         modules = [
+          disko.nixosModules.disko
+          ./nix/nixos/zephylux/disk-config.nix
           ./nix/nixos/zephylux/configuration.nix
           home-manager.nixosModules.home-manager
           {
