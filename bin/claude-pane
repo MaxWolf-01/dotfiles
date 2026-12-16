@@ -1,0 +1,420 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["tyro"]
+# ///
+"""Type into a Claude Code session's tmux pane, as its user would: a paste, then Enter, checked taken.
+
+`claude-pane send` types a message into the pane of a session, found by the session's process while that runs, else by
+its session id in Claude Code's session registry (`~/.claude*/sessions/<pid>.json`, its `sessionId` and `tmux`): a
+`/clear` keeps the process and changes the id, a close and a resume keep the id and change the process and its pane.
+Nothing is typed while the session's input box holds anything, a draft or a dialog, nor while the registry says the
+session waits on something in its terminal (`waiting`). Until then it waits, woken by the pane's output or a change in
+the registry's directory, until --deadline. A session Claude Code runs without a terminal to type into (its `sdk`
+entrypoints, `claude -p`) takes nothing. The container hub types through this module too, loaded from beside it.
+
+Exit codes:
+
+    0  typed and taken; stdout names the pane
+    3  no pane holds the session, or it takes no typed input; stderr says which
+    5  --deadline passed while its input box never came clear
+    6  typed, but Claude Code did not take it: it waits in the session's input box
+
+Examples:
+
+    claude-pane send 'Job build ended with exit 0.' --pid 4242 --session 3687e0d1-0ba2-4c54-80b4-856412668d10
+    claude-pane send 'hello' --pid 4242 --started 209430137 --pane %12 --deadline 60
+"""
+
+import ctypes
+import fcntl
+import json
+import os
+import re
+import secrets
+import select
+import signal
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+
+def tmux(command: str, *args: str, given: str | None = None) -> subprocess.CompletedProcess:
+    """A command to the tmux server of this process's environment. The hub puts its own in this one's place."""
+    return subprocess.run([shutil.which("tmux") or "tmux", command, *args], input=given, capture_output=True,
+                          text=True, check=False, timeout=10)
+
+
+def registry() -> dict[str, dict]:
+    """Every session whose process runs, by its id, from Claude Code's session registry, each process of it under
+    `processes`. The hub puts its own in this one's place."""
+    found: dict[str, dict] = {}
+    for path in Path.home().glob(".claude*/sessions/*.json"):
+        try:
+            entry = json.loads(path.read_text())
+            sid, pid = str(entry["sessionId"]), int(entry["pid"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if running(pid, entry.get("procStart")):
+            found[sid] = {**entry, "processes": [*found.get(sid, {}).get("processes", []), entry]}
+    return found
+
+
+class Typing:
+    """One paste into a pane at a time, whoever types it, in this process or another: a lock a thread takes again
+    as often as it likes, over a lock on a file every process typing takes."""
+
+    def __init__(self) -> None:
+        self.held = threading.RLock()
+        self.depth = 0
+        self.file = None
+
+    def __enter__(self):
+        self.held.acquire()
+        if self.depth == 0:
+            path = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()) / f"claude-pane-{os.getuid()}.lock"
+            self.file = open(path, "a")
+            fcntl.flock(self.file, fcntl.LOCK_EX)
+        self.depth += 1
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.depth -= 1
+        if self.depth == 0:
+            self.file.close()
+        self.held.release()
+
+
+typing = Typing()
+
+
+# --------------------------------------------------------------------------
+# send: a message for a session, typed once its input box is clear
+# --------------------------------------------------------------------------
+
+NOTHING, NO_PANE, DEADLINE, NOT_TAKEN = 0, 3, 5, 6
+COALESCE = 0.25  # seconds a wake-up waits for the rest of a burst of output (a spinner draws ~10 frames a second)
+BACKSTOP = 5.0  # seconds between looks where the pane's output cannot be heard: another pipe already reads it
+
+
+@dataclass
+class Session:
+    pane: str
+    entry: dict | None
+    """Its process's registry entry; None for a process the registry does not list."""
+
+
+def find(pid: int, started: str | None, session: str, pane: str) -> tuple[Session | None, str]:
+    """Where the session takes typed words: the pane holding its process while that runs, `pane` where it does, else
+    the pane its registry entry names for `session`; None and why where neither holds it."""
+    processes = [p for entry in registry().values() for p in entry["processes"]]
+    if running(pid, started):
+        if not (pane and holds(pane, pid)):
+            listed = tmux("list-panes", "-a", "-F", "#{pane_id}")
+            pane = next((p for p in listed.stdout.split() if holds(p, pid)), "")
+        if not pane:
+            return None, f"no tmux pane holds the session's process {pid}"
+        return Session(pane, next((p for p in processes if int(p["pid"]) == pid), None)), ""
+    for p in (p for p in processes if str(p.get("sessionId")) == session):
+        if (named := pane_id(p)) and holds(named, int(p["pid"])):
+            return Session(named, p), ""
+    return None, f"process {pid} has ended, and no tmux pane holds session {session or '(none recorded)'}"
+
+
+def clear(at: Session) -> bool:
+    """Nothing is typed into the session's input box, and no dialog is open in its terminal."""
+    return (at.entry or {}).get("status") != "waiting" and holds_nothing(at.pane)
+
+
+DIM = re.compile(r"\x1b\[2m.*?(?:\x1b\[(?:0|22)?m|$)")
+STYLE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def holds_nothing(pane: str) -> bool:
+    """The pane's input box is empty, or shows only a placeholder: Claude Code draws one in an empty box, a suggestion
+    in dim text (SGR 2), where what the user types is drawn plain."""
+    if (box := prompt_box(screen(pane))) is None or len(box) != 1:
+        return False
+    styled = [line for line in tmux("capture-pane", "-p", "-e", "-t", pane).stdout.split("\n") if "❯" in line]
+    return bool(styled) and not STYLE.sub("", DIM.sub("", styled[-1].split("❯", 1)[1])).strip()
+
+
+def send(text: str, pid: int, started: str | None, session: str, pane: str, deadline: float) -> tuple[int, str]:
+    """Type `text` into the session's pane once its input box is clear, or say why not, as the exit codes say."""
+    ends = time.monotonic() + deadline
+    with Wake() as wake:
+        while True:
+            at, why = find(pid, started, session, pane)
+            if not at:
+                return NO_PANE, why
+            if str((at.entry or {}).get("entrypoint", "")).startswith("sdk"):
+                return NO_PANE, f"the session in tmux pane {at.pane} runs without a terminal to type into"
+            wake.listen(at.pane)
+            with typing:
+                if clear(at):
+                    if failed := paste(at.pane, text):
+                        return (NOT_TAKEN if isinstance(failed, NotTaken) else NO_PANE), failed
+                    return NOTHING, at.pane
+            if (left := ends - time.monotonic()) <= 0 or not wake.wait(left):
+                return DEADLINE, f"the input box in tmux pane {at.pane} held something for {deadline:.0f}s"
+
+
+IN_MODIFY, IN_CLOSE_WRITE, IN_MOVED_TO, IN_CREATE, IN_DELETE = 0x2, 0x8, 0x80, 0x100, 0x200
+
+
+class Wake:
+    """What wakes a wait for a clear input box: output in the session's pane, which tmux copies to a FIFO here
+    (`pipe-pane`), and a change in a registry directory, which the kernel tells of (inotify(7))."""
+
+    def __enter__(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="claude-pane-"))
+        self.fifo = self.dir / "output"
+        os.mkfifo(self.fifo)
+        self.output = os.open(self.fifo, os.O_RDONLY | os.O_NONBLOCK)
+        # Held open by this process too, so the FIFO never reads as ended once tmux's copy of the output goes.
+        self.holder = os.open(self.fifo, os.O_WRONLY)
+        libc = ctypes.CDLL(None, use_errno=True)
+        self.changes = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        for directory in Path.home().glob(".claude*/sessions"):
+            libc.inotify_add_watch(self.changes, os.fsencode(directory), IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE)
+        self.piped = ""
+        return self
+
+    def listen(self, pane: str) -> None:
+        """Have tmux copy the pane's output here, unless it already does, or the pane has a pipe of another's."""
+        if pane == self.piped:
+            return
+        self.unpipe()
+        if tmux("display-message", "-p", "-t", pane, "#{pane_pipe}").stdout.strip() == "0":
+            command = f"exec cat > {self.fifo}"
+            if tmux("pipe-pane", "-o", "-O", "-t", pane, command).returncode == 0:
+                self.piped = pane
+
+    def wait(self, seconds: float) -> bool:
+        """Whether something changed within `seconds`."""
+        ready, _, _ = select.select([self.output, self.changes], [], [], min(seconds, BACKSTOP) if not self.piped else seconds)
+        if not ready:
+            return not self.piped and seconds > BACKSTOP
+        time.sleep(COALESCE)
+        for fd in (self.output, self.changes):
+            try:
+                while os.read(fd, 65536):
+                    pass
+            except BlockingIOError:
+                pass
+        return True
+
+    def unpipe(self) -> None:
+        if self.piped:
+            tmux("pipe-pane", "-t", self.piped)
+            self.piped = ""
+
+    def __exit__(self, *_) -> None:
+        self.unpipe()
+        for fd in (self.output, self.holder, self.changes):
+            os.close(fd)
+        self.fifo.unlink(missing_ok=True)
+        self.dir.rmdir()
+
+
+# --------------------------------------------------------------------------
+# typing into a pane, and reading its input box
+# --------------------------------------------------------------------------
+
+IMAGE_PATH = re.compile(r"((?<!\S)/\S+\.(?:png|jpe?g|gif|webp)(?!\S))", re.IGNORECASE)
+"""A path Claude Code reads a paste of as an image to attach: an absolute one, set apart by whitespace, whose name ends
+as an image's does."""
+SETTLED = 0.2  # seconds a pane's screen stays the same once a paste has changed it
+SETTLE_LIMIT = 3.0
+PASTING = "Pasting\u2026"  # Claude Code's footer while it reads a pasted image
+TAKEN_WAIT = 2.0  # seconds Claude Code has to show it took a message once its Enter is pressed
+
+
+def paste(pane: str, text: str) -> str:
+    """Type the text into the pane and press Enter; why tmux refused, else nothing. A paste, so a newline stays a
+    newline rather than sending the message early; tmux types it as plain keys where the program asked for no
+    bracketed paste. A pane in copy mode leaves it first: the paste would reach the program, but copy mode would take
+    the Enter.
+
+    A text naming images goes in a piece at a time, each image's path a paste of its own, and each piece waits for the
+    pane to settle. Claude Code attaches an image whose path is pasted, but it finds a path's start only after a space
+    or a line feed, and tmux pastes a line break as a carriage return: the line before a path goes in with it as one
+    path that cannot be read, and is lost. It also drops an Enter that arrives while it still reads an image, which it
+    shows as PASTING in its footer: a large screenshot holds that still on screen for longer than SETTLED.
+
+    The Enter is checked: Claude Code took the message once the first line of its input box is no longer the one the
+    paste left there (the box empties, holds a placeholder for a queued message, or gives way to a dialog). An Enter it
+    lost, during a state of its own no wait above foresaw, leaves that line, and sometimes a newline under it. Enter
+    goes once more where the line is still there and the session still idle, right before, so it cannot land on a
+    permission prompt, which only a running turn opens; a second that is lost too is said, not reported as sent. A
+    pane showing no input box (an unknown layout, a program other than Claude Code) is typed into unchecked."""
+    with typing:
+        return pasted(pane, text)
+
+
+def pasted(pane: str, text: str) -> str:
+    # the space between two images is Claude Code's to put in; pasted alone, it would change nothing to settle on
+    images = bool(IMAGE_PATH.search(text))
+    pieces = [p for p in IMAGE_PATH.split(text) if p.strip()] if images else [text]
+    if tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}").stdout.strip() == "1":
+        if (run := tmux("send-keys", "-t", pane, "-X", "cancel")).returncode != 0:
+            return f"tmux send-keys into {pane}: {run.stderr.strip()}"
+    before = prompt_box(screen(pane))
+    for piece in pieces:
+        buffer = f"container-hub-{secrets.token_hex(4)}"
+        shown = screen(pane) if images else ""
+        for args, given in [(("load-buffer", "-b", buffer, "-"), piece), (("paste-buffer", "-p", "-d", "-b", buffer, "-t", pane), None)]:
+            if (run := tmux(*args, given=given)).returncode != 0:
+                tmux("delete-buffer", "-b", buffer)
+                return f"tmux {args[0]} into {pane}: {run.stderr.strip()}"
+        if images:
+            settle(pane, shown)
+    shows = box_until(pane, lambda box: box not in (None, before, ["❯"]))  # a box drawn only once its prompt starts too
+    return entered(pane, (prompt_box(screen(pane)) or [None])[0] if shows else None, 2)
+
+
+class NotTaken(str):
+    """Why a message the hub typed into a pane is still in Claude Code's input box: it was typed, but not sent."""
+
+
+def entered(pane: str, typed: str | None, presses: int) -> str:
+    """Press Enter in the pane until Claude Code takes the message whose box's first line is `typed`, `presses` times
+    at most, a second only while the session is still idle; why it did not, else nothing. With no `typed` to look
+    for, Enter goes once, unchecked."""
+    taken = lambda box: box is None or box[0] != typed
+    for pressed in range(1, presses + 1):
+        if (run := tmux("send-keys", "-t", pane, "Enter")).returncode != 0:
+            return f"tmux send-keys into {pane}: {run.stderr.strip()}"
+        if typed is None or box_until(pane, taken) or taken(prompt_box(screen(pane))):
+            return ""
+        if not idle_in(pane):
+            break
+    return NotTaken(f"typed into tmux pane {pane}, but Claude Code did not take it after Enter was pressed {pressed} "
+                    "time(s); it waits in the session's input box")
+
+
+def box_until(pane: str, done) -> bool:
+    """Whether `done` came to hold for the pane's input box (None where it shows none) within TAKEN_WAIT seconds. A
+    tmux pane says nothing when its screen changes, so the screen is read again every 50 ms."""
+    deadline = time.monotonic() + TAKEN_WAIT
+    while not done(prompt_box(screen(pane))):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def idle_in(pane: str) -> bool:
+    """A session the registry places in the pane is idle: no turn of its runs, so no permission prompt is open."""
+    return any(pane_id(p) == pane and p.get("status") in ("idle", "shell")
+               for entry in registry().values() for p in entry["processes"])
+
+
+def prompt_empty(shown: str) -> bool:
+    """Claude Code's input box on a pane's screen holds nothing: its line `❯` alone. Any other screen counts as not
+    empty: a draft, a dialog, a placeholder, a layout this does not know."""
+    return prompt_box(shown) == ["❯"]
+
+
+def prompt_box(shown: str) -> list[str] | None:
+    """Claude Code's input box on a pane's screen, the last one drawn: its lines from the one opening on `❯` down to
+    the rule under them, a rule above them too; None where the screen shows no such box."""
+    lines = [line.rstrip() for line in shown.rstrip("\n").split("\n")]
+    for i in range(len(lines) - 2, 0, -1):
+        if lines[i].startswith("❯") and lines[i - 1].startswith("─"):
+            end = next((j for j in range(i + 1, len(lines)) if lines[j].startswith("─")), None)
+            return lines[i:end] if end else None
+    return None
+
+
+def screen(pane: str) -> str:
+    return tmux("capture-pane", "-p", "-t", pane).stdout
+
+
+def settle(pane: str, shown: str) -> None:
+    """Wait until the pane shows something other than `shown`, without PASTING, and has stayed the same for SETTLED
+    seconds, or for SETTLE_LIMIT seconds where it never does."""
+    start = time.monotonic()
+    last, since = shown, start
+    while (now := time.monotonic()) - start < SETTLE_LIMIT:
+        time.sleep(0.05)
+        if (current := screen(pane)) != last:
+            last, since = current, time.monotonic()
+        elif last != shown and PASTING not in last and now - since >= SETTLED:
+            return
+
+
+PANE = re.compile(r"%\d+$")  # the registry names a pane as session:@window.%pane; the pane's id alone survives a move
+
+
+def pane_id(entry: dict) -> str | None:
+    """The pane a registry entry names, by the id tmux keeps for it, `%<n>`."""
+    found = PANE.search(str(entry.get("tmux") or ""))
+    return found[0] if found else None
+
+
+def holds(pane: str, pid: int) -> bool:
+    """The pane holds the process: its own process is one of the process's ancestors, or the process itself. A pane
+    id is reused once tmux restarts, so the id the registry names is not enough."""
+    shown = tmux("display-message", "-p", "-t", pane, "#{pane_pid}")
+    return shown.returncode == 0 and shown.stdout.strip().isdigit() and descends(pid, int(shown.stdout))
+
+
+def descends(pid: int, ancestor: int) -> bool:
+    seen = set()
+    while pid > 1 and pid not in seen:
+        if pid == ancestor:
+            return True
+        seen.add(pid)
+        try:
+            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            return False
+    return False
+
+
+def running(pid: int, started: str | None) -> bool:
+    """The process runs, and is the one that started at `started` (in clock ticks, as /proc has it) where that is
+    known."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    # the fields after the command's name, which may hold spaces, start at the third; the start time is the 22nd
+    return started is None or stat.rsplit(")", 1)[1].split()[19] == str(started)
+
+
+def main() -> None:
+    import tyro
+
+    @dataclass
+    class Send:
+        """Type a message into a Claude Code session's tmux pane once its input box is clear, and press Enter."""
+
+        text: tyro.conf.Positional[str]
+        """The message."""
+        pid: int
+        """The session's process."""
+        session: str = ""
+        """The session's id, for the pane its registry names once the process has ended."""
+        started: str | None = None
+        """The process's start time, in clock ticks as /proc/<pid>/stat has it, so a pid reused is not taken for it."""
+        pane: str = ""
+        """The tmux pane the process was last seen in (`%<n>`), looked at before every other."""
+        deadline: float = 3600.0
+        """Seconds to wait for the input box to come clear."""
+
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so a wait stopped by TERM closes its pipe
+    args = tyro.extras.subcommand_cli_from_dict({"send": Send}, description=__doc__)
+    code, said = send(args.text, args.pid, args.started, args.session, args.pane, args.deadline)
+    print(said, file=sys.stdout if code == NOTHING else sys.stderr)
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()
