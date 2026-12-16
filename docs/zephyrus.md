@@ -193,6 +193,9 @@ History: the host recorder's `dgpu_port` column (D3cold or D0 every 5 s).
   `dgpu status` then says "no dGPU with a driver bound". Before rebooting into
   a new kernel: `ls /lib/modules/<version>/kernel/nvidia-595-open/nvidia.ko`,
   and if it is missing, `sudo apt install linux-modules-nvidia-595-open-generic`.
+  Unattended upgrades did the same on 2026-12-13, and `./setup kernel_by_hand`
+  now keeps it off kernels. On that boot the idle laptop warmed from 41 °C to
+  78 °C in 15 minutes and died, and died again under CPU load 80 minutes later.
   Switching driver series does the same to every older kernel: apt removes
   the old series' modules for all of them, so only kernels that get the new
   series' modules still have a driver.
