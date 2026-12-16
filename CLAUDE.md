@@ -160,11 +160,11 @@ which holds the share root. What it refuses goes to the SFTPGo drop.
 
 ## DNS
 
-Tailnet-wide: every device resolves through Mullvad's filtering resolver, pushed
+Tailnet-wide: every device resolves through Quad9's filtering resolver, pushed
 with `tailnet dns push` (`bin/tailnet`) from `secrets/tailscale/dns.json`.
 Servers (pc, jarvis, yapit-prod) are opted out. Never add `Domains=~.` to a
 resolved config — it ties with tailscaled's own catch-all and silently defeats
-filtering. `dns-blocked` answers "is this domain blocked, and by which list";
+filtering. `dns-blocked` answers "is this domain blocked, or does it not exist";
 `dns-filter off` turns filtering off on zephylux for a few minutes. Chain,
 gotchas, and the captive-portal escape (`portal`): `docs/dns.md`.
 
