@@ -142,6 +142,14 @@ something on this machine keeps retrying — read
 it waits on that page, alongside the exit-node changes `vpn` recorded.
 `docs/monitoring.md` covers how that page is built and kept fresh.
 
+## The exit node's delay
+
+Mullvad's resolver was also what `vpn`'s watcher timed its connects against to
+tell a slow exit node, the dot's amber.
+It now connects to `am.i.mullvad.net` (`45.83.223.233:443`), which it already
+pings for loss: the connect past the exit node shows this machine's real IP to
+Mullvad alone, which sees it anyway. `vpn --help` says how the delay is measured.
+
 ## Verify
 
 ```
