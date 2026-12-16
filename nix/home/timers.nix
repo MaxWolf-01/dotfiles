@@ -227,9 +227,15 @@ in
   #
   # Ten idle minutes: well inside GNOME's 30 on battery, after which it
   # suspends and nothing would start. Four awake hours or a day at most, which
-  # keeps a daily backup inside every overdue bound (three days and up);
-  # TimeoutStartSec is the backstop on a wait that never returns. keep-old as
-  # on the backups, so a switch never waits on it.
+  # keeps a daily backup inside every overdue bound (three days and up).
+  #
+  # On a metered connection, the phone's hotspot, it holds 36 hours at most:
+  # the next timer fires within 25 hours of a backup's last run, and that run
+  # takes 2 hours at most, so a backup held the whole time still lands within
+  # 63 hours of the one before, inside the shortest bound, yapit's three days.
+  # TimeoutStartSec is the backstop on a wait that never returns, past the
+  # hold's 36 hours, which counts suspended time and so outlasts any awake
+  # stretch inside it. keep-old as on the backups, so a switch never waits on it.
   systemd.user.services.backup-wait-idle = {
     Unit = {
       Description = "Wait until the laptop is idle, for the backups";
@@ -237,9 +243,9 @@ in
     };
     Service = {
       Type = "oneshot";
-      TimeoutStartSec = "5h";
+      TimeoutStartSec = "37h";
       Environment = [ "PATH=${uvScriptPath}" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus" ];
-      ExecStart = "${dotfiles}/backup/wait_until_idle.py --idle 600 --deadline 14400 --latest 86400";
+      ExecStart = "${dotfiles}/backup/wait_until_idle.py --idle 600 --deadline 14400 --latest 86400 --metered-limit 129600";
     };
   };
 
