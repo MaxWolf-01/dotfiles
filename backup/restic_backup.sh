@@ -25,14 +25,11 @@ set -uo pipefail
 #                 gone after it is a failure. Read from the environment as well as the config,
 #                 so a caller that owns the mount can pass it (backup/sshfs_backup.sh)
 # backup_opts - (optional) Extra flags for `restic backup`, word-split (e.g. "--ignore-inode")
+# read_back_host - (optional) ssh host whose <unit>-check this run starts once it is done
 
 # Reached relative to this script, not through PATH: the systemd units pin
 # their own PATH and none of them carries ~/bin.
 bin_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../bin" && pwd)"
-# How long the commands that lock the repository wait for a lock another host
-# holds, rather than failing on it: pc's own check of a repository it stores
-# (backup/restic_check.sh) locks it exclusively while it reads.
-lock_wait=30m
 run_log_bin="$bin_dir/run-log"
 unreachable_reason="$bin_dir/restic-unreachable-reason"
 alert_send_bin="$bin_dir/alert-send"
@@ -261,7 +258,7 @@ if [ -n "${exclude_file:-}" ]; then
 fi
 
 sed "s|^|$base_path/|" "$backup_dirs_file" | \
-   restic --repo "$repo_path" --retry-lock "$lock_wait" backup \
+   restic --repo "$repo_path" backup \
     --option compression="$compression" \
     --files-from-verbatim - \
     --password-command "$password_command" \
@@ -327,7 +324,7 @@ prune removes it. Nothing was pruned by this run."
     # calendar. Each repository here backs up a single host, so host alone is
     # the whole grouping.
     echo "Pruning old snapshots..."
-    restic --repo "$repo_path" --retry-lock "$lock_wait" forget --prune \
+    restic --repo "$repo_path" forget --prune \
         --group-by host \
         --keep-last "$keep_last" \
         --keep-daily "$keep_daily" \
@@ -385,7 +382,7 @@ ${stats_error:-nothing}" >&2
     # tmpfs here. On 2026-09-09 writes into it failed part-way through two runs,
     # and because restic reports a failed cache write as a failed load, both
     # repositories were reported damaged while being intact.
-    if restic check --repo "$repo_path" --password-command "$password_command" --retry-lock "$lock_wait" --cache-dir "$HOME/.cache/restic-check" $check_args >"$check_output" 2>&1; then
+    if restic check --repo "$repo_path" --password-command "$password_command" --cache-dir "$HOME/.cache/restic-check" $check_args >"$check_output" 2>&1; then
         check_status="passed"
     else
         check_log="$log_dir/restic_check_${config_name}_$(date +%Y%m%d_%H%M%S).log"
@@ -404,6 +401,24 @@ ${stats_error:-nothing}" >&2
             check_status="FAILED"
             backup_success=false
         fi
+    fi
+
+    # Where the conf names a host that reads this repository's data back
+    # (read_back_host), start that host's <unit>-check (backup/restic_check.sh)
+    # now, once every restic command here has let go of the lock: restic check
+    # locks the repository exclusively. A host that cannot be reached costs that
+    # day's read-back and nothing more; the watchdog bounds how long the check
+    # unit may go without a pass.
+    read_back=""
+    if [ -n "${read_back_host:-}" ]; then
+        read_back_unit="$config_name-check"
+        if read_back_error=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$read_back_host" \
+                systemctl --user start --no-block "$read_back_unit" 2>&1); then
+            read_back="started $read_back_unit on $read_back_host"
+        else
+            read_back="could not start $read_back_unit on $read_back_host: $(tail -1 <<<"$read_back_error")"
+        fi
+        echo "Read-back: $read_back"
     fi
 
     # Unreadable files are reported as JSON error lines, but other exit-3 causes
@@ -439,8 +454,10 @@ ${stats_error:-nothing}" >&2
         --argjson warnings "$warn_count" \
         --arg warning_log "$warning_log" \
         --arg check_log "$check_log" \
+        --arg read_back "$read_back" \
         '$ARGS.named
          | if .warning_log == "" then del(.warning_log) else . end
+         | if .read_back == "" then del(.read_back) else . end
          | if .check_log == "" then del(.check_log) else . end
          | if .check == "interrupted" then del(.check, .check_scope) else del(.check_interrupted) end
          | if .repo_size == null then del(.repo_size, .repo_snapshots) else . end

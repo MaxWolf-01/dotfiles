@@ -32,6 +32,28 @@ let
 
   # ssh-agent socket (managed by services.ssh-agent in common.nix)
   sshAuthSock = "/run/user/1000/ssh-agent";
+
+  # Reads a subset of a working repository's data back (backup/restic_check.sh).
+  # No timer: the laptop's backup into the repository starts it over ssh once
+  # it is done with the repository, so the two never hold its lock at once.
+  workingCheck = target: {
+    Unit = {
+      Description = "Read back a sample of the ${target} working repository's data (restic check)";
+      X-SwitchMethod = "keep-old";
+      After = [ "network-online.target" "ssh-agent.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" ];
+    };
+    Service = {
+      Type = "oneshot";
+      # Bounded for the reason timers.nix gives above its restic services.
+      TimeoutStartSec = "2h";
+      Environment = [
+        "PATH=${backupPath}"
+        "SSH_AUTH_SOCK=${sshAuthSock}"
+      ];
+      ExecStart = "${dotfiles}/backup/restic_check.sh ${secrets}/backup/restic/working/${target}.conf";
+    };
+  };
 in
 {
   # --- YouTube download: moved to nix/nixos/pc/youtube-download.nix (system-level, sandboxed) ---
@@ -315,37 +337,10 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
-  # --- working → PC local: the data read back ---
-  # The laptop writes this repository over sftp and checks only its structure
-  # (working/pc.conf); reading 1 % of its data back from here costs a local
-  # disk read instead of the laptop's line.
+  # --- working: the data read back, on pc's disk and over the home network ---
 
-  systemd.user.services.working-pc-check = {
-    Unit = {
-      Description = "Read back a sample of the working repository's data (restic check)";
-      X-SwitchMethod = "keep-old";
-    };
-    Service = {
-      Type = "oneshot";
-      # Bounded for the reason timers.nix gives above its restic services; the
-      # script waits up to an hour for the laptop's run to let go of the lock.
-      TimeoutStartSec = "2h";
-      Environment = [
-        "PATH=${backupPath}"
-      ];
-      ExecStart = "${dotfiles}/backup/restic_check.sh ${secrets}/backup/restic/working/pc.conf";
-    };
-  };
-
-  systemd.user.timers.working-pc-check = {
-    Unit.Description = "Daily read-back check of the working repository";
-    Timer = {
-      OnCalendar = "daily";
-      Persistent = true;
-      RandomizedDelaySec = "1h";
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
+  systemd.user.services.working-pc-check = workingCheck "pc";
+  systemd.user.services.working-xmg19-check = workingCheck "xmg19";
 
   # --- Catch-up handle ---
   # "The backups can run now." secrets/zshrc starts it on login, when the age key
@@ -357,9 +352,8 @@ in
   #
   # It lists every unit rather than the ones a caller's event feeds, so a caller
   # needs to know nothing about preconditions. The ones with no source to gate on
-  # (youtube, the pcstate units and working-pc-check) therefore run every time
-  # it fires, which for youtube means its 1% integrity check reads ~2 GB back
-  # from rsync.net.
+  # (youtube and the pcstate units) therefore run every time it fires, which
+  # for youtube means its 1% integrity check reads ~2 GB back from rsync.net.
   # That is the price of the caller not having to know, and it is only paid on
   # a login or an unlock.
   #
@@ -380,7 +374,6 @@ in
         "phone-xmg19.service"
         "pcstate-xmg19.service"
         "pcstate-pc.service"
-        "working-pc-check.service"
       ];
     };
   };

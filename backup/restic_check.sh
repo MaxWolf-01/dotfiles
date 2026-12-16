@@ -1,26 +1,19 @@
 #!/usr/bin/env bash
-# Read a restic repository's data back on the host whose disk holds it, so no
-# other host has to download it to verify it.
+# Read back a subset of a restic repository's data and verify it, on a host
+# other than the one that backs up into it.
 #
 # Usage: restic_check.sh <config_file>
 #
-# Reads the repository at repo_path_local in the config, reading back the
-# subset of its data local_check_data names, such as "1%".
-# Each run appends its outcome to the run log (bin/run-log) as the unit
+# Reads the repository at repo_path_local where the config sets one, else at
+# repo_path, reading back the subset of its data read_back_data names, such as
+# "1%". Each run appends its outcome to the run log (bin/run-log) as the unit
 # <config name>-check, working-pc-check for backup/restic/working/pc.conf. A
-# damaged repository is mailed (bin/alert-send); an age key still encrypted,
-# or a lock another run held for the whole wait, is a skip.
-#
-# Environment:
-#   RESTIC_CHECK_LOCK_WAIT  how long to wait for a lock another run holds
-#                           (default 1h)
+# damaged repository is mailed (bin/alert-send). A check that could not happen
+# is a skip: the age key still encrypted, the ssh agent empty, the target
+# unreachable or dropped mid-read, or the repository locked by another run.
 
 set -uo pipefail
 case ${1:-} in -h|--help) awk 'NR>1 && !/^#/{exit} NR>1{sub(/^# ?/,""); print}' "$0"; exit 0 ;; esac
-
-# Long enough for the backup that writes the repository to finish, prune and
-# check included: restic check locks the repository exclusively.
-lock_wait="${RESTIC_CHECK_LOCK_WAIT:-1h}"
 
 bin_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../bin" && pwd)"
 
@@ -34,6 +27,12 @@ unit="$("$bin_dir/restic-config-name" "$config_file")-check" || exit 2
 
 log_run() {
     "$bin_dir/run-log" "$unit" "$@" || true
+}
+
+skip_out() {  # $1 one-line reason
+    echo "Skipping $unit: $1"
+    log_run skip --reason "$1" ${stats:+--stats "$stats"}
+    exit 0
 }
 
 # Deliver one alert and print what happened to it, for the run log's stats.
@@ -53,7 +52,9 @@ fail_out() {  # $1 one-line reason, $2 the alert's text
     exit 1
 }
 
-for var in repo_path_local password_command local_check_data; do
+repo="${repo_path_local:-${repo_path:-}}"
+[ -n "$repo" ] || fail_out "missing config variable repo_path" "$config_file sets neither repo_path_local nor repo_path, so nothing was checked."
+for var in password_command read_back_data; do
     [ -n "${!var:-}" ] || fail_out "missing config variable $var" "$config_file sets no $var, so nothing was checked."
 done
 
@@ -61,36 +62,41 @@ if [ -z "${SOPS_AGE_KEY_FILE:-}" ]; then
     fail_out "SOPS_AGE_KEY_FILE is not set" \
         "$unit: SOPS_AGE_KEY_FILE is not set, so sops finds no age key. This host's Home Manager config (nix/home/hosts/) sets it; check: systemctl --user show-environment"
 fi
-if [ ! -f "$SOPS_AGE_KEY_FILE" ]; then
-    echo "Skipping $unit: age key not available at $SOPS_AGE_KEY_FILE (decrypt it first)"
-    log_run skip --reason "age key not decrypted at $SOPS_AGE_KEY_FILE"
-    exit 0
+[ -f "$SOPS_AGE_KEY_FILE" ] || skip_out "age key not decrypted at $SOPS_AGE_KEY_FILE"
+
+# The agent is empty from every boot until the passphrase is typed, which
+# restic would report as a rejected key: the same skip restic_backup.sh makes.
+if [[ "$repo" == sftp:* ]]; then
+    agent_state=0
+    ssh-add -l >/dev/null 2>&1 || agent_state=$?
+    [ "$agent_state" -ne 1 ] || skip_out "ssh agent holds no key"
 fi
 
-scope="$local_check_data of data"
-
+scope="$read_back_data of data"
 log_dir="$HOME/logs/backup"
 mkdir -p "$log_dir"
 check_output=$(mktemp)
 trap 'rm -f "$check_output"' EXIT
 
-echo "Checking $repo_path_local ($scope)..."
+echo "Checking $repo ($scope)..."
 start=$(date +%s)
 # The cache stays off tmpfs, for the reason restic_backup.sh gives at its check.
-restic check --repo "$repo_path_local" --password-command "$password_command" \
-    --retry-lock "$lock_wait" --cache-dir "$HOME/.cache/restic-check" --read-data-subset="$local_check_data" 2>&1 | tee "$check_output"
+restic check --repo "$repo" --password-command "$password_command" \
+    --cache-dir "$HOME/.cache/restic-check" --read-data-subset="$read_back_data" 2>&1 | tee "$check_output"
 rc=${PIPESTATUS[0]}
 stats=$(jq -n --arg check_scope "$scope" --argjson duration_s "$(( $(date +%s) - start ))" '$ARGS.named')
 
-# restic 0.19.1 exits 11 when it could not lock the repository.
-if [ "$rc" -eq 11 ]; then
-    echo "Skipping $unit: the repository stayed locked for $lock_wait"
-    log_run skip --reason "repository stayed locked for $lock_wait" --stats "$stats"
-    exit 0
+[ "$rc" -ne 0 ] || { log_run ok --stats "$(jq '. + {check: "passed"}' <<<"$stats")"; exit 0; }
+
+# restic 0.19.1 exits 11 when it could not lock the repository: a backup into
+# it started meanwhile, and the next backup starts this check again.
+[ "$rc" -ne 11 ] || skip_out "repository locked by another run"
+if reason=$("$bin_dir/restic-unreachable-reason" --repo "$repo" "$check_output"); then
+    skip_out "target unreachable: $reason"
 fi
-if [ "$rc" -eq 0 ]; then
-    log_run ok --stats "$(jq '. + {check: "passed"}' <<<"$stats")"
-    exit 0
+# The dropped link restic_backup.sh records as an interrupted check.
+if grep -q 'ssh command exited' "$check_output"; then
+    skip_out "interrupted: $(grep -m1 'ssh command exited' "$check_output")"
 fi
 
 check_log="$log_dir/restic_check_${unit}_$(date +%Y%m%d_%H%M%S).log"
@@ -98,7 +104,7 @@ cp "$check_output" "$check_log"
 echo "Check log saved to: $check_log"
 message="❌ Repository integrity check failed!
 
-📦 $repo_path_local
+📦 $repo
 
 ⚠️ The $scope integrity check failed (restic exited $rc). Last lines:
 $(tail -n 40 "$check_log")
