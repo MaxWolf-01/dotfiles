@@ -99,6 +99,10 @@ in
     run ${pkgs.desktop-file-utils}/bin/update-desktop-database ${config.xdg.dataHome}/applications
   '';
 
+  # Vesktop replaces this symlink with a file of its own whenever it saves its
+  # settings, which would make every later switch refuse to clobber it.
+  home.file."${config.xdg.configHome}/vesktop/settings.json".force = true;
+
   xdg.desktopEntries.vesktop = {
     name = "Vesktop";
     genericName = "Discord Client";
