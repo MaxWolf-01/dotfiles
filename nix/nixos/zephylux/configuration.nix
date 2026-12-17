@@ -195,12 +195,16 @@
   users.users.max = {
     isNormalUser = true;
     uid = 1000;
+    # Ubuntu's group of his own, which the files on the /home drive carry and
+    # the DNS archive's directory is shared through (dns-archive.nix).
+    group = "max";
     extraGroups = [ "wheel" "docker" "networkmanager" ];
     shell = pkgs.zsh;
     linger = true;
     # The install writes a fresh /etc/shadow; change it with passwd at the first login.
     initialPassword = "max";
   };
+  users.groups.max.gid = 1000;
   programs.zsh.enable = true;
 
   # Claude Code, Codex and the Chromium Playwright downloads are built for a

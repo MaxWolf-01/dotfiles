@@ -4,12 +4,7 @@
 
 let
   colour = "ffffff";
-  asus-kbd-light = import ./bin-script.nix { inherit pkgs lib; } "asus-kbd-light" (with pkgs; [
-    coreutils
-    gnused
-    diffutils
-    systemd
-  ]);
+  asus-kbd-light = import ./bin-script.nix { inherit pkgs lib; } "asus-kbd-light" [ pkgs.coreutils ];
   sleepTargets = [ "suspend.target" "hibernate.target" "hybrid-sleep.target" "suspend-then-hibernate.target" ];
 in
 {

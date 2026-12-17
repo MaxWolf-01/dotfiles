@@ -7,9 +7,6 @@ let
   dgpu = import ./bin-script.nix { inherit pkgs lib; } "dgpu" (with pkgs; [
     coreutils
     util-linux
-    gawk
-    diffutils
-    systemd
   ]);
   sleepTargets = [ "suspend.target" "hibernate.target" "hybrid-sleep.target" "suspend-then-hibernate.target" ];
   sleepServices = [

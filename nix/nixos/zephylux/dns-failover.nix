@@ -46,7 +46,6 @@ in
       User = "dnsproxy-direct";
       ExecStartPre = bypassOff ++ [ "+${bypassOn}" ];
       ExecStopPost = bypassOff;
-      # Set in serviceConfig, which renders it unquoted, the form bin/dns-filter's drop-in overrides.
       Environment = "DNS_UPSTREAM=${mullvad}";
       ExecStart = "${dnsproxy} -l 127.0.0.1 -p 5301 -u \${DNS_UPSTREAM} -b ${bootstrap} -f udp://194.242.2.4:53 --timeout=2s -v";
     };
@@ -59,6 +58,8 @@ in
     wantedBy = [ "multi-user.target" ];
     serviceConfig = hardening // {
       DynamicUser = true;
+      # In serviceConfig, which renders it unquoted: `dns-filter off` looks for
+      # that line before it overrides it (bin/dns-filter).
       Environment = "DNS_UPSTREAM=${mullvad}";
       ExecStart = lib.concatStringsSep " " [
         "${dnsproxy} -l 127.0.0.1 -p 5300"

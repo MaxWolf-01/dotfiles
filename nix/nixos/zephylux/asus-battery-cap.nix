@@ -7,8 +7,6 @@ let
   asus-battery-cap = import ./bin-script.nix { inherit pkgs lib; } "asus-battery-cap" (with pkgs; [
     coreutils
     gnugrep
-    gawk
-    systemd
   ]);
   sleepTargets = [ "suspend.target" "hibernate.target" "hybrid-sleep.target" "suspend-then-hibernate.target" ];
 in

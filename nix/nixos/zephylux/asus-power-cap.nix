@@ -9,8 +9,6 @@ let
   asus-power-cap = import ./bin-script.nix { inherit pkgs lib; } "asus-power-cap" (with pkgs; [
     coreutils
     gnugrep
-    gnused
-    systemd
   ]);
   sleepTargets = [ "suspend.target" "hibernate.target" "hybrid-sleep.target" "suspend-then-hibernate.target" ];
 in
