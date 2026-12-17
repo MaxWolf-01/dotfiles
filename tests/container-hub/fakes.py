@@ -153,9 +153,10 @@ served = lambda path: "/f" + urllib.parse.quote(str(path))
 """The address the hub serves a file at."""
 
 SELF_STARTED = started()
-SHORT_TMP = tempfile.gettempdir() if len(tempfile.gettempdir()) <= len("/tmp/t.XXXXXX") else "/tmp"
-"""Where scratch holding a unix socket goes: $TMPDIR where it is no deeper than the one make gives each test file, else
-/tmp, since under a TMPDIR as deep as the devShell's (~/.tmp/nix-shell.XXXXXX) a socket's path passes its 107 bytes."""
+SHORT_TMP = tempfile.gettempdir() if len(tempfile.gettempdir()) <= 19 else "/tmp"
+"""Where scratch holding a unix socket goes: $TMPDIR where it is at most 19 bytes, as short as the deepest sockets the hub
+tests make under it leave room for within a socket path's 107, else /tmp: the devShell's (~/.tmp/nix-shell.XXXXXX)
+is too deep."""
 RUN = Path(tempfile.mkdtemp(prefix="hub.", dir=SHORT_TMP))
 """Every world's scratch directory, gone when the test ends; a world's HOME holds the hub's default socket."""
 atexit.register(shutil.rmtree, RUN, ignore_errors=True)

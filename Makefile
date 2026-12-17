@@ -53,7 +53,8 @@ KILL_AFTER = 10
 
 # Each file runs in a systemd scope of its own, killed whole once the file ends, so nothing it started outlives it,
 # whatever session it moved that to. Its TMPDIR is a directory of its own, removed once the scope is killed, with a path
-# short enough for the unix sockets the tests make under it. The scope's own deadline kills it where the make running it was killed first.
+# short enough for the unix sockets the tests make under it.
+# The scope's own deadline kills it where the make running it was killed first.
 # A tmux pane runs in a scope of tmux's own, and ends on the hangup its server's death sends it.
 # A sub-make given no files would run the default goal instead.
 run-files = $(if $(2),$(NICE) $(MAKE) --no-print-directory -k $(1) RESULTS=$$results TIMEOUT=$(TIMEOUT) KILL_AFTER=$(KILL_AFTER) $(patsubst %,run/%,$(2));)
