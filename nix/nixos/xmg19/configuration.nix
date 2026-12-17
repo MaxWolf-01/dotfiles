@@ -19,6 +19,7 @@
     ./backup-target.nix
     ../host-recorder.nix
     ../journald.nix
+    ../temp-dirs.nix
     ../uv-python.nix
     ../sudo-touch.nix
   ];
