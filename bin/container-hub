@@ -151,7 +151,7 @@ and each jump goes to the next of them. Neither acts on a pane that no longer ho
 refuses a session at work or with a shell running in the background, and jump one with no tmux client attached. So the
 hub runs these in tmux: display-message and capture-pane to read a pane, load-buffer, paste-buffer, delete-buffer and
 send-keys to type into one, list-clients and switch-client to jump, kill-pane to close, and list-sessions,
-show-environment, show-options, new-window and new-session to start a session. A pane killed that was its window's
+show-environment, show-options, new-window, new-session and wait-for to start a session. A pane killed that was its window's
 last takes the window with it, as closing it in tmux would.
 
 The hub tab also starts a session, from a form: on a host, this one or a peer that answers (below), whose hub starts it;
@@ -163,6 +163,8 @@ tmux server runs, it refuses: `tms` starts one with its saved sessions restored.
 environment, as one opened in tmux does, and its command is tmux's default shell, interactive, running Claude Code under
 that id and then itself again: the rc files apply as in a terminal, a shell's own prompt asks in the pane and swallows
 nothing, the window stays a terminal once the session ends, and a tmux save keeps the pane as the session's resume. The
+shell first loads the project's allowed .envrc through direnv's hook, as a terminal opened there would, however long its
+`use nix` takes, and the box says so meanwhile; the account stays the one the hub picked. Once Claude Code starts, the
 hub waits up to --start-wait seconds for the registry to name the session idle, then types the first prompt as the box
 does. An ended session's row and its box resume it the same way, under its own id, with `--resume`, in the directory,
 under the account and on the model, effort and permission mode its newest transcript records; one it does not record is
@@ -3002,7 +3004,7 @@ def top_level(headers) -> bool:
 TMUX_SOCKET: Path | None = None
 TMUX_COMMANDS = {"display-message", "capture-pane", "load-buffer", "paste-buffer", "delete-buffer", "send-keys",
                  "list-clients", "switch-client", "kill-pane", "list-sessions", "show-environment", "show-options", "new-window",
-                 "new-session"}
+                 "new-session", "wait-for"}
 """All the hub ever asks of tmux, as the module's docstring lists it. kill-pane only ever runs on a pane `holds` found
 holding a session's own process in the same request."""
 
@@ -3012,16 +3014,21 @@ def tmux_server(state: Path, given: Path | None) -> Path | None:
     return given or (None if state == Args.state.expanduser().resolve() else state / "tmux.sock")
 
 
-def tmux(command: str, *args: str, given: str | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+def tmux(command: str, *args: str, given: str | None = None, env: dict[str, str] | None = None,
+         timeout: float = 10) -> subprocess.CompletedProcess:
     """A command to the tmux server the hub types into (Args.tmux_socket), run in `env` where it is given, else in the
     hub's own. Never the server in $TMUX: a hub started from inside a pane would reach that pane's server whatever it
     was told."""
     if command not in TMUX_COMMANDS:
         raise ValueError(f"the hub does not run tmux {command}")
-    socket_args = ["-S", str(TMUX_SOCKET)] if TMUX_SOCKET else []
     env = {k: v for k, v in (os.environ if env is None else env).items() if k not in ("TMUX", "TMUX_PANE")}
-    return subprocess.run([shutil.which("tmux") or "tmux", *socket_args, command, *args], input=given, env=env,
-                          capture_output=True, text=True, check=False, timeout=10)
+    return subprocess.run([*tmux_server_command(), command, *args], input=given, env=env,
+                          capture_output=True, text=True, check=False, timeout=timeout)
+
+
+def tmux_server_command() -> list[str]:
+    """tmux, on the server the hub types into."""
+    return [shutil.which("tmux") or "tmux", *(["-S", str(TMUX_SOCKET)] if TMUX_SOCKET else [])]
 
 
 def descends(pid: int, ancestor: int) -> bool:
@@ -3720,6 +3727,9 @@ def adopt_running(live: dict[str, dict]) -> bool:
 # --------------------------------------------------------------------------
 
 START_WAIT = Args.start_wait
+ENV_WAIT = 20 * 60
+"""Seconds a start waits for the window's shell to load the project's environment: a backstop, since nothing tells the
+hub of a hook that hangs, or of a window closed while it runs. A `use nix` that builds what it pulls can take minutes."""
 WINDOWS = "hub"
 """The tmux session the windows the hub starts sessions in go to, made where there is none."""
 MODELS = ("fable", "opus", "sonnet", "haiku")
@@ -3993,7 +4003,9 @@ def launch(session: str, cwd: Path, account: str, args: list[str], prompt: str) 
         home = account == account_of(HOME / ".claude")
         # direnv's shell hook runs before a prompt and on a cd, and `-ic` gives it neither: called here, it loads the
         # project's allowed .envrc as a terminal opened there would. The account set after it wins over the .envrc's.
-        command = (f"type _direnv_hook >/dev/null 2>&1 && _direnv_hook; "
+        # The pane then signals `loaded`, which tmux keeps for the hub's wait-for below where it comes first.
+        loaded = f"hub-loaded-{session}"
+        command = (f"type _direnv_hook >/dev/null 2>&1 && _direnv_hook; {shlex.join(tmux_server_command())} wait-for -S {loaded}; "
                    f"{'env -u CLAUDE_CONFIG_DIR' if home else f'CLAUDE_CONFIG_DIR={shlex.quote(account)}'} claude {shlex.join(args)}")
         shell = tmux("show-options", "-gv", "default-shell").stdout.strip() or "/bin/sh"
         made = ["-d", "-P", "-F", "#{pane_id} #{pane_pid}", "-c", str(cwd), "-n", cwd.name or "/"]
@@ -4008,6 +4020,13 @@ def launch(session: str, cwd: Path, account: str, args: list[str], prompt: str) 
             return 502, {"error": f"tmux could not open a window: {run.stderr.strip()}"}
         pane, shell_pid = run.stdout.split()
         LAUNCHED[session] = pane, int(shell_pid)
+        broadcast({"type": "launch", "phase": "environment", "unit": session})
+        try:
+            tmux("wait-for", loaded, timeout=ENV_WAIT)
+        except subprocess.TimeoutExpired:
+            return 409, {"error": f"the shell in tmux pane {pane} had not loaded the project's environment after "
+                                  f"{ENV_WAIT / 60:g} min; see to it there", "pane": pane}
+        broadcast({"type": "launch", "phase": "session", "unit": session})
         entry, why = registered(session)
         if not entry:
             return 409, {"error": f"Claude Code was started in tmux pane {pane}, but {why}", "pane": pane}
@@ -4041,7 +4060,7 @@ def registered(session: str) -> tuple[dict | None, str]:
         if time.monotonic() > deadline:
             return None, (f"the session was still {'at work' if seen.get('status') else 'starting'} after {START_WAIT:g} s" if seen
                           else f"Claude Code had not registered the session after {START_WAIT:g} s: a prompt of the shell's or a "
-                               "dialog of Claude Code's own may be waiting in that pane, or the project's .envrc still loading")
+                               "dialog of Claude Code's own may be waiting in that pane")
         time.sleep(0.2)
 
 
@@ -5268,7 +5287,10 @@ ROUTES = (
           out) changed, or, where only the numbers did, {"type": "numbers", "usage", "spender", "rows"}:
           the usage and spender /api/hub gives, and of each unit, by its key, what its row there holds of ROW. Each
           stream opens with {"type": "code", "hub", "diffview"}, the versions of the code each
-          page would be served now, and hears it again once that code changes on disk."""),
+          page would be served now, and hears it again once that code changes on disk. A start, resume, move or
+          fork under way is {"type": "launch", "phase", "unit"}: "phase" "environment" while the new window's
+          shell loads the project's environment, then "session" once Claude Code starts; "unit" the session
+          started, and one runs at a time on a host."""),
     Route("GET", STAND_IN + "<key>", lambda h: h.stand_in(),
           doc="""a unit's stand-in for its session page, while it has none."""),
     Route("POST", "/api/open", lambda h: open_page(h.json(), h.origins(), from_page=h.headers.get("Origin") is not None),
