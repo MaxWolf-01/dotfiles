@@ -116,7 +116,7 @@ in
             description = "The directories it owns: a project under one starts under it, the longest one winning.";
           };
           colour = lib.mkOption {
-            type = lib.types.enum [ "blue" "ochre" "violet" "cyan" "rose" "olive" ];
+            type = lib.types.enum [ "blue" "violet" "cyan" "rose" "olive" ];
             description = "Its colour in the hub tab.";
           };
           hidden = lib.mkOption {
@@ -128,7 +128,7 @@ in
       });
       default = {
         personal = { dir = "~/.claude"; colour = "blue"; };
-        helferline = { dir = "~/.claude-helferline"; paths = [ "~/work/helferline" ]; colour = "ochre"; };
+        helferline = { dir = "~/.claude-helferline"; paths = [ "~/work/helferline" ]; colour = "violet"; };
       };
       description = "The profiles a session starts under, by name.";
     };
