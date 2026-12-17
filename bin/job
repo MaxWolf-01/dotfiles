@@ -136,6 +136,13 @@
 #            its presence is what makes a finished job knowable without
 #            asking the process table anything
 set -uo pipefail
+# The environment run and call hand their command, taken before this script's own variables can change one the caller
+# exported, and with SHLVL as the caller had it before this script's bash counted itself. The subshell's own SHLVL is
+# not that: bash lowers it for a command it execs in place of the subshell.
+if [[ ${1-} == @(run|call) ]]; then
+    mapfile -d '' -t caller_env < <(env -0)
+    caller_env=("${caller_env[@]/#SHLVL=*/SHLVL=$(( SHLVL - 1 ))}")
+fi
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 self=$here/$(basename "${BASH_SOURCE[0]}")
@@ -237,9 +244,10 @@ cmd_call() {
     interrupted=
     trap 'interrupted=1' INT TERM HUP
     start "$@"
+    # The stopping trap goes in before the held signal is looked at, so no signal lands between the two.
+    trap '( cmd_stop "$name" ) >/dev/null 2>&1; exit 130' INT TERM HUP
     [ -n "$interrupted" ] && { ( cmd_stop "$name" ) >/dev/null 2>&1; exit 130; }
     pid=$(metaval pid "$meta")
-    trap '( cmd_stop "$name" ) >/dev/null 2>&1; exit 130' INT TERM HUP
     ends=$(( $(usecs) + within * 1000000 ))
     while [ ! -f "$status" ] && [ "$(usecs)" -lt "$ends" ]; do
         [ -e "$dir/held" ] && ends=$(( (t = $(usecs) + 1000000) > ends ? t : ends ))
@@ -274,16 +282,15 @@ start() {
     mkdir -p "$dir" || die "cannot create $dir"
     : > "$log"
     # The pane's shell descends from the tmux server, not from this caller, so
-    # the caller's environment crosses in a file the runner loads and deletes.
-    # Not `tmux new-session -e`: a dev shell's environment outgrows the size
-    # tmux allows one command.
-    ( umask 077; env -0 > "$dir/env" )
+    # the caller's environment crosses in a file the runner loads and deletes,
+    # and so do the --as text and the command's words, after it. Not on the
+    # line tmux types or `tmux new-session -e`: a dev shell's environment, or
+    # a command line of a few kilobytes, outgrows what a pane takes as input.
+    ( umask 077; printf '%s\0' "${caller_env[@]}" > "$dir/env"; printf '%s\0' "$as" "$@" > "$dir/argv" )
 
     tmux has-session -t "=$session" 2>/dev/null && die "tmux session $session exists but $dir does not; kill the session or pick another name"
     tmux new-session -d -s "$session" -c "$cwd" || die "could not create tmux session $session"
-    # printf %q quotes every word for the shell that tmux types this into, so
-    # arguments with spaces, quotes or newlines reach the command unchanged.
-    line=$(printf 'JOB_STATE_DIR=%q JOB_AWAKE=%q JOB_TTY=%q JOB_CALL=%q JOB_AS=%q %q __exec %q ' "$state_root" "$awake" "$tty" "$call" "$as" "$self" "$name"; printf '%q ' "$@")
+    line=$(printf 'JOB_STATE_DIR=%q JOB_AWAKE=%q JOB_TTY=%q JOB_CALL=%q %q __exec %q' "$state_root" "$awake" "$tty" "$call" "$self" "$name")
     tmux send-keys -t "=$session:" -l "$line"
     tmux send-keys -t "=$session:" Enter
 
@@ -295,7 +302,8 @@ start() {
     done
     if [ ! -s "$meta" ]; then
         tmux capture-pane -p -J -t "=$session:" -S -15 >&2
-        rm -f "$log" "$meta" "$dir/env"
+        tmux kill-session -t "=$session"
+        rm -f "$log" "$meta" "$dir/env" "$dir/argv"
         rmdir "$dir" 2>/dev/null
         die "$name wrote no meta in 10s; the pane's last lines are above"
     fi
@@ -310,7 +318,7 @@ retire() {
     [ "$(job_state "$status" "$pid")" = running ] &&
         die "job '$name' is running (pid $pid, since $(metaval started "$meta")); \`job wait $name\` for it, or \`job stop $name\`"
     tmux has-session -t "=$session" 2>/dev/null && tmux kill-session -t "=$session"
-    rm -f "$dir/env"
+    rm -f "$dir/env" "$dir/argv"
     rmdir "$dir/claim" 2>/dev/null
     # A run that never wrote meta (a failed start) left nothing to keep, and
     # the run before it is still the previous one.
@@ -322,22 +330,22 @@ retire() {
     done
 }
 
-# What `run` saved of its caller's environment, exported here and deleted. The
-# pane keeps its own tmux and shell bookkeeping, and the runner its own JOB_*
-# settings; a name no shell can export (an exported function) is skipped.
+# What `run` saved of its caller's environment, read into caller_env and deleted. The command runs in exactly that
+# environment, and so do notify and claude-pane, which the runner starts on the caller's behalf; the runner itself
+# keeps the pane's, and takes from the caller's only what it reads by name, its PATH included.
 load_caller_env() {
-    [ -f "$dir/env" ] || return 0
-    local kv key
-    while IFS= read -r -d '' kv; do
-        key=${kv%%=*}
-        case $key in
-            TMUX_PANE) caller_pane=${kv#*=}; continue ;;
-            TMUX|PWD|OLDPWD|SHLVL|_|JOB_STATE_DIR|JOB_AWAKE|JOB_TTY|JOB_CALL|JOB_AS) continue ;;
-        esac
-        [[ $key =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && export "$kv"
-    done < "$dir/env"
+    caller_env=()
+    [ -f "$dir/env" ] && mapfile -d '' -t caller_env < "$dir/env"
     rm -f "$dir/env"
 }
+
+# caller_var <key>: the value of <key> in the caller's environment.
+caller_var() {
+    local kv
+    for kv in "${caller_env[@]}"; do [ "${kv%%=*}" = "$1" ] && { printf '%s' "${kv#*=}"; return; }; done
+}
+
+as_caller() { env -i -- "${caller_env[@]}" "$@"; }
 
 # The in-pane half of `run`, never typed by hand. It owns the two files that
 # make a job readable afterwards, and writes the status line whatever happens,
@@ -345,17 +353,18 @@ load_caller_env() {
 # state, and must mean something really did go wrong.
 cmd_exec() {
     paths "$1"; shift
-    awake=${JOB_AWAKE:-0} tty=${JOB_TTY:-0} call=${JOB_CALL:-0} caller_pane=
-    what=$(shorten "${JOB_AS:-$*}")
+    awake=${JOB_AWAKE:-0} tty=${JOB_TTY:-0} call=${JOB_CALL:-0}
     load_caller_env
-    # What a `job wait` inside a call's command creates to hold the call. Anywhere else, the variable is one the
-    # caller or the tmux server had from a call of its own.
-    unset JOB_HOLD
-    [ "$call" = 1 ] && export JOB_HOLD=$dir/held
-    agent=${CLAUDE_PID:-} agent_started=
+    mapfile -d '' -t argv < "$dir/argv"
+    rm -f "$dir/argv"
+    set -- "${argv[@]:1}"
+    what=$(shorten "${argv[0]:-$*}")
+    PATH=$(caller_var PATH)
+    agent=$(caller_var CLAUDE_PID) agent_started= agent_session=$(caller_var CLAUDE_CODE_SESSION_ID) caller_pane=$(caller_var TMUX_PANE)
+    message_wait=$(caller_var JOB_MESSAGE_WAIT) remind_at=$(caller_var JOB_REMIND_AT)
     [ -n "$agent" ] && agent_started=$(proc_start "$agent")
     printf 'pid=%s\nstarted=%s\ncwd=%s\nawake=%s\ntty=%s\nsession=%s\nagent=%s\nagent_started=%s\nagent_pane=%s\ncmd=%s\n' \
-        "$$" "$(iso)" "$PWD" "$awake" "$tty" "${CLAUDE_CODE_SESSION_ID:-}" "$agent" "$agent_started" "$caller_pane" "$*" > "$meta"
+        "$$" "$(iso)" "$PWD" "$awake" "$tty" "$agent_session" "$agent" "$agent_started" "$caller_pane" "$*" > "$meta"
     started=$(now)
     # The notification goes with the runner too, should it die before the
     # withdraw below: notify watches the process that raised it. The withdraw
@@ -363,7 +372,7 @@ cmd_exec() {
     notifies=0
     if [ "$tty" = 1 ] && command -v notify >/dev/null; then
         notifies=1
-        notify raise "job-$name" --tmux "$session" "job $name waits for you" "$(printf '%s' "$*" | redact)" 2>/dev/null
+        as_caller notify raise "job-$name" --tmux "$session" "job $name waits for you" "$(printf '%s' "$*" | redact)" 2>/dev/null
     fi
     # The command runs in the foreground, in the runner's process group, so
     # Ctrl-C in the pane and `job stop` reach it and the runner alike. Not as a
@@ -391,10 +400,10 @@ cmd_exec() {
     [ "$awake" = 1 ] && command -v nosleep >/dev/null && wrap=(nosleep --why "job $name")
     if [ "$tty" = 1 ]; then
         tmux pipe-pane -t "$TMUX_PANE" "cat >> $(printf %q "$log")"
-        "${wrap[@]}" "$@"
+        "${wrap[@]}" env -i -- "${caller_env[@]}" "$@"
         rc=$?
         tmux pipe-pane -t "$TMUX_PANE"
-        [ "$notifies" = 0 ] || notify withdraw "job-$name"
+        [ "$notifies" = 0 ] || as_caller notify withdraw "job-$name"
     else
         # $! is unset after a process substitution on a command's own redirect
         # inside a function, hence the exec. tee is not a pipeline stage, which
@@ -406,7 +415,7 @@ cmd_exec() {
         # The redirects sit inside nosleep so systemd-inhibit's own failure
         # message stays out of the log. The command does not get tee's fd: a
         # daemon it starts with its output sent elsewhere would hold tee open.
-        "${wrap[@]}" bash -c 'exec "$@" </dev/null 2>&1' job-exec "$@" >&"$out" {out}>&-
+        "${wrap[@]}" bash -c 'exec "$@" </dev/null 2>&1' job-exec env -i -- "${caller_env[@]}" "$@" >&"$out" {out}>&-
         rc=$?
         exec {out}>&-
         # The runner gives tee up to 2 s to copy the last lines before the status
@@ -420,7 +429,7 @@ cmd_exec() {
     mv "$status.new" "$status"
     if [ -n "$agent" ] && ! { [ "$call" = 1 ] && mkdir "$dir/claim" 2>/dev/null; }; then
         message "Job $name ended with exit $rc after $(span "$secs"): \`$what\`. \`job log $name\` shows its output." \
-            "${JOB_MESSAGE_WAIT:-86400}"
+            "${message_wait:-86400}"
     fi
     exit "$rc"
 }
@@ -430,19 +439,19 @@ cmd_exec() {
 # One reminder at each mark, each waiting for a pane to take it until the next is due.
 remind() {
     local marks i
-    read -ra marks <<<"${JOB_REMIND_AT:-3600 14400 43200 86400}"
+    read -ra marks <<<"${remind_at:-3600 14400 43200 86400}"
     for i in "${!marks[@]}"; do
         sleep "$(( (w = started + marks[i] - $(now)) > 0 ? w : 0 ))"
         message "Job $name is still running, $(span "${marks[i]}") after it started: \`$what\`. \`job log $name\` shows its output." \
-            "$(( ${marks[i+1]:-$(( marks[i] + ${JOB_MESSAGE_WAIT:-86400} ))} - marks[i] ))"
+            "$(( ${marks[i+1]:-$(( marks[i] + ${message_wait:-86400} ))} - marks[i] ))"
     done
 }
 
 # message <text> <secs>: types <text> into the agent's pane within <secs>, or keeps it under why no pane took it.
 message() {
     local why=$dir/.why-$BASHPID
-    "$here/claude-pane" send "$1" --pid "$agent" ${agent_started:+--started "$agent_started"} \
-        --session "${CLAUDE_CODE_SESSION_ID:-}" --pane "$caller_pane" --deadline "$2" >/dev/null 2>"$why" ||
+    as_caller "$here/claude-pane" send "$1" --pid "$agent" ${agent_started:+--started "$agent_started"} \
+        --session "$agent_session" --pane "$caller_pane" --deadline "$2" >/dev/null 2>"$why" ||
         printf '%s  not typed: %s\n%s\n' "$(iso)" "$(tail -n 1 "$why")" "$1" >> "$kept"
     rm -f "$why"
 }
@@ -502,8 +511,9 @@ cmd_wait() {
     done
     [ -n "$status" ] || die "wait needs a job name or --status"
     [ -n "$log" ] || log=/dev/null
-    if [ -n "${JOB_HOLD:-}" ] && : 2>/dev/null > "$JOB_HOLD"; then
-        trap 'rm -f "$JOB_HOLD"' EXIT
+    hold=$(holding_call)
+    if [ -n "$hold" ] && : 2>/dev/null > "$hold"; then
+        trap 'rm -f "$hold"' EXIT
     fi
 
     began=$(now)
@@ -550,6 +560,19 @@ cmd_wait() {
             exit 4
         fi
         sleep "$interval"
+    done
+}
+
+# The held file of the job whose runner (`job __exec <name>`) this wait runs under, should it run under one. Only a
+# call reads it.
+holding_call() {
+    local p=$PPID stat args i
+    while [ "$p" -gt 1 ] && mapfile -d '' -t args < "/proc/$p/cmdline" 2>/dev/null; do
+        for i in "${!args[@]}"; do
+            [ "${args[i]}" = __exec ] && { echo "$state_root/${args[i+1]-}/held"; return; }
+        done
+        stat=$(< "/proc/$p/stat") 2>/dev/null || return
+        read -r _ p _ <<<"${stat##*) }"
     done
 }
 
