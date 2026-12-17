@@ -115,9 +115,12 @@ is reported, not skipped. The mechanics are in the comments at the top of
 
 Five pages, all in `~/Documents/dashboards/`: `backups.html`, `dns-vpn.html`,
 `yapit.html`, `activity.html`, `finance.html`.
-The index of them, and of every other page a job rewrites (the retros, the update review), is the reports entry on the container hub's home.
-A job's page joins it by naming itself in the job's run log line (`run-log --page`), and a click on its "seen" there is a line in `~/logs/looks.jsonl`.
-The pages do not link each other.
+The index of them, and of every other page a job rewrites (the retros, the
+update review), is the reports entry on the container hub's home. A job adds its
+page by naming it in its run log line (`run-log --page`). A click on a report's
+"seen" there appends a line to `~/logs/looks.jsonl`. The browsing-time page is
+not on it: a server renders it on request, so no run line names it. The pages
+do not link each other.
 
 Each page is one self-contained file written by its own collector,
 `secrets/scripts/dashboard-<topic>`, on a timer in `nix/home/timers.nix` —
