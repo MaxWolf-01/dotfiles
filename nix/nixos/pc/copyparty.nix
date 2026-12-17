@@ -48,7 +48,9 @@ in
       # copyparty.conf binds an IPv4 address, so no IPv6 peer is ever needed.
       IPAddressDeny = "any";
       IPAddressAllow = [ "localhost" ] ++ tailnetLessQuad100;
-      RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" "AF_NETLINK" ];
+      # No AF_UNIX: IPAddressDeny= does not filter it, and nscd's socket would
+      # look a name up for the service, through a resolver that asks the internet.
+      RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_NETLINK" ];
 
       NoNewPrivileges = true;
       CapabilityBoundingSet = "";
