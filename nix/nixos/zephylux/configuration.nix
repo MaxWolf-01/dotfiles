@@ -9,16 +9,13 @@
     ../uv-python.nix
   ];
 
-  # systemd-boot reads kernels through the firmware, so only from FAT: the 1G ESP
-  # keeps the loader, and Ubuntu's old 2G /boot, reformatted as an XBOOTLDR
-  # partition, keeps each generation's kernel and initrd (about 57M a kernel).
+  # systemd-boot reads kernels through the firmware, so only from FAT: the 2G ESP
+  # holds the loader and each generation's kernel and initrd (about 57M a kernel).
   boot.loader = {
     systemd-boot.enable = true;
     systemd-boot.configurationLimit = 20;
     systemd-boot.memtest86.enable = true;
-    systemd-boot.xbootldrMountPoint = "/boot";
     efi.canTouchEfiVariables = true;
-    efi.efiSysMountPoint = "/boot/efi";
   };
 
   # asus-power-cap and the dGPU firmware switch read the asus-armoury
@@ -99,7 +96,7 @@
   services.upower.enable = true;
   services.fwupd.enable = true;
 
-  # Hibernation to the swap volume (hardware-configuration.nix). bin/hibernate
+  # Hibernation to the swap volume (disk-config.nix). bin/hibernate
   # overrides an inhibitor when `hibernate in` fires with nobody there to type a
   # password, hence the third action.
   security.polkit.extraConfig = ''
