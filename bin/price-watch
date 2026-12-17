@@ -1,0 +1,330 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["tyro"]
+# ///
+"""Watch Geizhals.at product pages and mail when a product falls to its target price.
+
+Reads each product page on the watch list, takes the cheapest offer Geizhals marks as in stock (its green
+availability dot; shipping not added), prints it, and appends it to the observations. A product whose price is at
+or under its target, where its last observation was above it or there was none, is mailed through bin/alert-send:
+once when it crosses, not again while it stays under, and again after it has risen above and fallen back.
+
+Requests to Geizhals are paced at least 30 seconds apart, a redirect included, and a page is never asked for twice
+in one run: Geizhals bans an address for a while after a handful of requests within seconds.
+
+The watch list is TOML, one [[product]] table per product:
+
+    [[product]]
+    name = "Samsung 990 EVO Plus 2TB"
+    url = "https://geizhals.at/samsung-ssd-990-evo-plus-2tb-mz-v9s2t0bw-mz-v9s2t0b-a3316843.html"
+    target = 250
+
+Observations are JSON lines in <state>/observations.jsonl:
+
+    {"date": "2026-12-17", "product": "Samsung 990 EVO Plus 2TB", "price": 351.92, "shop": "Amazon.at"}
+
+Every run but a --dry-run leaves one line in ~/logs/runs/price-watch.jsonl (bin/run-log): ok when every page was
+read, fail naming the products whose page could not be read (an HTTP error, a ban, no in-stock offer, a layout
+this tool no longer recognises) or whose mail was not delivered. A product whose mail failed gets no observation
+that day, so the next run mails it again.
+
+Exits 0 on ok, 1 on fail, 2 on a watch list it cannot read.
+
+JSON schema (--json):
+
+    [{"product": "str", "url": "str", "target": float,
+      "price": float|null, "shop": "str|null", "crossed": bool, "error": "str|null"}]
+
+Examples:
+
+    price-watch --list ~/.dotfiles/secrets/price-watch.toml
+    price-watch --list watch.toml --dry-run --json | jq '.[] | select(.error)'
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import html
+import json
+import re
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from decimal import Decimal
+from pathlib import Path
+
+import tyro
+
+UNIT = "price-watch"
+BIN = Path(__file__).resolve().parent
+GAP = 30.0
+"""Seconds between two requests to Geizhals."""
+
+
+@dataclass
+class Args:
+    list: Path
+    """The watch list (TOML)."""
+    state: Path = Path.home() / ".local/state/price-watch"
+    """Directory holding observations.jsonl."""
+    dry_run: bool = False
+    """Read and print the prices; record nothing, mail nothing, log no run."""
+    json: bool = False
+    """Print the results as JSON (schema above)."""
+
+
+# --- the watch list
+
+
+@dataclass(frozen=True)
+class Product:
+    name: str
+    url: str
+    target: Decimal
+
+
+class BadList(ValueError):
+    pass
+
+
+def read_list(path: Path) -> list[Product]:
+    try:
+        data = tomllib.loads(path.read_text())
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        raise BadList(f"{path}: {e}") from None
+    products = []
+    for i, entry in enumerate(data.get("product", []), 1):
+        name, url, target = entry.get("name"), entry.get("url"), entry.get("target")
+        if not isinstance(name, str) or not isinstance(url, str) or not isinstance(target, int | float):
+            raise BadList(f"{path}: product {i} needs a name, a url and a numeric target, got {entry}")
+        if urllib.parse.urlsplit(url).hostname != "geizhals.at":
+            raise BadList(f"{path}: product {name!r} is not a geizhals.at page: {url}")
+        products.append(Product(name, url, Decimal(str(target))))
+    if not products:
+        raise BadList(f"{path}: no [[product]] in it")
+    return products
+
+
+# --- the product page
+
+
+@dataclass(frozen=True)
+class Offer:
+    price: Decimal
+    shop: str
+    in_stock: bool
+
+
+class Unreadable(Exception):
+    """A page that gives no price to trust."""
+
+
+OFFER = re.compile(r'<div\s+class="offer offer--(\w+)[^"]*"\s+id="offer-index-\d+"')
+PRICE = re.compile(r'class="gh_price">\s*€\s*([\d.]+,\d\d)\s*<')
+SHOP = re.compile(r'data-merchant-name="([^"]*)"')
+
+
+def offers(page: str) -> list[Offer]:
+    """Every offer on a Geizhals product page, in page order."""
+    starts = list(OFFER.finditer(page))
+    found = []
+    for this, after in zip(starts, starts[1:] + [None]):
+        block = page[this.end() : after.start() if after else len(page)]
+        price, shop = PRICE.search(block), SHOP.search(block)
+        if not price or not shop:
+            raise Unreadable(f"offer {len(found) + 1} has no price or shop where the layout had them")
+        amount = Decimal(price.group(1).replace(".", "").replace(",", "."))
+        found.append(Offer(amount, html.unescape(shop.group(1)), this.group(1) == "available"))
+    return found
+
+
+def cheapest_in_stock(page: str) -> Offer:
+    listed = offers(page)
+    if not listed:
+        raise Unreadable("no offers on the page: the layout changed, or the page is not a product page")
+    in_stock = [o for o in listed if o.in_stock]
+    if not in_stock:
+        raise Unreadable(f"none of its {len(listed)} offers is in stock")
+    return min(in_stock, key=lambda o: o.price)
+
+
+# --- reaching Geizhals
+
+
+@dataclass(frozen=True)
+class Response:
+    status: int
+    body: str
+    location: str | None = None
+
+
+Fetch = Callable[[str], Response]
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_):
+        return None
+
+
+_opener = urllib.request.build_opener(_NoRedirect)
+
+
+def http_get(url: str) -> Response:
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0",
+            "Accept": "text/html",
+            "Accept-Language": "de-AT,de;q=0.9",
+        },
+    )
+    try:
+        with _opener.open(request, timeout=60) as r:
+            return Response(r.status, r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        location = e.headers.get("Location")
+        return Response(e.code, e.read().decode("utf-8", "replace"), urllib.parse.urljoin(url, location) if location else None)
+
+
+def paced(fetch: Fetch, sleep: Callable[[float], None], clock: Callable[[], float], gap: float = GAP) -> Fetch:
+    """fetch, called no sooner than gap seconds after the previous call ended."""
+    last: float | None = None
+
+    def call(url: str) -> Response:
+        nonlocal last
+        if last is not None and (wait := last + gap - clock()) > 0:
+            sleep(wait)
+        try:
+            return fetch(url)
+        finally:
+            last = clock()
+
+    return call
+
+
+def read_page(url: str, fetch: Fetch) -> str:
+    """The page at url, following one redirect within geizhals.at; anything else is Unreadable."""
+    r = fetch(url)
+    if r.status in (301, 302, 303, 307, 308) and r.location:
+        if urllib.parse.urlsplit(r.location).hostname != "geizhals.at":
+            raise Unreadable(f"redirected off geizhals.at, to {r.location}")
+        r = fetch(r.location)
+    if r.status != 200:
+        first = " ".join(re.sub(r"<[^>]+>", " ", r.body).split())[:120]
+        raise Unreadable(f"HTTP {r.status}" + (f": {first}" if first else ""))
+    return r.body
+
+
+# --- one run
+
+
+@dataclass
+class Result:
+    product: str
+    url: str
+    target: float
+    price: float | None = None
+    shop: str | None = None
+    crossed: bool = False
+    error: str | None = None
+
+
+def last_prices(observations: Path) -> dict[str, Decimal]:
+    """Each product's most recent observed price."""
+    last: dict[str, Decimal] = {}
+    if observations.exists():
+        for line in observations.read_text().splitlines():
+            if line.strip():
+                o = json.loads(line)
+                last[o["product"]] = Decimal(str(o["price"]))
+    return last
+
+
+def crossed(previous: Decimal | None, price: Decimal, target: Decimal) -> bool:
+    return price <= target and (previous is None or previous > target)
+
+
+def mail(product: Product, offer: Offer) -> bool:
+    subject = f"💶 {product.name}: €{offer.price} at {offer.shop} (target €{product.target})"
+    body = f"{product.name} costs €{offer.price} at {offer.shop}, in stock, shipping not included.\n\n{product.url}\n"
+    return subprocess.run([str(BIN / "alert-send"), subject], input=body.encode(), check=False).returncode == 0
+
+
+def watch(
+    products: list[Product],
+    observations: Path | None,
+    fetch: Fetch,
+    send: Callable[[Product, Offer], bool],
+    today: dt.date,
+) -> list[Result]:
+    """Read every product's page once through fetch; with observations, record each price and mail each crossing."""
+    previous = last_prices(observations) if observations else {}
+    results = []
+    for p in products:
+        result = Result(p.name, p.url, float(p.target))
+        results.append(result)
+        try:
+            offer = cheapest_in_stock(read_page(p.url, fetch))
+        except (Unreadable, OSError) as e:
+            result.error = str(e)
+            continue
+        result.price, result.shop = float(offer.price), offer.shop
+        result.crossed = crossed(previous.get(p.name), offer.price, p.target)
+        if observations is None:
+            continue
+        if result.crossed and not send(p, offer):
+            result.error = "the mail of its crossing was not delivered"
+            continue
+        observations.parent.mkdir(parents=True, exist_ok=True)
+        with observations.open("a") as f:
+            line = {"date": today.isoformat(), "product": p.name, "price": result.price, "shop": offer.shop}
+            f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    return results
+
+
+def show(results: list[Result]) -> str:
+    width = max(len(r.product) for r in results)
+    lines = []
+    for r in results:
+        if r.error:
+            lines.append(f"{r.product:<{width}}  unreadable: {r.error}")
+        else:
+            mark = "  ← at or under target" if r.price is not None and r.price <= r.target else ""
+            lines.append(f"{r.product:<{width}}  €{r.price:>8.2f}  {r.shop}  (target €{r.target:.2f}){mark}")
+    return "\n".join(lines)
+
+
+def main(args: Args) -> int:
+    try:
+        products = read_list(args.list)
+    except BadList as e:
+        print(f"{UNIT}: {e}", file=sys.stderr)
+        return 2
+    fetch = paced(http_get, time.sleep, time.monotonic)
+    observations = None if args.dry_run else args.state / "observations.jsonl"
+    results = watch(products, observations, fetch, mail, dt.date.today())
+    print(json.dumps([asdict(r) for r in results], ensure_ascii=False) if args.json else show(results))
+    failed = [r for r in results if r.error]
+    if args.dry_run:
+        return 1 if failed else 0
+    stats = {
+        "read": sum(r.price is not None for r in results),
+        "crossed": [r.product for r in results if r.crossed],
+        "failed": [r.product for r in results if r.error],
+    }
+    argv = [str(BIN / "run-log"), UNIT, "fail" if failed else "ok", "--stats", json.dumps(stats, ensure_ascii=False)]
+    if failed:
+        argv += ["--reason", "; ".join(f"{r.product}: {r.error}" for r in failed)]
+    subprocess.run(argv, check=False)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(tyro.cli(Args, description=__doc__)))

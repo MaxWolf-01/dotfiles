@@ -1,0 +1,162 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: fast
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["tyro"]
+# ///
+"""Check bin/price-watch at its three seams: the product page, the crossing of a target, and the pace of requests.
+
+The page is tests/fixtures/price-watch/geizhals-a3316843.html, the offer list of one live Geizhals.at page.
+Geizhals itself is a stand-in fetcher serving that page, with the price of its cheapest in-stock offer
+(Amazon.at, € 351,92) replaced by the day's price, on a clock that only moves when the tool sleeps.
+"""
+
+import datetime as dt
+import json
+import sys
+import tempfile
+from decimal import Decimal
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from check import bin_module, check, finish  # noqa: E402
+
+pw = bin_module("price-watch")
+PAGE = (Path(__file__).resolve().parent / "fixtures/price-watch/geizhals-a3316843.html").read_text()
+URL = "https://geizhals.at/a3316843.html"
+CANONICAL = "https://geizhals.at/samsung-ssd-990-evo-plus-2tb-mz-v9s2t0bw-mz-v9s2t0b-a3316843.html"
+
+
+# --- the product page
+
+listed = pw.offers(PAGE)
+check("the page's 24 offers are read", 24, len(listed))
+check("the first offer is Amazon.at's, € 351,92, in stock",
+      pw.Offer(Decimal("351.92"), "Amazon.at", True), listed[0])
+check("an offer Geizhals does not mark in stock is not, whatever its text says (haym.infotec: 'abholbereit in 2-4 Werktagen')",
+      pw.Offer(Decimal("366.68"), "haym.infotec", False), listed[1])
+check("the ten offers Geizhals marks in stock are the in-stock ones",
+      ["Amazon.at", "PGV Computer", "reichelt.at", "Alternate.at", "Haustechnik Hochrieder",
+       "computeruniverse.at", "Cyberport.at", "Cyberport Stores Österreich", "notebooksbilliger.at", "Future-X.at"],
+      [o.shop for o in listed if o.in_stock])
+check("the cheapest in-stock offer is Amazon.at's", pw.Offer(Decimal("351.92"), "Amazon.at", True),
+      pw.cheapest_in_stock(PAGE))
+cheaper_but_not_in_stock = PAGE.replace("€ 366,68", "€ 99,00")
+check("a cheaper offer that is not in stock is passed over", Decimal("351.92"),
+      pw.cheapest_in_stock(cheaper_but_not_in_stock).price)
+check("a price above € 999 is read with its thousands separator", Decimal("1351.92"),
+      pw.offers(PAGE.replace("€ 351,92", "€ 1.351,92"))[0].price)
+
+
+def unreadable(page: str) -> str | None:
+    try:
+        pw.cheapest_in_stock(page)
+    except pw.Unreadable as e:
+        return str(e)
+    return None
+
+
+check("a page with no offer in stock is unreadable", "none of its 24 offers is in stock",
+      unreadable(PAGE.replace("offer--available", "offer--shortly")))
+check("a page whose offers the layout no longer finds is unreadable", True,
+      unreadable(PAGE.replace("offer-index-", "row-")) is not None)
+check("an offer whose price moved out of its place is unreadable", True,
+      unreadable(PAGE.replace('class="gh_price"', 'class="price"')) is not None)
+
+
+# --- one run, against a stand-in Geizhals
+
+
+class Geizhals:
+    """Serves the fixture at CANONICAL, redirects URL there, and answers what it is told to for anything else."""
+
+    def __init__(self, clock):
+        self.clock = clock
+        self.calls: list[tuple[float, str]] = []
+        self.price = "€ 351,92"
+        self.answers: dict[str, pw.Response] = {}
+
+    def __call__(self, url):
+        self.calls.append((self.clock.now, url))
+        self.clock.now += 1.5  # a request takes time, which the pace counts from its end
+        if url in self.answers:
+            return self.answers[url]
+        if url == URL:
+            return pw.Response(301, "", CANONICAL)
+        return pw.Response(200, PAGE.replace("€ 351,92", self.price))
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+PRODUCT = pw.Product("990 EVO Plus 2TB", CANONICAL, Decimal("250"))
+
+
+def run_days(prices: list[str], mail_works=lambda day: True) -> tuple[list[int], list[dict]]:
+    """The days, counted from 0, whose run mailed, and the observations left, one run a day at the given prices."""
+    with tempfile.TemporaryDirectory() as tmp:
+        observations = Path(tmp) / "observations.jsonl"
+        mailed = []
+        for day, price in enumerate(prices):
+            clock = Clock()
+            geizhals = Geizhals(clock)
+            geizhals.price = price
+
+            def send(product, offer, day=day):
+                if mail_works(day):
+                    mailed.append(day)
+                return mail_works(day)
+
+            pw.watch([PRODUCT], observations, pw.paced(geizhals, clock.sleep, lambda: clock.now), send,
+                     dt.date(2027, 1, 1) + dt.timedelta(days=day))
+        return mailed, [json.loads(line) for line in observations.read_text().splitlines()]
+
+
+mailed, seen = run_days(["€ 351,92", "€ 260,00", "€ 250,00", "€ 240,00", "€ 249,99", "€ 255,00", "€ 230,00"])
+check("a product is mailed the day it crosses its target, not while it stays under, and again once it has risen and fallen back",
+      [2, 6], mailed)
+check("each day's cheapest in-stock offer is kept",
+      [{"date": "2027-01-01", "product": "990 EVO Plus 2TB", "price": 351.92, "shop": "Amazon.at"},
+       {"date": "2027-01-02", "product": "990 EVO Plus 2TB", "price": 260.0, "shop": "Amazon.at"}],
+      seen[:2])
+check("the first price ever seen under target is a crossing", [0], run_days(["€ 240,00", "€ 230,00"])[0])
+
+mailed, seen = run_days(["€ 300,00", "€ 240,00", "€ 240,00"], mail_works=lambda day: day != 1)
+check("a crossing whose mail was not delivered is mailed on the next run", [2], mailed)
+check("and the day it failed keeps no observation", ["2027-01-01", "2027-01-03"], [o["date"] for o in seen])
+
+with tempfile.TemporaryDirectory() as tmp:
+    observations = Path(tmp) / "observations.jsonl"
+    clock = Clock()
+    geizhals = Geizhals(clock)
+    banned = "https://geizhals.at/banned-a1.html"
+    geizhals.answers[banned] = pw.Response(429, "<h1>Too Fast, you are temporarily banned</h1>")
+    products = [pw.Product("short", URL, Decimal("400")), pw.Product("banned", banned, Decimal("400")),
+                PRODUCT, pw.Product("other", CANONICAL + "?v=2", Decimal("100"))]
+    results = pw.watch(products, observations, pw.paced(geizhals, clock.sleep, lambda: clock.now),
+                       lambda p, o: True, dt.date(2027, 1, 1))
+
+    gaps = [later[0] - (earlier[0] + 1.5) for earlier, later in zip(geizhals.calls, geizhals.calls[1:])]
+    check("every request to Geizhals starts at least 30 s after the one before it ended, a redirect's included",
+          True, all(g >= 30 for g in gaps))
+    check("each product's page is asked for once, and a short URL once more at the page it redirects to",
+          [URL, CANONICAL, banned, CANONICAL, CANONICAL + "?v=2"], [url for _, url in geizhals.calls])
+    check("a ban is a product that could not be read, never a price",
+          {"price": None, "error": "HTTP 429: Too Fast, you are temporarily banned"},
+          {"price": results[1].price, "error": results[1].error})
+    check("the products after a failed one are still read", [351.92, 351.92, 351.92],
+          [r.price for r in results if r.product != "banned"])
+    check("the unreadable product leaves no observation", ["short", "990 EVO Plus 2TB", "other"],
+          [json.loads(line)["product"] for line in observations.read_text().splitlines()])
+
+    redirect_off_site = pw.Product("away", "https://geizhals.at/away-a2.html", Decimal("1"))
+    geizhals.answers[redirect_off_site.url] = pw.Response(302, "", "https://example.com/")
+    away = pw.watch([redirect_off_site], None, geizhals, lambda p, o: True, dt.date(2027, 1, 1))[0]
+    check("a redirect off geizhals.at is not followed", "redirected off geizhals.at, to https://example.com/", away.error)
+
+finish()
