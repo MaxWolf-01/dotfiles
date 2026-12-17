@@ -91,7 +91,7 @@
   # not working memory.
   boot.kernel.sysctl."vm.swappiness" = 10;
 
-  environment.systemPackages = with pkgs; [ git jq rsync htop ];
+  environment.systemPackages = with pkgs; [ git jq rsync htop btop ];
 
   time.timeZone = "Europe/Vienna";
   i18n.defaultLocale = "en_US.UTF-8";
