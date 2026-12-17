@@ -37,7 +37,10 @@
 #          Without --tty the command's stdin is empty and its stdout and
 #          stderr are a pipe, so a question read from stdin fails the job
 #          instead of waiting, and the log holds no colours or redraws. A
-#          prompt that opens /dev/tty (sudo, ssh) still waits in the pane.
+#          command that reads from the pane's terminal or changes its settings
+#          (sudo or ssh opening /dev/tty for a prompt) is stopped by the
+#          kernel as it asks, and from then on it is treated as a --tty job:
+#          it is given the terminal, asks in the pane, and waits for max.
 #          --tty gives the command the pane's terminal, for a prompt a human
 #          answers after `tmux attach`; the log is then a copy of the pane.
 #          While a --tty job runs, a desktop notification says it waits for
@@ -50,11 +53,14 @@
 #          forgets the job and exits with the command's own code. One still
 #          running is left running: `call` prints its log so far, then a last
 #          line `job <name> is still running after <SECS>s: ...`, and exits 0;
-#          `job probe` lists it as running. A call that is interrupted
-#          (INT, TERM, HUP) inside the window stops the job and exits 130; one
-#          whose runner dies there without a status line exits 4. A job that
-#          ends inside the window sends its agent no message: the call
-#          returns its output.
+#          `job probe` lists it as running. A command that asks for the
+#          terminal (above) ends the window at once: `call` prints its log so
+#          far, then a last line `job <name> waits for input in its pane,
+#          which tmux attach -t job-<name> reaches: ...`, and exits 0. A
+#          call that is interrupted (INT, TERM, HUP) inside the window stops
+#          the job and exits 130; one whose runner dies there without a
+#          status line exits 4. A job that ends inside the window sends its
+#          agent no message: the call returns its output.
 #          Output past 10000 characters, the command's or a running one's so
 #          far, is not printed: in its place `call` prints one line saying the
 #          exit (for a command that ended), the output's size in lines and
@@ -125,7 +131,8 @@
 #   prev/    the previous run's log, meta and status, moved here when a run
 #            replaced it
 #   meta     written by the runner on entry, one key=value per line: pid,
-#            started, cwd, awake, tty (1 for --tty, else 0), session (the
+#            started, cwd, awake, tty (1 for --tty or a command that asked
+#            for the terminal, else 0), session (the
 #            caller's $CLAUDE_CODE_SESSION_ID, empty when it has none), agent
 #            (its $CLAUDE_PID), agent_started (that process's start, in clock
 #            ticks as /proc has it) and agent_pane (its $TMUX_PANE), each
@@ -252,7 +259,7 @@ cmd_call() {
     [ -n "$interrupted" ] && { ( cmd_stop "$name" ) >/dev/null 2>&1; exit 130; }
     pid=$(metaval pid "$meta")
     ends=$(( $(usecs) + within * 1000000 ))
-    while [ ! -f "$status" ] && [ "$(usecs)" -lt "$ends" ]; do
+    while [ ! -f "$status" ] && [ "$(usecs)" -lt "$ends" ] && [ "$(metaval tty "$meta")" != 1 ]; do
         if [ "$(job_state "$status" "$pid")" = gone ]; then
             output "exit 4, " ""
             echo "job: $name's runner $pid died without a status line" >&2
@@ -262,17 +269,21 @@ cmd_call() {
     done
     trap - INT TERM HUP
     # Whichever of the call and the runner takes `claim` first says how the end is told: the runner, once its status
-    # line is written, so the call returns the output; the call, once its window is over, so a message tells it.
+    # line is written, so the call returns the output; the call, once its window is over or the command waits for
+    # input, so a message tells it.
     if [ -f "$status" ] || ! mkdir "$dir/claim" 2>/dev/null; then
         rc=$(exit_of "$status")
         output "exit ${rc:-1}, " ""
         forget
         exit "${rc:-1}"
     fi
-    output "" " so far"
+    # The line starts a line of its own, after a prompt left without a newline.
+    output "" " so far" | sed '$a\'
+    state="is still running after ${within}s"
+    [ "$(metaval tty "$meta")" = 1 ] && state="waits for input in its pane, which \`tmux attach -t $session\` reaches"
     told=
     [ -n "$(metaval agent "$meta")" ] && told=", and a message will say when it ends"
-    echo "job $name is still running after ${within}s: \`job wait $name\` waits for its end, \`job log $name\` reads its output, \`job stop $name\` ends it$told"
+    echo "job $name $state: \`job wait $name\` waits for its end, \`job log $name\` reads its output, \`job stop $name\` ends it$told"
 }
 
 # output <before> <after>: the job's log as a call returns it, whole up to 10000 characters, and past that a line
@@ -386,19 +397,8 @@ cmd_exec() {
     printf 'pid=%s\nstarted=%s\ncwd=%s\nawake=%s\ntty=%s\nsession=%s\nagent=%s\nagent_started=%s\nagent_pane=%s\ncmd=%s\n' \
         "$$" "$(iso)" "$PWD" "$awake" "$tty" "$agent_session" "$agent" "$agent_started" "$caller_pane" "$*" > "$meta"
     started=$(now)
-    # The notification goes with the runner too, should it die before the
-    # withdraw below: notify watches the process that raised it. The withdraw
-    # follows any raise, as one that failed late may still have shown it.
     notifies=0
-    if [ "$tty" = 1 ] && command -v notify >/dev/null; then
-        notifies=1
-        as_caller notify raise "job-$name" --tmux "$session" "job $name waits for you" "$(printf '%s' "$*" | redact)" 2>/dev/null
-    fi
-    # The command runs in the foreground, in the runner's process group, so
-    # Ctrl-C in the pane and `job stop` reach it and the runner alike. Not as a
-    # background `&` to wait on: bash starts a background command with SIGINT
-    # and SIGQUIT ignored, which every process under it inherits, so Ctrl-C in
-    # the pane, or a `timeout -s INT` the command uses itself, never lands.
+    [ "$tty" = 1 ] && waits_on_max "$@"
     # The traps only keep the runner alive until the command has ended, so the
     # status line holds the command's own exit, whatever it made of the signal;
     # a child of a shell gets back the default action of every signal it traps.
@@ -419,11 +419,12 @@ cmd_exec() {
     wrap=()
     [ "$awake" = 1 ] && command -v nosleep >/dev/null && wrap=(nosleep --why "job $name")
     if [ "$tty" = 1 ]; then
+        # In the foreground, in the runner's process group, so Ctrl-C in the
+        # pane and `job stop` reach it and the runner alike.
         tmux pipe-pane -t "$TMUX_PANE" "cat >> $(printf %q "$log")"
         "${wrap[@]}" env -i -- "${caller_env[@]}" "$@"
         rc=$?
         tmux pipe-pane -t "$TMUX_PANE"
-        [ "$notifies" = 0 ] || as_caller notify withdraw "job-$name"
     else
         # $! is unset after a process substitution on a command's own redirect
         # inside a function, hence the exec. tee is not a pipeline stage, which
@@ -435,13 +436,25 @@ cmd_exec() {
         # The redirects sit inside nosleep so systemd-inhibit's own failure
         # message stays out of the log. The command does not get tee's fd: a
         # daemon it starts with its output sent elsewhere would hold tee open.
-        "${wrap[@]}" bash -c 'exec "$@" </dev/null 2>&1' job-exec env -i -- "${caller_env[@]}" "$@" >&"$out" {out}>&-
-        rc=$?
+        # The command is a job of the runner's, in a process group of its own
+        # in the background of the pane's terminal, so one that reads from the
+        # terminal or changes its settings (a password prompt, a host key
+        # question) is stopped by the kernel with SIGTTIN or SIGTTOU, and
+        # `wait` returns. With job control on, bash leaves SIGINT and SIGQUIT
+        # at their default in a job it starts, and the runner hands Ctrl-C in
+        # the pane on to the command's group.
+        set -m
+        "${wrap[@]}" bash -c 'exec "$@" </dev/null 2>&1' job-exec env -i -- "${caller_env[@]}" "$@" >&"$out" {out}>&- &
+        command=$!
         exec {out}>&-
+        trap 'kill -INT -- "-$command" 2>/dev/null' INT
+        await_command "$@"
+        set +m
         # The runner gives tee up to 2 s to copy the last lines before the status
         # line says the job is done, without waiting on a child still writing.
         for _ in $(seq 20); do kill -0 "$copy" 2>/dev/null && sleep 0.1 || break; done
     fi
+    [ "$notifies" = 0 ] || as_caller notify withdraw "job-$name"
     [ -z "$reminder" ] || kill_tree "$reminder"
     # Written aside and moved into place, so whoever sees the file sees it whole.
     secs=$(( $(now) - started ))
@@ -452,6 +465,35 @@ cmd_exec() {
             "${message_wait:-86400}"
     fi
     exit "$rc"
+}
+
+# Waits for $command to end, its exit in rc. A stop for the terminal marks the job as waiting on max and puts the
+# command in the foreground, where it asks again in the pane. Any other stop is someone's to continue. `wait` returns
+# at once for a stopped job, with the signal that stopped it.
+await_command() {
+    local state
+    wait "$command"
+    rc=$?
+    while kill -0 "$command" 2>/dev/null; do
+        read -r state _ < <(sed 's/.*) //' "/proc/$command/stat" 2>/dev/null)
+        case $state$(kill -l "$rc" 2>/dev/null) in
+            TTTIN|TTTOU) waits_on_max "$@"; fg %?job-exec >/dev/null ;;
+            TSTOP|TTSTP) wait -f "$command" ;;
+            *) wait "$command" ;;
+        esac
+        rc=$?
+    done
+}
+
+# The job waits on max: its meta says tty=1, and a desktop notification says so. The notification goes with the
+# runner too, should it die before the withdraw: notify watches the process that raised it. The withdraw follows any
+# raise, as one that failed late may still have shown it.
+waits_on_max() {
+    [ "$notifies" = 1 ] && return
+    sed -i '0,/^tty=0$/s//tty=1/' "$meta"
+    command -v notify >/dev/null || return
+    notifies=1
+    as_caller notify raise "job-$name" --tmux "$session" "job $name waits for you" "$(printf '%s' "$*" | redact)" 2>/dev/null
 }
 
 # --- messages to the agent that started the job
@@ -634,14 +676,11 @@ cmd_stop() {
     pid=$(metaval pid "$meta")
     [ "$(job_state "$status" "$pid")" = running ] || die "$name is not running"
     # The pane shell runs the runner as a job, so the runner leads its own
-    # process group and the command sits in it: one signal reaches both.
-    pgid=$(ps -o pgid= -p "$pid" | tr -d ' ')
-    if [ "$pgid" = "$pid" ]; then
-        kill -TERM -- "-$pgid"
-    else
-        pkill -TERM -P "$pid"
-        kill -TERM "$pid"
-    fi
+    # process group, and a command it runs as a job leads another: a signal to
+    # each group reaches the runner, the command and what the command started.
+    for group in $(ps -o pgid= -p "$pid" --ppid "$pid" | sort -u); do
+        kill -TERM -- "-$group"
+    done
     for _ in $(seq 60); do
         [ -f "$status" ] && { echo "stopped $name  $(cat "$status")"; return; }
         sleep 0.5
