@@ -18,6 +18,7 @@ let
 
   mirrorPath = lib.makeBinPath (with pkgs; [
     bash coreutils gnugrep git gh openssh jq # jq: bin/run-log builds its line with it
+    git-lfs # an LFS repo's git hooks call git-lfs by name, and fail a clone without it
   ]);
 
   sshAuthSock = "/run/user/1000/ssh-agent";
