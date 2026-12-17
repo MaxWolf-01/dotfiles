@@ -13,6 +13,7 @@
   imports = [
     (modulesPath + "/profiles/qemu-guest.nix")
     ./journald.nix
+    ./docker-public-filter.nix
   ];
 
   disko.devices.disk.main = {
@@ -52,8 +53,9 @@
   # written in by hand; nothing here serves or needs it.
   networking.useDHCP = true;
 
-  # The tailnet is the only way in: the Hetzner firewall in front of each server
-  # is the real gate, and Docker's published ports bypass this one anyway.
+  # The tailnet is the only way in. The Hetzner firewall in front of each server
+  # filters first; this one keeps a wrong rule there from opening the host, and
+  # docker-public-filter.nix does the same for Docker's published ports.
   networking.firewall = {
     enable = true;
     trustedInterfaces = [ "tailscale0" ];
