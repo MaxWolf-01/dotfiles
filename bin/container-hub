@@ -344,6 +344,7 @@ Examples:
     container-hub --socket /tmp/hub.sock --port 18377 --state /tmp/hub-state --copies /tmp/copies
 """
 
+import contextvars
 import ctypes
 import errno
 import fcntl
@@ -496,6 +497,9 @@ class Args:
     of its own socket."""
     copies: Path = Path("~/.local/share/session-copies")
     """Where bin/session-copies keeps the other hosts' sessions as this host last pulled them, a directory per host."""
+    lifelog: Path | None = None
+    """lifelog's package, whose views this hub lists the life items of what waits on the user from: on the host that
+    holds lifelog's sources alone, since a hub that relays this one lists them from here."""
     pull: str = ""
     """The command, as a shell would split it, that pulls the peers' session copies once, which this hub runs once a
     peer has released sessions to it; with none, they move here at the copies' next pull."""
@@ -1764,6 +1768,117 @@ def reports_answer() -> dict:
     return {"days": REPORT_DAYS, "reports": reports()}
 
 
+# ---- the queue of what waits on the user: what the hub tab marked of its items, and the life items lifelog lists
+
+QUEUE_KEPT = 60 * 86400
+"""Seconds a mark on an item of the queue is kept: one on an item that has gone since is let go after it."""
+
+
+def queue_file() -> Path:
+    return STATE / "queue.json"
+
+
+def queue_marks() -> dict[str, dict]:
+    """What the user marked of the queue's items, by the item's id as the hub tab names it: {"sig", "at", "dismissed"?,
+    "place"?}. "sig" is the item as it stood when marked, by which the tab lets the mark lapse once the item changes."""
+    marks = read_json(queue_file())
+    return marks if isinstance(marks, dict) else {}
+
+
+def queue_mark(body: dict) -> tuple[int, dict]:
+    """The user dismissed an item of the queue, or took it back, or placed it in a quadrant of the matrix ([urgent,
+    important]), or put it back where the rules place it: what a body leaves out stays as it was."""
+    item, sig = body.get("id"), body.get("sig")
+    if not isinstance(item, str) or not item or not isinstance(sig, str):
+        return 400, {"error": "a mark names its item's id and sig"}
+    place = body.get("place")
+    if "place" in body and place is not None and not (isinstance(place, list) and len(place) == 2 and set(place) <= {0, 1}):
+        return 400, {"error": f"no place {place!r}: a quadrant is [urgent, important], each 0 or 1"}
+    with lock:
+        marks = {k: m for k, m in queue_marks().items() if m.get("at", 0) > time.time() - QUEUE_KEPT}
+        mark = {k: v for k, v in marks.get(item, {}).items() if k in ("dismissed", "place")} if marks.get(item, {}).get("sig") == sig else {}
+        if "dismissed" in body:
+            mark["dismissed"] = bool(body["dismissed"])
+        if "place" in body:
+            mark["place"] = place
+        mark = {k: v for k, v in mark.items() if v}
+        if mark:
+            marks[item] = {"sig": sig, "at": time.time(), **mark}
+        else:
+            marks.pop(item, None)
+        write_json(queue_file(), marks)
+    broadcast({"type": "queue"})
+    return 200, {"ok": True, "queue": marks}
+
+
+LIFELOG: list[str] = []
+"""The command that runs lifelog, which `sql --json <query>` follows; none where this hub lists no life items (--lifelog)."""
+LIFE_EVERY = 300.0
+"""Seconds the life items are kept before a read of the hub asks lifelog again: its collectors write every few hours,
+and tell no one."""
+LIFE_WAIT = 60.0
+"""Seconds one query of lifelog's may take."""
+LIFE_SOURCES = {
+    # the calendar's events of the next two days, an appointment each; Moodle's feed holds the deadlines, a to-do each
+    "calendar": "SELECT calendar, title, epoch(start_at) AS start FROM calendar WHERE NOT dropped AND NOT all_day "
+                "AND start_at BETWEEN now() AND now() + INTERVAL 2 DAY ORDER BY start_at",
+    # Jarvis's follow-ups that surface within a week
+    "followup": "SELECT title, epoch(CAST(next_surface AS TIMESTAMP)) AS due FROM followups "
+                "WHERE status = 'pending' AND next_surface <= current_date + INTERVAL 7 DAY ORDER BY next_surface",
+}
+"""Each source of life items, by the query of lifelog's views that lists them (`lifelog <view> --help` has a view's
+columns)."""
+DEADLINE_FEEDS = ("moodle",)
+"""The calendar feeds whose events are deadlines, not times to be somewhere."""
+LIFE = {"items": [], "failed": [], "at": None}
+"""The life items as lifelog last listed them, the sources that failed then and why, and when that was."""
+life_asking = threading.Lock()
+
+
+def life_answer() -> dict:
+    """The life items as last listed, asking lifelog again in the background once they are LIFE_EVERY old: a read of the
+    hub never waits on it. Empty where this hub lists none."""
+    if LIFELOG and (LIFE["at"] is None or time.time() - LIFE["at"] > LIFE_EVERY) and life_asking.acquire(blocking=False):
+        threading.Thread(target=refresh_life, daemon=True).start()
+    return dict(LIFE)
+
+
+def refresh_life() -> None:
+    """Every source asked once, and the hub tabs told where what lifelog lists changed."""
+    try:
+        items, failed = [], []
+        for source, query in LIFE_SOURCES.items():
+            try:
+                items += life_items(source, lifelog_rows(query))
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as e:
+                failed.append({"source": source, "why": str(e)[-300:]})
+        changed = (items, failed) != (LIFE["items"], LIFE["failed"])
+        LIFE.update(items=items, failed=failed, at=time.time())
+        if changed:
+            broadcast({"type": "life"})
+    finally:
+        life_asking.release()
+
+
+def lifelog_rows(query: str) -> list[dict]:
+    """A query's rows, as `lifelog sql --json` prints them: a JSON array, or an object a line."""
+    done = subprocess.run([*LIFELOG, "sql", "--json", query], capture_output=True, text=True, timeout=LIFE_WAIT)
+    if done.returncode:
+        raise ValueError(f"lifelog exited {done.returncode}: {done.stderr.strip() or done.stdout.strip()}")
+    text = done.stdout.strip()
+    return json.loads(text) if text.startswith("[") else [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def life_items(source: str, rows: list[dict]) -> list[dict]:
+    """A source's rows as the queue's items: {"id", "source", "title", "detail", "at"} for an appointment, where the
+    user has to be at a time, and "due" in its stead for what has to be done by one."""
+    if source == "calendar":
+        return [{"id": f"calendar:{r['calendar']}:{r['title']}:{r['start']:.0f}", "source": r["calendar"], "title": r["title"],
+                 "detail": f"{r['calendar']} calendar", **({"due": r["start"]} if r["calendar"] in DEADLINE_FEEDS else {"at": r["start"]})}
+                for r in rows]
+    return [{"id": f"{source}:{r['title']}", "source": source, "title": r["title"], "detail": "", "due": r.get("due")} for r in rows]
+
+
 def load(key: str) -> dict | None:
     data = read_json(state_file(key))
     return data if isinstance(data, dict) else None
@@ -2168,6 +2283,7 @@ def unit_view(key: str, live: dict[str, dict], memo: dict, unkept: dict | None =
             "project": tracker.repo if tracker else Path(cwd).name.lstrip(".") if cwd else "",
             "first": min((m["first"] for m in kept), default=0), "visited": data.get("visited") or 0,
             "status_line": said["status_line"], "needs_you": needs_you(state, said, data.get("visited") or 0),
+            "asks": said["asks"] if state in LIVE_STATES else [],
             "background": background(session, entry, memo) if session else [],
             "refused": list(transcript_read(session, memo).refused) if session else [],
             "runs": still_runs(session, entry, memo) if entry else [],
@@ -2290,7 +2406,7 @@ def last_turn(session_page: Path | None, entry: dict | None, memo: dict) -> floa
 
 
 PAGE_SAYS: dict[Path, tuple[tuple, dict]] = {}
-NOTHING_SAID = {"questions": 0, "todos": 0, "recorded": 0, "status_line": ""}
+NOTHING_SAID = {"questions": 0, "todos": 0, "recorded": 0, "status_line": "", "asks": []}
 
 
 def page_says(directory: Path | None, reader) -> dict:
@@ -2311,20 +2427,49 @@ def page_says(directory: Path | None, reader) -> dict:
     written = lambda t: datetime.fromtimestamp(records[t.path].st_mtime, UTC) if t.path in records else None
     try:
         session = reader.read_session(directory, Path(os.devnull))
-        turns = [replace(t, written=written(t)) for t in session.turns]
+        session = replace(session, turns=tuple(replace(t, written=written(t)) for t in session.turns))
+        turns = list(session.turns)
         newest = reader.in_order(turns, list(session.chats))[-1:]
     except (reader.RecordError, OSError) as e:  # a record the reader refuses, which the session's own hooks send back
         print(f"reading {directory}: {e}", file=sys.stderr, flush=True)
         said = NOTHING_SAID
     else:
-        said = {"questions": len(reader.open_questions(session)),
-                # a reader from before to-dos has none to count
-                "todos": len(reader.open_todos(session)) if hasattr(reader, "open_todos") else 0,
+        questions = reader.open_questions(session)
+        todos = reader.open_todos(session) if hasattr(reader, "open_todos") else []  # a reader from before to-dos has none
+        said = {"questions": len(questions), "todos": len(todos), "asks": asks(reader, session, questions, todos),
                 "recorded": max((t.written.timestamp() for t in turns if t.written), default=0),
                 "status_line": "" if not newest else plain(reader, first_line(newest[0].reply) if isinstance(newest[0], reader.Chat)
                                                            else newest[0].headline)}
     PAGE_SAYS[directory] = signature, said
     return said
+
+
+def asks(reader, session, questions: list, todos: list) -> list[dict]:
+    """The open questions and to-dos as the session page's cards hold them, rendered by its own reader as it renders the
+    page, so that a link resolves from the session's repo root: each one's handle, its kind, its headline, detail and
+    recap as HTML, a question's options, and the artefacts it leans on as the page links them. Where the record asking
+    it was written, by its file's time, is when it last changed. A reader from before a field has it empty."""
+    def one(turn, item, kind: str) -> dict:
+        links = [{"text": reader.strip_tags(reader.inline(link.text, paths=False)).strip() or link.path,
+                  "href": reader.href(link.path, session.root, session.directory)} for link in getattr(item, "links", ())]
+        return {"handle": item.handle, "kind": kind, "turn": turn.key,
+                "written": turn.written.timestamp() if turn.written else 0,
+                "headline": reader.inline(item.headline), "detail": reader.inline(getattr(item, "detail", "")),
+                "recap": reader.block(item.recap) if getattr(item, "recap", "") else "",
+                "options": [{"letter": o.letter, "text": reader.inline(o.text)} for o in getattr(item, "options", ())],
+                "links": links}
+
+    def rendered() -> list[dict]:
+        for var, value in (("ROOT", session.root), ("DIRECTORY", session.directory)):
+            if hasattr(reader, var):
+                getattr(reader, var).set(value)
+        if all(hasattr(reader, name) for name in ("NAMES", "qualified", "AGENT")):
+            reader.NAMES.set(reader.qualified.cites(session.root / reader.AGENT))
+        return [one(t, q, "question") for t, q in questions] + [one(t, d, "todo") for t, d in todos]
+
+    if not all(hasattr(reader, f) for f in ("href", "block")):
+        return []
+    return contextvars.copy_context().run(rendered)
 
 
 BLOCK_MARKER = re.compile(r"^(?:#+|>|[-*+]|\d+\.)\s+")
@@ -2345,6 +2490,10 @@ def first_line(markdown: str) -> str:
 def plain(reader, markdown: str) -> str:
     """One line of markdown as text, rendered as the session page renders a headline, then stripped of its tags."""
     return reader.strip_tags(reader.inline(markdown, paths=False)).strip()
+
+
+LIVE_STATES = ("idle", "busy", "waiting")
+"""The states of a session that can still take an answer: once ended, what its page asks waits on no one."""
 
 
 def needs_you(state: str | None, said: dict, visited: float) -> dict | None:
@@ -5236,7 +5385,13 @@ ROUTES = (
           doc="""{"path"}: from a local tool only, serve a page with what sits beside it, or a
           directory with everything under it, without making it a member. Answers {"url"}, at
           the hub's --url."""),
-    Route("GET", "/api/hub", lambda h: (200, {**rail_index(view := hub_view()), "accounts": account_names(view, *accounts()), "host": HOST, "peers": sorted(PEERS)}),
+    Route("POST", "/api/queue", lambda h: queue_mark(h.json()),
+          doc="""{"id", "sig", "dismissed"?, "place"?}: the user dismissed an item of what waits on them (true), or took
+          it back (false); placed it in a quadrant of the matrix ([urgent, important], each 0 or 1), or put it back
+          where the rules place it (null). A mark is kept with the item's "sig", and one under another sig is let go.
+          Answers {"ok", "queue"}, the marks as GET /api/hub has them."""),
+    Route("GET", "/api/hub", lambda h: (200, {**rail_index(view := hub_view()), "accounts": account_names(view, *accounts()), "host": HOST, "peers": sorted(PEERS),
+                                              "queue": queue_marks(), "life": life_answer()}),
           doc="""{"units": [...], "usage": [...], "spender", "agent_hours", "accounts"}: the rail's index. Every unit, the numbered ones
           first in the rail's order, then the loose pages, then the ended, the latest turn first,
           then the dismissed, the latest used first, as /api/u/<key> has it but for its details:
@@ -5246,7 +5401,11 @@ ROUTES = (
           account's plan, where a session has any; "spender", the quota spender's state where it
           runs on this host (`quota-spender --help`), else null; "agent_hours", what this host
           counts (`agent-hours --help`, its JSON), null before it has or where there are none;
-          "accounts", what each account's directory is called; "host", this host's name, and "peers", the hosts it relays."""),
+          "accounts", what each account's directory is called; "host", this host's name, and "peers", the hosts it relays.
+          "queue", what the user marked of what waits on them (POST
+          /api/queue), by item; "life", the life items lifelog lists where this hub reads it
+          (--lifelog): {"items": [{"id", "source", "title", "detail", "at" or "due"}], "failed":
+          [{"source", "why"}], "at"}, "at" an appointment's start and "due" a deadline."""),
     Route("GET", "/api/sessions", lambda h: (200, own_sessions()),
           doc="""every session the search lists of this host's: {"accounts", "sessions": [[id, title,
           its account's place in "accounts", when its transcript was last written]], "unread"},
@@ -5272,7 +5431,9 @@ ROUTES = (
           "context" (its running session's context use, and the model and effort it runs on, as the
           statusline last had them),
           "last", "number", "status_line", "needs_you" ({"questions", "todos", "unseen"},
-          where it needs you), "tty_job" (the --tty job it started that waits on you, the one
+          where it needs you), "asks" (its session page's open questions and to-dos while it runs,
+          as its cards hold them: [{"handle", "kind", "turn", "written", "headline", "detail",
+          "recap", "options": [{"letter", "text"}], "links": [{"text", "href"}]}], the words HTML), "tty_job" (the --tty job it started that waits on you, the one
           waiting longest: {"job", "command", "at"}), "board", "worked_on" (the tickets the board
           marks),
           "dismissed", "unlisted" (dismissed, and taken off the rail's list of those), "pinned"
@@ -6468,6 +6629,8 @@ def main(args: Args) -> None:
     HOST = args.host
     COPIES = args.copies.expanduser().absolute()
     PULL = args.pull
+    if args.lifelog:
+        LIFELOG[:] = ["uv", "run", "--quiet", "--project", str(args.lifelog.expanduser()), "lifelog"]
     for peer in args.peer:
         name, _, path = peer.partition("=")
         if not name or not path or "/" in name or name == HOST:

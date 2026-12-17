@@ -70,6 +70,10 @@ in
       the hub on 127.0.0.1:8377 as well, for a browser on this host. Every
       user of the host can open that port, so it is only for a host where all
       of them are max'';
+    lifelog = lib.mkEnableOption ''
+      the life items in the queue of what waits on max, read from lifelog in
+      secrets/ (the hub's --lifelog). Only on the host that holds lifelog's
+      sources: a hub that relays this one lists them from here'';
     url = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -184,6 +188,7 @@ in
           ++ lib.optionals cfg.loopback [ "--port" port ]
           ++ lib.optionals (cfg.url != null) [ "--url" cfg.url ]
           ++ lib.optionals (cfg.tailnet != null) [ "--tailnet" cfg.tailnet ]
+          ++ lib.optionals cfg.lifelog [ "--lifelog" "${dotfiles}/secrets/lifelog" ]
           ++ lib.optionals (peers != { }) ([ "--peer" ] ++ lib.mapAttrsToList (name: _: "${name}=${peerSocket name}") peers)
           ++ lib.optionals (peers != { }) [ "--pull" "${config.systemd.user.systemctlPath} --user start session-copies.service" ]);
         # "-": the hub never waits on tailscale, so a laptop offline or with
