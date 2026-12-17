@@ -113,6 +113,13 @@
       power-button-action = "interactive";
     };
 
+    # gsd-housekeeping notifies about a filesystem only once it is under both
+    # bounds: the default pair (5%, 1 GB) speaks when a large disk is all but full.
+    "org/gnome/settings-daemon/plugins/housekeeping" = {
+      free-percent-notify = 0.1;
+      free-size-gb-no-notify = 25;
+    };
+
     # Window management keybindings
     "org/gnome/desktop/wm/keybindings" = {
       minimize = [ "<Super>m" ];
