@@ -52,7 +52,9 @@ install:
 KILL_AFTER = 10
 
 # Each file runs in a systemd scope of its own, killed whole once the file ends, so nothing it started outlives it,
-# whatever session it moved that to. The scope's own deadline kills it where the make running it was killed first.
+# whatever session it moved that to. Its TMPDIR is a directory of its own, removed once the scope is killed, with a path
+# short enough for the unix sockets the tests make under it.
+# The scope's own deadline kills it where the make running it was killed first.
 # A tmux pane runs in a scope of tmux's own, and ends on the hangup its server's death sends it.
 # A sub-make given no files would run the default goal instead.
 run-files = $(if $(2),$(NICE) $(MAKE) --no-print-directory -k $(1) RESULTS=$$results TIMEOUT=$(TIMEOUT) KILL_AFTER=$(KILL_AFTER) $(patsubst %,run/%,$(2));)
@@ -63,10 +65,11 @@ run/%:
 	if grep -q '^# /// script' $* && ! uv sync --script $* --quiet; then \
 		echo "$*: its dependencies did not install" >> "$(RESULTS)/failed"; exit 0; \
 	fi; \
-	start=$$(date +%s); unit="test-$$(systemd-escape -- '$*')-$$$$"; \
-	( systemd-run --user --scope --quiet --collect --unit="$$unit" -p RuntimeMaxSec=$$(( $(TIMEOUT) + $(KILL_AFTER) + 30 )) \
-		timeout -k $(KILL_AFTER) $(TIMEOUT) ./$* < /dev/null 2>&1; rc=$$?; \
-		systemctl --user kill --signal=SIGKILL "$$unit.scope" 2>/dev/null; exit $$rc ) | tee "$$log"; rc=$${PIPESTATUS[0]}; \
+	start=$$(date +%s); unit="test-$$(systemd-escape -- '$*')-$$$$"; scratch=$$(mktemp -d /tmp/t.XXXXXX); \
+	( TMPDIR=$$scratch systemd-run --user --scope --quiet --collect --unit="$$unit" \
+		-p RuntimeMaxSec=$$(( $(TIMEOUT) + $(KILL_AFTER) + 30 )) timeout -k $(KILL_AFTER) $(TIMEOUT) ./$* < /dev/null 2>&1; \
+		rc=$$?; systemctl --user kill --signal=SIGKILL "$$unit.scope" 2>/dev/null; rm -rf "$$scratch"; exit $$rc ) \
+		| tee "$$log"; rc=$${PIPESTATUS[0]}; \
 	case $$rc in \
 		0) grep '^skip ' "$$log" | sed 's|^|$*: |' >> "$(RESULTS)/partly" ;; \
 		77) echo "$*: $$(sed -n 's/^skip: //p' "$$log" | tail -1)" >> "$(RESULTS)/skipped" ;; \
