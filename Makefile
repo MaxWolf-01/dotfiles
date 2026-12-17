@@ -58,8 +58,8 @@ FILE_LIMIT = 2147483648
 # the file has ended, with a path short enough for the unix sockets the tests make under it.
 # Some of what a file drives refuses to run in one: `systemctl --user` refuses a caller in another PID namespace than
 # the user manager's, and ssh a config file whose owner, root, the namespace's user mapping shows as nobody. A file
-# that drives either says so on a line `# runs outside the namespace: <why>` near its top, and runs in a systemd scope
-# of its own instead, killed whole once the file ends. The scope's own deadline kills it where the make running it
+# that drives either says so on a line `# runs outside the namespace: <why>` among its first five, and runs in a systemd
+# scope of its own instead, killed whole once the file ends. The scope's own deadline kills it where the make running it
 # was killed first. A tmux pane runs in a scope of tmux's own, and ends on the hangup its server's death sends it.
 # A sub-make given no files would run the default goal instead.
 run-files = $(if $(2),$(NICE) $(MAKE) --no-print-directory -k $(1) RESULTS=$$results TIMEOUT=$(TIMEOUT) KILL_AFTER=$(KILL_AFTER) FILE_LIMIT=$(FILE_LIMIT) $(patsubst %,run/%,$(2));)
@@ -71,7 +71,7 @@ run/%:
 		echo "$*: its dependencies did not install" >> "$(RESULTS)/failed"; exit 0; \
 	fi; \
 	start=$$(date +%s); unit="test-$$(systemd-escape -- '$*')-$$$$"; scratch=$$(mktemp -d /tmp/t.XXXXXX); \
-	( if grep -q '^# runs outside the namespace: ' $*; then \
+	( if head -n 5 $* | grep -q '^# runs outside the namespace: '; then \
 		TMPDIR=$$scratch systemd-run --user --scope --quiet --collect --unit="$$unit" \
 			-p RuntimeMaxSec=$$(( $(TIMEOUT) + $(KILL_AFTER) + 30 )) \
 			prlimit --fsize=$(FILE_LIMIT) timeout -k $(KILL_AFTER) $(TIMEOUT) ./$* < /dev/null 2>&1; rc=$$?; \
