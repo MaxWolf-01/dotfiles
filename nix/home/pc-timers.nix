@@ -14,9 +14,9 @@ let
     bash coreutils util-linux rsync openssh gnugrep jq
   ]);
 
-  # uv runs the script itself (PEP 723 shebang); jq builds bin/run-log's line;
-  # sops and curl are what bin/alert-send needs to mail anything.
-  igSavesPath = lib.makeBinPath (with pkgs; [
+  # A Python script that logs its runs and mails: uv runs it (PEP 723 shebang),
+  # jq builds bin/run-log's line, sops and curl are what bin/alert-send needs.
+  uvAlertPath = lib.makeBinPath (with pkgs; [
     bash coreutils jq uv sops curl
   ]);
 
@@ -398,7 +398,7 @@ in
       # mails the refusal itself, and a run that breaks outright exits 3.
       SuccessExitStatus = "1 2";
       Environment = [
-        "PATH=${igSavesPath}"
+        "PATH=${uvAlertPath}"
       ];
       ExecStart = "${secrets}/scripts/instagram-saves fetch ${home}/data/encrypted/instagram-saves/saved.tsv --dest ${home}/data/encrypted/instagram-saves --require-mount ${home}/data/encrypted --record --logged-in --limit 60 --pause 180 360";
     };
@@ -410,6 +410,35 @@ in
       OnCalendar = "*-*-* 10:00";
       Persistent = true;
       RandomizedDelaySec = "2h";
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
+  # --- Hardware price watch ---
+  # Reads the Geizhals pages on the watch list and mails a product that fell to
+  # its target: `price-watch --help`.
+
+  systemd.user.services.price-watch = {
+    Unit = {
+      Description = "Mail a watched product that fell to its target price on Geizhals";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      # 30 s between requests: a few minutes for a short list.
+      TimeoutStartSec = "1h";
+      Environment = [ "PATH=${uvAlertPath}" ];
+      ExecStart = "${dotfiles}/bin/price-watch --list ${secrets}/price-watch.toml";
+    };
+  };
+
+  systemd.user.timers.price-watch = {
+    Unit.Description = "Daily Geizhals price check";
+    Timer = {
+      OnCalendar = "*-*-* 07:00:00";
+      Persistent = true;
+      RandomizedDelaySec = "1h";
     };
     Install.WantedBy = [ "timers.target" ];
   };
