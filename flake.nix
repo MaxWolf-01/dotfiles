@@ -29,7 +29,10 @@
     };
     # Jarvis's runtime, which jarvis's host imports. Private: fetched over ssh.
     # nixos-module until that branch merges; then master.
-    jarvis.url = "git+ssh://git@github.com/MaxWolf-01/jarvis?ref=nixos-module";
+    jarvis = {
+      url = "git+ssh://git@github.com/MaxWolf-01/jarvis?ref=nixos-module";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     catppuccin.url = "github:catppuccin/nix";
     greyline = {
       # Fork: upstream renders the lit hemisphere dark whenever the sun is south of
