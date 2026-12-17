@@ -16,6 +16,10 @@
   # container here instead.
   virtualisation.docker.daemon.settings.no-new-privileges = true;
 
+  # Traefik, which Cloudflare reaches. Redis and Swarm's other published ports
+  # stay on the tailnet, where the GPU workers reach Redis.
+  dockerPublicFilter.allowedTCPPorts = [ 80 443 ];
+
   # sqlite3 reads the metrics DB.
   environment.systemPackages = with pkgs; [ sqlite ];
 
