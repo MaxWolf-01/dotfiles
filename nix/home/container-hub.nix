@@ -57,7 +57,7 @@ let
   state = "${config.home.homeDirectory}/.local/state/container-hub";
   socket = "${state}/hub.sock";
   peerSocket = name: "${state}/peers/${name}.sock";
-  scriptPath = lib.makeBinPath ((with pkgs; [ bash coreutils uv git curl ]) ++ [ config.programs.tmux.package ]);
+  scriptPath = lib.makeBinPath ((with pkgs; [ bash coreutils uv git curl ]) ++ [ config.programs.tmux.package ] ++ cfg.tools);
   dotfiles = "${config.home.homeDirectory}/.dotfiles";
   peers = cfg.peers;
 in
@@ -131,6 +131,11 @@ in
         helferline = { dir = "~/.claude-helferline"; paths = [ "~/work/helferline" ]; colour = "ochre"; };
       };
       description = "The profiles a session starts under, by name.";
+    };
+    tools = lib.mkOption {
+      type = lib.types.listOf lib.types.package;
+      default = [ ];
+      description = "This host's own tools the hub runs beside its own: `host-slots`, where the host counts worker slots, for the slots a move to it shows.";
     };
     defaultProfile = lib.mkOption {
       type = lib.types.str;
