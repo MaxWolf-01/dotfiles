@@ -22,6 +22,16 @@
       url = "github:nix-community/disko";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # jarvis's host takes the hypervisor's mailbox script from here.
+    agents = {
+      url = "github:MaxWolf-01/agents";
+      flake = false;
+    };
+    # Jarvis's runtime, which jarvis's host imports. Private: fetched over ssh.
+    jarvis = {
+      url = "git+ssh://git@github.com/MaxWolf-01/jarvis";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     catppuccin.url = "github:catppuccin/nix";
     greyline = {
       # Fork: upstream renders the lit hemisphere dark whenever the sun is south of
@@ -33,7 +43,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, home-manager, rime, disko, catppuccin, greyline, ... }@inputs:
+  outputs = { self, nixpkgs, home-manager, rime, disko, catppuccin, greyline, agents, jarvis, ... }@inputs:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs {
@@ -81,6 +91,19 @@
             home-manager.backupFileExtension = "bak";
           }
         ];
+      };
+
+      # The Hetzner servers, installed with nixos-anywhere (docs/nixos-new-machine.md).
+      nixosConfigurations."jarvis" = nixpkgs.lib.nixosSystem {
+        inherit system;
+        specialArgs = { inherit self agents; };
+        modules = [ disko.nixosModules.disko jarvis.nixosModules.default ./nix/nixos/jarvis/configuration.nix ];
+      };
+
+      nixosConfigurations."yapit-prod" = nixpkgs.lib.nixosSystem {
+        inherit system;
+        specialArgs = { inherit self; };
+        modules = [ disko.nixosModules.disko ./nix/nixos/yapit-prod/configuration.nix ];
       };
 
       # Installer ISO (SSH + keys baked in, for nixos-anywhere)
