@@ -7,6 +7,7 @@
     ./hardware-configuration.nix
     ../journald.nix
     ../uv-python.nix
+    ./dgpu.nix
   ];
 
   # systemd-boot reads kernels through the firmware, so only from FAT: the 2G ESP
@@ -84,11 +85,6 @@
       nvidiaBusId = "PCI:1:0:0";
     };
   };
-  # A root NVIDIA tool (sudo nvidia-smi, the container toolkit) would otherwise
-  # put the driver's 0666 back on /dev/nvidia*, which undoes bin/dgpu's lock.
-  boot.extraModprobeConfig = ''
-    options nvidia NVreg_ModifyDeviceFiles=0
-  '';
 
   # Power
   services.power-profiles-daemon.enable = true;
