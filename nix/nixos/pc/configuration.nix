@@ -24,6 +24,7 @@
     ./hardware-alerts.nix
     ./cold-backup.nix
     ../journald.nix
+    ../temp-dirs.nix
     ../uv-python.nix
     ../gpu-queue.nix
     ../sudo-touch.nix
