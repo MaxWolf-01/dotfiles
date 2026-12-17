@@ -1,6 +1,6 @@
 # yapit-prod: yapit.md's production server. The app runs as a single-node
 # Docker Swarm stack behind Traefik and Cloudflare, deployed from the yapit
-# repo (`make deploy`); its agent/knowledge/vps-setup.md says how. This file is
+# repo (`make deploy`); its docs/vps-setup.md says how. This file is
 # the host.
 { pkgs, ... }:
 
