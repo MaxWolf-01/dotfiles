@@ -501,6 +501,9 @@
   ]
   # A non-NixOS host has its own python3, and system tools such as gdctl import
   # its apt-installed modules (gi), which a nix python3 ahead of it on PATH lacks.
-  ++ lib.optional (!config.targets.genericLinux.enable) python3;
+  ++ lib.optional (!config.targets.genericLinux.enable) python3
+  # What a test run is contained in, on NixOS. Ubuntu's AppArmor lets only its own /usr/bin/bwrap (setup) create the
+  # user namespace bwrap needs, so a nix bwrap ahead of it on PATH would fail there.
+  ++ lib.optional (!config.targets.genericLinux.enable) bubblewrap;
 
 }
