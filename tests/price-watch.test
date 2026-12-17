@@ -15,6 +15,7 @@ import datetime as dt
 import json
 import sys
 import tempfile
+import urllib.error
 from decimal import Decimal
 from pathlib import Path
 
@@ -41,6 +42,8 @@ check("the ten offers Geizhals marks in stock are the in-stock ones",
       [o.shop for o in listed if o.in_stock])
 check("the cheapest in-stock offer is Amazon.at's", pw.Offer(Decimal("351.92"), "Amazon.at", True),
       pw.cheapest_in_stock(PAGE))
+check("the cheapest in-stock offer is found wherever it is listed (Future-X.at, last, at € 300,00)",
+      pw.Offer(Decimal("300.00"), "Future-X.at", True), pw.cheapest_in_stock(PAGE.replace("€ 539,09", "€ 300,00")))
 cheaper_but_not_in_stock = PAGE.replace("€ 366,68", "€ 99,00")
 check("a cheaper offer that is not in stock is passed over", Decimal("351.92"),
       pw.cheapest_in_stock(cheaper_but_not_in_stock).price)
@@ -68,22 +71,22 @@ check("an offer whose price moved out of its place is unreadable", True,
 
 
 class Geizhals:
-    """Serves the fixture at CANONICAL, redirects URL there, and answers what it is told to for anything else."""
+    """Serves the fixture, redirects URL to CANONICAL, and answers what it is told to for the rest; an answer that
+    is an exception is raised."""
 
     def __init__(self, clock):
         self.clock = clock
         self.calls: list[tuple[float, str]] = []
         self.price = "€ 351,92"
-        self.answers: dict[str, pw.Response] = {}
+        self.answers: dict[str, pw.Response | Exception] = {URL: pw.Response(301, "", CANONICAL)}
 
     def __call__(self, url):
         self.calls.append((self.clock.now, url))
         self.clock.now += 1.5  # a request takes time, which the pace counts from its end
-        if url in self.answers:
-            return self.answers[url]
-        if url == URL:
-            return pw.Response(301, "", CANONICAL)
-        return pw.Response(200, PAGE.replace("€ 351,92", self.price))
+        answer = self.answers.get(url, pw.Response(200, PAGE.replace("€ 351,92", self.price)))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
 
 class Clock:
@@ -132,31 +135,56 @@ check("and the day it failed keeps no observation", ["2027-01-01", "2027-01-03"]
 
 with tempfile.TemporaryDirectory() as tmp:
     observations = Path(tmp) / "observations.jsonl"
+    observations.write_text('{"date": "2026-12-31", "product": "990 EVO Plus 2TB", "price": 240.0, "shop": "x"}\n')
+    clock = Clock()
+    geizhals = Geizhals(clock)
+    geizhals.price = "€ 245,00"
+    under = pw.Product("under", CANONICAL + "?under", Decimal("250"))
+    results = pw.watch([PRODUCT, under], observations, geizhals, None, dt.date(2027, 1, 1))
+    check("a dry run judges a crossing against the observations, and mails and records nothing",
+          [("990 EVO Plus 2TB", Decimal("245.00"), False), ("under", Decimal("245.00"), True)],
+          [(r.product, r.price, r.crossed) for r in results])
+    check("...and leaves the observations as they were", 1, len(observations.read_text().splitlines()))
+
+with tempfile.TemporaryDirectory() as tmp:
+    observations = Path(tmp) / "observations.jsonl"
     clock = Clock()
     geizhals = Geizhals(clock)
     banned = "https://geizhals.at/banned-a1.html"
+    offline = "https://geizhals.at/offline-a2.html"
     geizhals.answers[banned] = pw.Response(429, "<h1>Too Fast, you are temporarily banned</h1>")
+    geizhals.answers[offline] = urllib.error.URLError("Temporary failure in name resolution")
     products = [pw.Product("short", URL, Decimal("400")), pw.Product("banned", banned, Decimal("400")),
-                PRODUCT, pw.Product("other", CANONICAL + "?v=2", Decimal("100"))]
+                pw.Product("offline", offline, Decimal("400")), PRODUCT,
+                pw.Product("cheap", CANONICAL + "?v=2", Decimal("400"))]
     results = pw.watch(products, observations, pw.paced(geizhals, clock.sleep, lambda: clock.now),
-                       lambda p, o: True, dt.date(2027, 1, 1))
+                       lambda p, o: False, dt.date(2027, 1, 1))
 
     gaps = [later[0] - (earlier[0] + 1.5) for earlier, later in zip(geizhals.calls, geizhals.calls[1:])]
-    check("every request to Geizhals starts at least 30 s after the one before it ended, a redirect's included",
+    check("every request to Geizhals starts at least 30 s after the one before it ended",
           True, all(g >= 30 for g in gaps))
-    check("each product's page is asked for once, and a short URL once more at the page it redirects to",
-          [URL, CANONICAL, banned, CANONICAL, CANONICAL + "?v=2"], [url for _, url in geizhals.calls])
+    check("each product's page is asked for once, a redirect not followed",
+          [URL, banned, offline, CANONICAL, CANONICAL + "?v=2"], [url for _, url in geizhals.calls])
+    check("a redirect is a product that could not be read, naming the address to write in the list",
+          {"price": None, "error": f"HTTP 301, redirected: write {CANONICAL} in the list"},
+          {"price": results[0].price, "error": results[0].error})
     check("a ban is a product that could not be read, never a price",
           {"price": None, "error": "HTTP 429: Too Fast, you are temporarily banned"},
           {"price": results[1].price, "error": results[1].error})
-    check("the products after a failed one are still read", [351.92, 351.92, 351.92],
-          [r.price for r in results if r.product != "banned"])
-    check("the unreadable product leaves no observation", ["short", "990 EVO Plus 2TB", "other"],
-          [json.loads(line)["product"] for line in observations.read_text().splitlines()])
+    check("a network error is a product that could not be read", (None, True),
+          (results[2].price, "name resolution" in (results[2].error or "")))
+    check("the products after a failed one are still read", [Decimal("351.92")] * 2,
+          [r.price for r in results[3:]])
+    check("only the products read are observed, and a crossing whose mail failed is not",
+          ["990 EVO Plus 2TB"], [json.loads(line)["product"] for line in observations.read_text().splitlines()])
 
-    redirect_off_site = pw.Product("away", "https://geizhals.at/away-a2.html", Decimal("1"))
-    geizhals.answers[redirect_off_site.url] = pw.Response(302, "", "https://example.com/")
-    away = pw.watch([redirect_off_site], None, geizhals, lambda p, o: True, dt.date(2027, 1, 1))[0]
-    check("a redirect off geizhals.at is not followed", "redirected off geizhals.at, to https://example.com/", away.error)
+    result, reason, stats = pw.outcome(results)
+    check("a run with a failed read is a failed pass in the run log, naming each product that failed",
+          ("fail", ["short", "banned", "offline", "cheap"], {"read": 2, "crossed": ["cheap"], "alert": "1 not delivered"}),
+          (result, [part.split(":")[0] for part in reason.split("; ")],
+           {k: stats[k] for k in ("read", "crossed", "alert")}))
+
+check("a run that read every page is ok", ("ok", None),
+      pw.outcome([pw.Result("p", CANONICAL, Decimal("250"), Decimal("300"), "x")])[:2])
 
 finish()

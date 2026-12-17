@@ -10,8 +10,10 @@ availability dot; shipping not added), prints it, and appends it to the observat
 or under its target, where its last observation was above it or there was none, is mailed through bin/alert-send:
 once when it crosses, not again while it stays under, and again after it has risen above and fallen back.
 
-Requests to Geizhals are paced at least 30 seconds apart, a redirect included, and a page is never asked for twice
-in one run: Geizhals bans an address for a while after a handful of requests within seconds.
+Each product's page is asked for once a run, the requests at least 30 seconds apart: Geizhals bans an address for a
+while after a handful of requests within seconds. A redirect is not followed, since that would be a second request;
+the run reports it as a failed read naming the address to write in the list instead, which is the product page's
+own address, the one a browser shows (a short https://geizhals.at/a<id>.html redirects there).
 
 The watch list is TOML, one [[product]] table per product:
 
@@ -25,16 +27,18 @@ Observations are JSON lines in <state>/observations.jsonl:
     {"date": "2026-12-17", "product": "Samsung 990 EVO Plus 2TB", "price": 351.92, "shop": "Amazon.at"}
 
 Every run but a --dry-run leaves one line in ~/logs/runs/price-watch.jsonl (bin/run-log): ok when every page was
-read, fail naming the products whose page could not be read (an HTTP error, a ban, no in-stock offer, a layout
-this tool no longer recognises) or whose mail was not delivered. A product whose mail failed gets no observation
-that day, so the next run mails it again.
+read, fail naming the products whose page could not be read (an HTTP or network error, a ban, a redirect, no
+in-stock offer, a layout this tool no longer recognises) or whose mail was not delivered, and fail when the watch
+list or the observations cannot be read. A product whose mail failed gets no observation that day, so the next
+run mails it again.
 
 Exits 0 on ok, 1 on fail, 2 on a watch list it cannot read.
 
 JSON schema (--json):
 
     [{"product": "str", "url": "str", "target": float,
-      "price": float|null, "shop": "str|null", "crossed": bool, "error": "str|null"}]
+      "price": float|null, "shop": "str|null", "crossed": bool, "error": "str|null",
+      "delivered": bool|null}]
 
 Examples:
 
@@ -46,6 +50,7 @@ from __future__ import annotations
 
 import datetime as dt
 import html
+import http.client
 import json
 import re
 import subprocess
@@ -75,7 +80,7 @@ class Args:
     state: Path = Path.home() / ".local/state/price-watch"
     """Directory holding observations.jsonl."""
     dry_run: bool = False
-    """Read and print the prices; record nothing, mail nothing, log no run."""
+    """Read and print the prices, judged against the observations; record nothing, mail nothing, log no run."""
     json: bool = False
     """Print the results as JSON (schema above)."""
 
@@ -210,16 +215,18 @@ def paced(fetch: Fetch, sleep: Callable[[float], None], clock: Callable[[], floa
 
 
 def read_page(url: str, fetch: Fetch) -> str:
-    """The page at url, following one redirect within geizhals.at; anything else is Unreadable."""
     r = fetch(url)
-    if r.status in (301, 302, 303, 307, 308) and r.location:
-        if urllib.parse.urlsplit(r.location).hostname != "geizhals.at":
-            raise Unreadable(f"redirected off geizhals.at, to {r.location}")
-        r = fetch(r.location)
+    if r.location:
+        raise Unreadable(f"HTTP {r.status}, redirected: write {r.location} in the list")
     if r.status != 200:
         first = " ".join(re.sub(r"<[^>]+>", " ", r.body).split())[:120]
         raise Unreadable(f"HTTP {r.status}" + (f": {first}" if first else ""))
     return r.body
+
+
+# What reaching a page can raise besides Unreadable: a network error or timeout (OSError) and a connection the
+# server dropped mid-answer (HTTPException).
+READ_ERRORS = (Unreadable, OSError, http.client.HTTPException)
 
 
 # --- one run
@@ -229,11 +236,13 @@ def read_page(url: str, fetch: Fetch) -> str:
 class Result:
     product: str
     url: str
-    target: float
-    price: float | None = None
+    target: Decimal
+    price: Decimal | None = None
     shop: str | None = None
     crossed: bool = False
     error: str | None = None
+    delivered: bool | None = None
+    """Whether the mail of a crossing went out; None when there was none to send."""
 
 
 def last_prices(observations: Path) -> dict[str, Decimal]:
@@ -254,76 +263,102 @@ def crossed(previous: Decimal | None, price: Decimal, target: Decimal) -> bool:
 def mail(product: Product, offer: Offer) -> bool:
     subject = f"💶 {product.name}: €{offer.price} at {offer.shop} (target €{product.target})"
     body = f"{product.name} costs €{offer.price} at {offer.shop}, in stock, shipping not included.\n\n{product.url}\n"
-    return subprocess.run([str(BIN / "alert-send"), subject], input=body.encode(), check=False).returncode == 0
+    try:
+        return subprocess.run([str(BIN / "alert-send"), subject], input=body.encode(), check=False).returncode == 0
+    except OSError:
+        return False
 
 
 def watch(
     products: list[Product],
-    observations: Path | None,
+    observations: Path,
     fetch: Fetch,
-    send: Callable[[Product, Offer], bool],
+    send: Callable[[Product, Offer], bool] | None,
     today: dt.date,
 ) -> list[Result]:
-    """Read every product's page once through fetch; with observations, record each price and mail each crossing."""
-    previous = last_prices(observations) if observations else {}
+    """Read every product's page once through fetch and judge its price against the observations; given send,
+    mail each crossing through it and record each price."""
+    previous = last_prices(observations)
     results = []
     for p in products:
-        result = Result(p.name, p.url, float(p.target))
+        result = Result(p.name, p.url, p.target)
         results.append(result)
         try:
             offer = cheapest_in_stock(read_page(p.url, fetch))
-        except (Unreadable, OSError) as e:
-            result.error = str(e)
+        except READ_ERRORS as e:
+            result.error = str(e) or type(e).__name__
             continue
-        result.price, result.shop = float(offer.price), offer.shop
+        result.price, result.shop = offer.price, offer.shop
         result.crossed = crossed(previous.get(p.name), offer.price, p.target)
-        if observations is None:
+        if send is None:
             continue
-        if result.crossed and not send(p, offer):
-            result.error = "the mail of its crossing was not delivered"
-            continue
+        if result.crossed:
+            result.delivered = send(p, offer)
+            if not result.delivered:
+                result.error = "the mail of its crossing was not delivered"
+                continue
         observations.parent.mkdir(parents=True, exist_ok=True)
         with observations.open("a") as f:
-            line = {"date": today.isoformat(), "product": p.name, "price": result.price, "shop": offer.shop}
+            line = {"date": today.isoformat(), "product": p.name, "price": float(offer.price), "shop": offer.shop}
             f.write(json.dumps(line, ensure_ascii=False) + "\n")
     return results
+
+
+def outcome(results: list[Result]) -> tuple[str, str | None, dict]:
+    """The run log's outcome, reason and stats for a run's results."""
+    failed = [r for r in results if r.error]
+    mails = [r.delivered for r in results if r.delivered is not None]
+    stats: dict = {
+        "read": sum(r.price is not None for r in results),
+        "crossed": [r.product for r in results if r.crossed],
+        "failed": [r.product for r in failed],
+    }
+    if mails:
+        stats["alert"] = "delivered" if all(mails) else f"{mails.count(False)} not delivered"
+    reason = "; ".join(f"{r.product}: {r.error}" for r in failed) or None
+    return ("fail" if failed else "ok"), reason, stats
 
 
 def show(results: list[Result]) -> str:
     width = max(len(r.product) for r in results)
     lines = []
     for r in results:
-        if r.error:
+        if r.error and r.price is None:
             lines.append(f"{r.product:<{width}}  unreadable: {r.error}")
-        else:
-            mark = "  ← at or under target" if r.price is not None and r.price <= r.target else ""
-            lines.append(f"{r.product:<{width}}  €{r.price:>8.2f}  {r.shop}  (target €{r.target:.2f}){mark}")
+            continue
+        mark = "  ← at or under target" if r.price <= r.target else ""
+        lines.append(f"{r.product:<{width}}  €{r.price:>8}  {r.shop}  (target €{r.target}){mark}")
+        if r.error:
+            lines.append(f"{'':<{width}}  {r.error}")
     return "\n".join(lines)
 
 
-def main(args: Args) -> int:
+def run(args: Args) -> tuple[int, tuple[str, str | None, dict]]:
+    """Print the run's results; return the exit code and the run log's line."""
     try:
         products = read_list(args.list)
     except BadList as e:
         print(f"{UNIT}: {e}", file=sys.stderr)
-        return 2
+        return 2, ("fail", str(e), {})
     fetch = paced(http_get, time.sleep, time.monotonic)
-    observations = None if args.dry_run else args.state / "observations.jsonl"
-    results = watch(products, observations, fetch, mail, dt.date.today())
-    print(json.dumps([asdict(r) for r in results], ensure_ascii=False) if args.json else show(results))
-    failed = [r for r in results if r.error]
-    if args.dry_run:
-        return 1 if failed else 0
-    stats = {
-        "read": sum(r.price is not None for r in results),
-        "crossed": [r.product for r in results if r.crossed],
-        "failed": [r.product for r in results if r.error],
-    }
-    argv = [str(BIN / "run-log"), UNIT, "fail" if failed else "ok", "--stats", json.dumps(stats, ensure_ascii=False)]
-    if failed:
-        argv += ["--reason", "; ".join(f"{r.product}: {r.error}" for r in failed)]
-    subprocess.run(argv, check=False)
-    return 1 if failed else 0
+    observations = args.state / "observations.jsonl"
+    try:
+        results = watch(products, observations, fetch, None if args.dry_run else mail, dt.date.today())
+    except (OSError, ValueError, KeyError) as e:
+        why = f"the observations in {observations}: {type(e).__name__}: {e}"
+        print(f"{UNIT}: {why}", file=sys.stderr)
+        return 1, ("fail", why, {})
+    print(json.dumps([asdict(r) for r in results], ensure_ascii=False, default=float) if args.json else show(results))
+    line = outcome(results)
+    return (1 if line[0] == "fail" else 0), line
+
+
+def main(args: Args) -> int:
+    code, (result, reason, stats) = run(args)
+    if not args.dry_run:
+        argv = [str(BIN / "run-log"), UNIT, result, "--stats", json.dumps(stats, ensure_ascii=False)]
+        subprocess.run(argv + (["--reason", reason] if reason else []), check=False)
+    return code
 
 
 if __name__ == "__main__":
