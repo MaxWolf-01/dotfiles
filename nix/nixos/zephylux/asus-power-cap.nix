@@ -4,8 +4,8 @@
 { pkgs, lib, ... }:
 
 let
-  spl = 35;
-  sppt = 105;
+  spl = 30;
+  sppt = 90;
   asus-power-cap = import ./bin-script.nix { inherit pkgs lib; } "asus-power-cap" (with pkgs; [
     coreutils
     gnugrep

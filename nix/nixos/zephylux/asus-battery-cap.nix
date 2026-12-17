@@ -1,9 +1,9 @@
 # The charge cap bin/asus-battery-cap writes, which the EC resets to 100 on
-# every boot. Why 80: `asus-battery-cap --help`.
+# every boot. What to pick: `asus-battery-cap --help`.
 { pkgs, lib, ... }:
 
 let
-  percent = 80;
+  percent = 85;
   asus-battery-cap = import ./bin-script.nix { inherit pkgs lib; } "asus-battery-cap" (with pkgs; [
     coreutils
     gnugrep
