@@ -97,7 +97,7 @@
 
   environment.systemPackages = with pkgs; [
     git
-    nvtopPackages.nvidia
+    nvtop
     # Without it zsh garbles a ghostty session (typed text shows twice). Ghostty's
     # own ssh-terminfo copies it into ~/.terminfo, which here sits behind the
     # locked /home after every boot.

@@ -449,7 +449,7 @@
     nodejs
     nvd
     nixos-rebuild-ng # bin/deploy, which switches remote hosts from here
-    nvtopPackages.full
+    nvtop
     openssh
     poppler-utils
     python3Packages.ipdb
