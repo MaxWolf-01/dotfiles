@@ -114,10 +114,10 @@ is reported, not skipped. The mechanics are in the comments at the top of
 ## Dashboards
 
 Five pages, all in `~/Documents/dashboards/`: `backups.html`, `dns-vpn.html`,
-`yapit.html`, `activity.html`, `finance.html`. Bookmark them by hand: where
-they sit and in what order is a matter of taste, and a policy-managed bookmark
-cannot be moved or renamed without the policy fighting back. The bookmarks are
-the index; the pages do not link each other.
+`yapit.html`, `activity.html`, `finance.html`.
+The index of them, and of every other page a job rewrites (the retros, the update review), is the reports entry on the container hub's home.
+A job's page joins it by naming itself in the job's run log line (`run-log --page`), and a click on its "seen" there is a line in `~/logs/looks.jsonl`.
+The pages do not link each other.
 
 Each page is one self-contained file written by its own collector,
 `secrets/scripts/dashboard-<topic>`, on a timer in `nix/home/timers.nix` —
@@ -186,6 +186,8 @@ From there:
 3. Run it once. A unit with no successful run on record reads as overdue from
    the moment its line exists, so seeding it stops the next morning's alert
    being about the line you just added.
-4. If it belongs on a page, add its row to that topic's collector. Bounds,
+4. If it rewrites a page of its own, name it in its run log line (`--page`, and
+   `--headline` for the numbers on it a reader acts on), and it is on the hub's home.
+5. If it belongs on a page, add its row to that topic's collector. Bounds,
    cadence and which host runs what are read from the config, the job run log and
    the timer files — a collector states none of them itself.
