@@ -11,6 +11,7 @@
     ./asus-power-cap.nix
     ./asus-battery-cap.nix
     ./asus-kbd-light.nix
+    ./dns-failover.nix
   ];
 
   # systemd-boot reads kernels through the firmware, so only from FAT: the 2G ESP
