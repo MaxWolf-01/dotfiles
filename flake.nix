@@ -28,9 +28,8 @@
       flake = false;
     };
     # Jarvis's runtime, which jarvis's host imports. Private: fetched over ssh.
-    # nixos-module until that branch merges; then master.
     jarvis = {
-      url = "git+ssh://git@github.com/MaxWolf-01/jarvis?ref=nixos-module";
+      url = "git+ssh://git@github.com/MaxWolf-01/jarvis";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     catppuccin.url = "github:catppuccin/nix";
