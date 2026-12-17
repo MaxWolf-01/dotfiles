@@ -344,6 +344,7 @@ Examples:
     container-hub --socket /tmp/hub.sock --port 18377 --state /tmp/hub-state --copies /tmp/copies
 """
 
+import atexit
 import contextvars
 import ctypes
 import errno
@@ -367,6 +368,7 @@ import select
 import shlex
 import secrets
 import shutil
+import signal
 import socket
 import socketserver
 import struct
@@ -500,6 +502,14 @@ class Args:
     lifelog: Path | None = None
     """lifelog's project directory. With it, the hub lists lifelog's appointments, deadlines and follow-ups among what
     waits on the user. Give it only on the host that holds lifelog's sources: a hub that relays this one shows them."""
+    judgments: Path | None = None
+    """A JSON file of judgments of the queue's items, by item id: {"urgent", "important", "why", "step"}, the grades 0
+    to 3, why the item sits there, and the first small step to start it with. An item's id is <unit key>/<handle> for
+    a session's question or to-do, and life/<id> for a life item as /api/hub lists it. The hub reads it again as it
+    changes; an item it does not judge the tab shows as unjudged."""
+    review: bool = False
+    """Start a hub for someone to try on the live sessions: it types into no pane, reloads no session, writes nothing
+    outside a copy of --state made for it and gone once it stops, and says so on every page it serves."""
     pull: str = ""
     """The command, as a shell would split it, that pulls the peers' session copies once, which this hub runs once a
     peer has released sessions to it; with none, they move here at the copies' next pull."""
@@ -1414,6 +1424,9 @@ def ticket_of(page: Page, session: str | None, cwd: str | None) -> tuple[str | N
 # --------------------------------------------------------------------------
 
 STATE = Path()
+REVIEW = False
+"""A hub started for review (--review): it acts on no session and writes only to a copy of its state."""
+REVIEW_SAYS = "a hub started for review: it types into no session, reloads none, and keeps what you mark in a copy of its state, gone once it stops"
 lock = threading.RLock()
 listeners: list[queue.Queue] = []
 page_listeners: list[queue.Queue] = []
@@ -1787,7 +1800,7 @@ def queue_marks() -> dict[str, dict]:
 
 def queue_mark(body: dict) -> tuple[int, dict]:
     """The user dismissed an item of the queue, or took it back, or placed it in a quadrant of the matrix ([urgent,
-    important]), or put it back where the rules place it: what a body leaves out stays as it was."""
+    important]), or put it back where its judgment places it: what a body leaves out stays as it was."""
     item, sig = body.get("id"), body.get("sig")
     if not isinstance(item, str) or not item or not isinstance(sig, str):
         return 400, {"error": "a mark names its item's id and sig"}
@@ -1809,6 +1822,46 @@ def queue_mark(body: dict) -> tuple[int, dict]:
         write_json(queue_file(), marks)
     broadcast({"type": "queue"})
     return 200, {"ok": True, "queue": marks}
+
+
+
+def review_marks(host: str) -> dict[str, dict]:
+    """The marks a review hub keeps of a peer's items, by the ids the peer gives them."""
+    return {k.removeprefix(f"{RELAY}{host}/"): m for k, m in queue_marks().items() if k.startswith(f"{RELAY}{host}/")}
+
+
+def review_mark(host: str, body: dict) -> tuple[int, dict]:
+    """A mark on a peer's item, kept by a review hub as its own, answered as the peer would answer it."""
+    code, said = queue_mark({**body, "id": f"{RELAY}{host}/{body.get('id')}"} if isinstance(body.get("id"), str) and body["id"] else body)
+    return (code, {**said, "queue": review_marks(host)}) if code == 200 else (code, said)
+
+JUDGMENTS: Path | None = None
+"""The file the judgments of the queue's items are read from (--judgments); None where this hub reads none."""
+GRADES = range(4)
+"""An item's urgency and importance, each a grade: 0 not at all, 1 a little, 2 much, 3 most."""
+
+
+def judgments() -> dict:
+    """The judgments --judgments holds, by item id: {"urgent", "important", "why", "step"}, the two grades of GRADES,
+    a line on why the item sits there, and the first small step to start it with. "failed" says why the file, or an
+    entry of it, was not read; an item with no judgment is unjudged."""
+    if JUDGMENTS is None or stamp(JUDGMENTS) is None:
+        return {"items": {}, "failed": None}
+    try:
+        held = json.loads(JUDGMENTS.read_text())
+    except (OSError, ValueError) as e:
+        return {"items": {}, "failed": f"{JUDGMENTS}: {e}"}
+    if not isinstance(held, dict):
+        return {"items": {}, "failed": f"{JUDGMENTS}: no object of judgments by item id"}
+    items = {k: {"urgent": j["urgent"], "important": j["important"], "why": j.get("why") or "", "step": j.get("step") or ""}
+             for k, j in held.items() if judged(j)}
+    unread = sorted(held.keys() - items.keys())
+    return {"items": items, "failed": f"{JUDGMENTS}: no grades of 0 to 3 in {', '.join(unread)}" if unread else None}
+
+
+def judged(j) -> bool:
+    return (isinstance(j, dict) and all(type(j.get(k)) is int and j[k] in GRADES for k in ("urgent", "important"))
+            and all(isinstance(j.get(k, ""), str) for k in ("why", "step")))
 
 
 LIFELOG: list[str] = []
@@ -2583,6 +2636,8 @@ def read_changed(heard: set | None) -> tuple[dict, dict[str, str]]:
         COMMON["spender"] = WATCH.read(SPENDER, spender_state)
     if heard is None or HOURS in heard or "agent_hours" not in COMMON:
         COMMON["agent_hours"] = WATCH.read(HOURS, agent_hours)
+    if heard is None or JUDGED in heard or "judged" not in COMMON:
+        COMMON["judged"] = WATCH.read(JUDGED, judgments)
     if heard is None or JOBS in heard or "jobs" not in COMMON:
         (jobs, runners), before = WATCH.read(JOBS, tty_jobs), COMMON.get("jobs", {})
         WATCH.processes(JOBS, runners)
@@ -2628,7 +2683,7 @@ def read_changed(heard: set | None) -> tuple[dict, dict[str, str]]:
         WATCH.drop(key)
     WATCH.settled()
     return {"units": rail_order(units), "usage": usage(COMMON["inputs"]), "spender": COMMON["spender"],
-            "agent_hours": COMMON["agent_hours"]}, details
+            "agent_hours": COMMON["agent_hours"], "judged": COMMON["judged"]}, details
 
 
 def unit_names() -> list[str]:
@@ -3008,6 +3063,19 @@ open across a restart of the hub still sends."""
 DROP_LIMIT = 200 * 2**20
 
 
+def review_state(state: Path) -> Path:
+    """A copy of `state` for a review hub to write to, which goes with the hub: its files as they are, its sockets
+    and pipes left behind."""
+    copy = Path(tempfile.mkdtemp(prefix="container-hub-review-"))
+    atexit.register(shutil.rmtree, copy, ignore_errors=True)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # a stop runs the atexit that takes the copy away
+    print(f"reviewing: {REVIEW_SAYS}; the copy of {state} is {copy}", file=sys.stderr, flush=True)
+    if state.is_dir():
+        shutil.copytree(state, copy, dirs_exist_ok=True, symlinks=True,
+                        ignore=lambda d, names: [n for n in names if not (os.path.isdir(os.path.join(d, n)) or os.path.isfile(os.path.join(d, n)))])
+    return copy
+
+
 def load_token() -> str:
     """The token kept in --state, made anew where there is none, or one too short to guard anything."""
     path = STATE / "token"
@@ -3038,6 +3106,8 @@ TMUX_COMMANDS = {"display-message", "capture-pane", "load-buffer", "paste-buffer
                  "new-session", "wait-for"}
 """All the hub ever asks of tmux, as the module's docstring lists it. kill-pane only ever runs on a pane `holds` found
 holding a session's own process in the same request."""
+TMUX_READS = {"display-message", "capture-pane", "list-clients", "list-sessions", "show-environment", "show-options"}
+"""What of TMUX_COMMANDS only reads, and all a review hub asks of tmux."""
 
 
 def tmux_server(state: Path, given: Path | None) -> Path | None:
@@ -3051,6 +3121,8 @@ def tmux(command: str, *args: str, given: str | None = None, env: dict[str, str]
     was told."""
     if command not in TMUX_COMMANDS:
         raise ValueError(f"the hub does not run tmux {command}")
+    if REVIEW and command not in TMUX_READS:
+        raise PermissionError(f"tmux {command}: {REVIEW_SAYS}")
     return subprocess.run([*tmux_server_command(), command, *args], input=given, env=tmux_env(env),
                           capture_output=True, text=True, check=False, timeout=10)
 
@@ -5193,6 +5265,15 @@ def after_body(page: bytes, put: bytes) -> bytes:
     return re.sub(rb"(<body[^>]*>)", lambda m: m.group(1) + put, page, count=1)
 
 
+def review_badge(page: bytes) -> bytes:
+    """A page as a review hub serves it: with a badge over it, top centre, saying what the hub will not do. Put after
+    all of the page rather than inside its <body>, which a page may leave out; a browser takes it into the body."""
+    badge = (f'<div title="{html.escape(REVIEW_SAYS)}" style="position:fixed;top:0;left:50%;transform:translateX(-50%);z-index:2147483647;'
+             'font:600 11px/1.8 monospace;padding:0 12px;border-radius:0 0 6px 6px;background:#b8432f;color:#fff8ee">'
+             'review hub: acts on no session</div>').encode()
+    return page + badge  # after the page's own end, which a browser parses into its body all the same
+
+
 def copy_banner(host: str, at: float | None) -> bytes:
     when = local_time(at) if at else "a time it did not record"
     return banner(f"{html.escape(host)} does not answer; this is its copy, as this host last pulled it at {when}") + LOCAL_TIMES.encode()
@@ -5223,6 +5304,8 @@ class Route:
     """A write into a session, which the relay carries to no peer's session forked here."""
     guarded: bool = True
     """A POST is refused as write_refused says; the relay guards the path it carries instead."""
+    review: bool = False
+    """A write of a mark of the user's to the hub's own state alone, which a review hub keeps in its copy of it."""
 
 
 def local_tool(h: "Handler") -> bool:
@@ -5264,6 +5347,7 @@ ROUTES = (
     Route("GET", STAND_IN + "<key>", lambda h: h.stand_in(),
           doc="""a unit's stand-in for its session page, while it has none."""),
     Route("POST", "/api/open", lambda h: open_page(h.json(), h.origins(), from_page=h.headers.get("Origin") is not None),
+          review=True,
           doc="""{"target", "session"?, "cwd"?, "unit"?, "title"?, "by"?, "lane"?, "aside"?}: a path,
           file:// URL or URL becomes a member of its unit, or comes forward again if it is one.
           Every answer carries "say", the line the caller prints, and "open", the URL the hub
@@ -5281,11 +5365,14 @@ ROUTES = (
           is minimized; neither answer has a view. A minimized page the phone opened
           is the one ctrl+alt+shift+w brings back first."""),
     Route("POST", "/api/copies", lambda h: copying(h.json(), h.origins()),
+          review=True,
           doc="""{"targets": [...]}: answers {"copies": [...]}, those of the targets, as /api/open takes
           them, a click in the hub tab copies the path of."""),
     Route("POST", "/api/close", lambda h: mark("close", h.json()),
+          review=True,
           doc="""{"unit", "id"}: minimize a member; it stays a member, and an open brings it back."""),
     Route("POST", "/api/visit", lambda h: mark("visit", h.json()),
+          review=True,
           doc="""{"unit"}: the user looked at a unit; what was new there is not. Tells every hub tab
           {"type": "visit", "unit", "visited"}, the time the unit was visited at."""),
     Route("POST", "/api/dismiss", lambda h: set_aside(h.json()), token=True,
@@ -5295,16 +5382,21 @@ ROUTES = (
           under way or that left a command or an agent running in the background is set aside but left
           running, answering {"closed": [], "runs": [what still runs, in words]}, unless "force"."""),
     Route("POST", "/api/recall", lambda h: mark("recall", h.json()),
+          review=True,
           doc="""{"unit"}: bring a unit set aside back into the numbers."""),
     Route("POST", "/api/unlist", lambda h: mark("unlist", h.json()),
+          review=True,
           doc="""{"unit"}: take a unit set aside off the rail's list of them; it stays a unit, set aside.
           Setting it aside anew lists it again."""),
     Route("POST", "/api/relist", lambda h: mark("relist", h.json()),
+          review=True,
           doc="""{"unit"}: put it back on that list."""),
     Route("POST", "/api/pin", lambda h: mark("pin", h.json()),
+          review=True,
           doc="""{"unit", "place"}: pin the unit to place 1 to 5, bringing it back where it was set aside;
           the unit of this host that held the place lets it go."""),
     Route("POST", "/api/unpin", lambda h: mark("unpin", h.json()),
+          review=True,
           doc="""{"unit"}: the unit leaves its place."""),
     Route("POST", "/api/type", lambda h: type_into(h.json()), token=True, unforked=True,
           doc="""{"unit", "text"}, from the hub tab with its X-Hub-Token: type the text into the unit's
@@ -5407,9 +5499,10 @@ ROUTES = (
           directory with everything under it, without making it a member. Answers {"url"}, at
           the hub's --url."""),
     Route("POST", "/api/queue", lambda h: queue_mark(h.json()),
+          review=True,
           doc="""{"id", "sig", "dismissed"?, "place"?}: the user dismissed an item of what waits on them (true), or took
           it back (false); placed it in a quadrant of the matrix ([urgent, important], each 0 or 1), or put it back
-          where the rules place it (null). A mark is kept with the item's "sig", and one under another sig is let go.
+          where its judgment places it (null). A mark is kept with the item's "sig", and one under another sig is let go.
           Answers {"ok", "queue"}, the marks as GET /api/hub has them."""),
     Route("GET", "/api/hub", lambda h: (200, {**rail_index(view := hub_view()), "accounts": account_names(view, *accounts()), "host": HOST, "peers": sorted(PEERS),
                                               "queue": queue_marks(), "life": life_answer()}),
@@ -5426,7 +5519,9 @@ ROUTES = (
           "queue", what the user marked of what waits on them (POST
           /api/queue), by item; "life", the life items lifelog lists where this hub reads it
           (--lifelog): {"items": [{"id", "source", "title", "detail", "at" or "due"}], "failed":
-          [{"source", "why"}], "at"}, "at" an appointment's start and "due" a deadline."""),
+          [{"source", "why"}], "at"}, "at" an appointment's start and "due" a deadline; "judged",
+          the judgments of the queue's items --judgments holds: {"items": {id: {"urgent",
+          "important", "why", "step"}}, "failed"}."""),
     Route("GET", "/api/sessions", lambda h: (200, own_sessions()),
           doc="""every session the search lists of this host's: {"accounts", "sessions": [[id, title,
           its account's place in "accounts", when its transcript was last written]], "unread"},
@@ -5558,6 +5653,8 @@ class Handler(BaseHTTPRequestHandler):
         """A GET answered 200 carries its body's hash as its ETag, and the browser keeps it but asks again on every use:
         a body unchanged since it last had it is a 304, any change a new body. Text goes gzipped to a client that
         takes it. The event streams answer by hand, neither cached nor compressed."""
+        if REVIEW and ctype.startswith("text/html") and body:
+            body = review_badge(body)
         kept = code == 200 and self.command == "GET"
         headers = {"Cache-Control": "no-cache" if kept else "no-store", **(headers or {})}
         if kept:
@@ -5827,6 +5924,11 @@ class Handler(BaseHTTPRequestHandler):
         if method == "POST":
             if self.write_refused(asked):
                 return
+            if REVIEW:  # a mark on a peer's item stays in this hub's copy of its state; nothing else goes to the peer
+                if asked != "/api/queue":
+                    self.skip_body()
+                    return self.send_json({"error": REVIEW_SAYS}, 403)
+                return self.send_json(*reversed(review_mark(host, self.json())))
             size = int(self.headers.get("Content-Length") or 0)
             if size > DROP_LIMIT:  # the relay holds a body whole, so every one it carries has the drop's limit
                 return self.send_json({"error": f"over {DROP_LIMIT // 2**20} MB; give the session its path instead"}, 413)
@@ -5856,7 +5958,10 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and status == 200 and kept_read(asked):
             remember(host, asked, answer)
             try:
-                answer = json.dumps(marked(host, json.loads(answer))).encode()
+                said = marked(host, json.loads(answer))
+                if REVIEW and asked == "/api/hub":
+                    said["queue"] = review_marks(host)
+                answer = json.dumps(said).encode()
             except ValueError:
                 pass
         extra = {k: v for k in ("Cache-Control",) if (v := got.get(k))}
@@ -5968,9 +6073,14 @@ class Handler(BaseHTTPRequestHandler):
             return True
 
     def write_refused(self, path: str) -> bool:
-        """Whether a write to `path` is refused, having answered why: a diffview page's save from an origin not the
+        """Whether a write to `path` is refused, having answered why: any but a mark of the user's on a review hub, else a
+        diffview page's save from an origin not the
         hub's, else a write a page on another site sent, since one can POST to loopback (only this origin's pages and
         local tools, which send no Origin, may write), else an action without the hub tab's token."""
+        if REVIEW and not ((found := route("POST", path)) and found[0].review):
+            self.skip_body()
+            self.send_json({"error": REVIEW_SAYS}, 403)
+            return True
         if path.startswith("/f/") and diffview:
             refused = diffview.write_refusal(self.headers, self.mine())
             if refused:
@@ -5997,7 +6107,8 @@ def view_digest() -> dict:
     numbers = {"usage": index.pop("usage"), "spender": index.pop("spender", None), "agent_hours": index.pop("agent_hours", None),
                "accounts": account_names(view), "rows": {u["unit"]: {k: u.pop(k) for k in ROW} for u in index["units"]}}
     units = sorted(({k: v for k, v in u.items() if k != "number"} for u in index["units"]), key=lambda u: u["unit"])
-    return {"index": hashlib.sha1(json.dumps(units, sort_keys=True).encode()).hexdigest(), "numbers": numbers, "units": details}
+    index = [units, index.get("judged")]
+    return {"index": hashlib.sha1(json.dumps(index, sort_keys=True).encode()).hexdigest(), "numbers": numbers, "units": details}
 
 
 ROW = ("context", "visited", "needs_you", "agent_opened_at")
@@ -6112,10 +6223,10 @@ BACKSTOP = 600.0
 notice named, a look the read path makes without noting it."""
 
 REGISTRY, STATUSLINES, JOBS, UNITS, OWN_CODE = ("registry",), ("statusline",), ("jobs",), ("units",), ("code",)
-SPENDER, HOURS = ("spender",), ("agent-hours",)
+SPENDER, HOURS, JUDGED = ("spender",), ("agent-hours",), ("judged",)
 """The readers that are no unit: the session registry, the statusline inputs, the jobs and the names of the units'
-state files, which the units share, the quota spender's state, the agent hours, and the hub's own code. Every other
-reader is a unit, by its key."""
+state files, which the units share, the quota spender's state, the agent hours, the queue's judgments, and the hub's own
+code. Every other reader is a unit, by its key."""
 
 IN_MODIFY, IN_ATTRIB, IN_CLOSE_WRITE, IN_MOVED_FROM, IN_MOVED_TO, IN_CREATE, IN_DELETE = 0x2, 0x4, 0x8, 0x40, 0x80, 0x100, 0x200
 IN_DELETE_SELF, IN_MOVE_SELF, IN_UNMOUNT, IN_Q_OVERFLOW, IN_IGNORED, IN_ONLYDIR, IN_ISDIR = (
@@ -6631,6 +6742,7 @@ def run_again(held: dict[str, int]) -> None:
 
 def main(args: Args) -> None:
     global STATE, TOKEN, TMUX_SOCKET, CLEAR_WAIT, START_WAIT, KEEPALIVE, RELOADS_UNREAD, URL, TAILNET, HOST, COPIES, PULL
+    global JUDGMENTS, REVIEW
     if (handed := os.environ.get(LISTENING, "")).isdigit() and args.port is None:
         # a hub from before the socket ran this code on its unit's bare argv, handing over its port alone: keep it
         with socket.socket(fileno=os.dup(int(handed))) as port:
@@ -6650,6 +6762,7 @@ def main(args: Args) -> None:
     HOST = args.host
     COPIES = args.copies.expanduser().absolute()
     PULL = args.pull
+    JUDGMENTS = args.judgments.expanduser().absolute() if args.judgments else None
     if args.lifelog:
         LIFELOG[:] = ["uv", "run", "--quiet", "--project", str(args.lifelog.expanduser()), "lifelog"]
     for peer in args.peer:
@@ -6658,6 +6771,9 @@ def main(args: Args) -> None:
             sys.exit(f"container-hub: --peer {peer} is no <host>=<socket> of another host")
         PEERS[name] = Path(path).expanduser()
     TMUX_SOCKET = tmux_server(STATE, args.tmux_socket)
+    if args.review:
+        STATE = review_state(STATE)
+        REVIEW, PULL = True, ""
     CLEAR_WAIT, START_WAIT, KEEPALIVE = args.clear_wait, args.start_wait, args.keepalive
     STATE.mkdir(parents=True, exist_ok=True)
     TOKEN = load_token()
@@ -6691,7 +6807,8 @@ def main(args: Args) -> None:
     with reading:
         WATCH.start()
     threading.Thread(target=watch_disk, args=(servers,), daemon=True).start()
-    threading.Thread(target=keep_plugins_current, daemon=True).start()
+    if not REVIEW:
+        threading.Thread(target=keep_plugins_current, daemon=True).start()
     for server in servers[1:]:
         threading.Thread(target=server.serve_forever, daemon=True).start()
     print(f"container-hub on {args.socket}" + (f" and http://127.0.0.1:{args.port}/" if args.port else "")

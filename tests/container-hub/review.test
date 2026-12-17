@@ -1,0 +1,105 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: fast
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["tyro", "pyyaml", "markdown-it-py[linkify]"]  # the hub's own, whose module this loads
+# ///
+"""Drive a hub started for review (--review) as someone trying it on the live sessions would: "pc" listens on a port
+and relays "laptop", a hub as it always runs. Whatever is sent to pc reaches no session, on either host, and pc writes
+nothing to its own --state or to laptop's. Run it directly; no framework.
+"""
+
+import json
+import sys
+import tempfile
+import urllib.parse
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import fakes  # noqa: E402  (a HOME's environment, and what Claude Code leaves on disk)
+from check import check, finish, free_port  # noqa: E402
+
+SESSION = "aaaaaaaa-0000-4000-8000-000000000001"
+SCRATCH = Path(tempfile.mkdtemp(prefix="review.", dir=fakes.RUN))
+PORT = free_port()
+ORIGIN = f"http://127.0.0.1:{PORT}"
+SAID = "review hub: acts on no session"
+
+
+def request(method: str, path: str, body=None, headers: dict | None = None, raw: bool = False):
+    return fakes.request(PORT, method, path, body, {"Origin": ORIGIN, **(headers or {})}, timeout=30, raw=raw)
+
+
+def files(state: Path) -> dict[str, str]:
+    return {str(p.relative_to(state)): p.read_text() for p in sorted(state.rglob("*")) if p.is_file() and p.name != "hub.log"}
+
+
+laptop = fakes.Hub(SCRATCH, "laptop", "--url", "http://laptop.invalid")
+pc = fakes.Hub(SCRATCH, "pc", "--port", str(PORT), "--peer", f"laptop={laptop.socket}", "--review")
+processes = [laptop.running(SESSION)]
+pc_state, laptop_state = SCRATCH / "pc" / "state", SCRATCH / "laptop" / "state"
+pc_state.mkdir(parents=True)
+(pc_state / "queue.json").write_text(json.dumps({"kept": {"sig": "s", "at": 4e9, "dismissed": True}}))
+shown = fakes.page(pc.home / "notes" / "a.html")
+
+try:
+    laptop.start()
+    pc.start()
+    tab = fakes.token(PORT)
+    before = files(pc_state)
+
+    tab_page = request("GET", "/", raw=True)[2]
+    check("the hub tab says it is a review hub, after the page it was, which still opens as a document",
+          (True, True), (tab_page.lower().startswith(b"<!doctype html>"), tab_page.rstrip().endswith(f"{SAID}</div>".encode())))
+    relayed = request("GET", f"/h/laptop/pages/{SESSION}", raw=True)[2]
+    check("...and so does every page it serves, a page of the host it relays included", (True, True),
+          (b"<title>" in relayed, relayed.rstrip().endswith(f"{SAID}</div>".encode())))
+
+    status, _, said = request("POST", "/api/type", {"unit": SESSION, "text": "yes, go ahead"}, {"X-Hub-Token": tab})
+    check("typing into a session is refused, with the tab's own token", (403, True), (status, "review" in said["error"]))
+    status, _, said = request("POST", f"/h/laptop/api/type", {"unit": SESSION, "text": "yes, go ahead"}, {"X-Hub-Token": tab})
+    check("...and into a session of the host it relays", (403, True), (status, "review" in said["error"]))
+    check("as is a reload, a start and a save, each a write the hub tab's token alone may send",
+          [403, 403, 403], [request("POST", path, body, {"X-Hub-Token": tab})[0]
+                            for path, body in (("/api/hand-off", {"unit": SESSION}), ("/api/start", {"cwd": str(pc.home)}),
+                                               (f"/f{shown}.state.json", {}))])
+    check("setting a session aside is refused, on either host: it would close the session", ([403, 403], None),
+          ([request("POST", f"{host}/api/dismiss", {"unit": SESSION}, {"X-Hub-Token": tab})[0] for host in ("", "/h/laptop")], processes[0].poll()))
+    check("...and a look at a report, which goes to a log outside the hub's state", 403, request("POST", "/api/look", {"job": "x"})[0])
+    check("a relayed visit, a mark that would land in the other host's state, is refused", 403,
+          request("POST", "/h/laptop/api/visit", {"unit": SESSION})[0])
+
+    status, _, said = request("POST", "/api/queue", {"id": f"{SESSION}/Q1", "sig": "v1", "dismissed": True})
+    check("a mark on an item of the queue is taken, beside what the state held when the review began",
+          (200, ["kept", f"{SESSION}/Q1"]), (status, sorted(said["queue"], reverse=True)))
+    status, _, said = request("POST", "/h/laptop/api/queue", {"id": f"{SESSION}/Q2", "sig": "v1", "place": [1, 1]})
+    check("...and one on the relayed host's item is answered as that host would answer it", (200, {f"{SESSION}/Q2"}),
+          (status, set(said["queue"])))
+    check("...and read back with that host's index", {f"{SESSION}/Q2"}, set(request("GET", "/h/laptop/api/hub")[2]["queue"]))
+    check("neither host's --state took anything of it", (before, False), (files(pc_state), (laptop_state / "queue.json").exists()))
+finally:
+    for p in processes:
+        p.kill()
+    if laptop.proc:
+        laptop.stop()
+
+copy = Path(pc.log.read_text().split(" is ", 1)[1].split()[0]) if " is " in pc.log.read_text() else None
+check("the review hub says where its copy of the state is", True, copy is not None and copy.is_dir())
+pc.proc.terminate()
+pc.proc.wait(30)
+check("...and takes the copy away once it is stopped", False, copy.exists())
+
+hub = fakes.load(fakes.Clock(0), SCRATCH / "in-process")
+hub.REVIEW = True
+refused = []
+for command in sorted(hub.TMUX_COMMANDS - hub.TMUX_READS):
+    try:
+        hub.tmux(command, "-t", "nowhere")
+    except PermissionError:
+        refused.append(command)
+check("a review hub asks tmux nothing but to read: no keys, no paste, no new window, no pane killed",
+      sorted(hub.TMUX_COMMANDS - hub.TMUX_READS), refused)
+check("...where the keys a hub types are among what it refuses", True, {"send-keys", "paste-buffer"} <= set(refused))
+
+finish()
