@@ -102,9 +102,11 @@ def uv_dirs() -> dict[str, str]:
 
 
 def scrubbed(home: Path, **extra: str) -> dict[str, str]:
-    """This environment with HOME moved, no session of its own, no tmux server, and no git or XDG configuration of
-    the user's: a global commit hook would stamp the fixture's commits with this run's session."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "MX_", "GIT_", "XDG_", "CONTAINER_HUB", "TMUX", "JOB_"))}
+    """This environment with HOME moved, no session or dispatched run of its own, no tmux server, and no git or XDG
+    configuration of the user's: a global commit hook would stamp the fixture's commits with this run's session, and
+    the hub takes a process whose environment names a DISPATCH_WORKLOG for a dispatched worker's."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("CLAUDE", "MX_", "GIT_", "XDG_", "CONTAINER_HUB", "TMUX", "JOB_", "DISPATCH_"))}
     return {**env, **{k: v for k, v in uv_dirs().items() if v}, "HOME": str(home), "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1", **extra}
 
@@ -199,7 +201,7 @@ class Hub:
     def running(self, session: str) -> subprocess.Popen:
         """A process of `session`, registered as Claude Code registers the one it runs, idle. Not this test's
         process, which a worker may run, and a hub leaves a dispatched worker's session off its rail."""
-        process = subprocess.Popen(["sleep", "600"], env={k: v for k, v in self.env.items() if k != "DISPATCH_WORKLOG"})
+        process = subprocess.Popen(["sleep", "600"], env=self.env)
         entry = self.home / ".claude" / "sessions" / f"{process.pid}.json"
         entry.parent.mkdir(parents=True, exist_ok=True)
         entry.write_text(json.dumps({"pid": process.pid, "procStart": started(process.pid), "sessionId": session,
