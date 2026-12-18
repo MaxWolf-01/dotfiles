@@ -205,6 +205,10 @@ from it, and `lifelog whatsapp` reads it as one row per message, which Jarvis
 reads from the copy `jarvis-sync` ships. The backup key stays on the laptop.
 `whatsapp-chat --help` says how.
 
+## Phone usage
+
+`phone-usage-collect` (hourly, zephylux) records the phone's app usage for lifelog; its `--help` says how.
+
 ## Knowledge Base Publishing
 
 The Obsidian knowledge vault (`~/repos/obsidian/knowledge-base/`, separate repo with its own CLAUDE.md) publishes selectively to a Quartz site via:
