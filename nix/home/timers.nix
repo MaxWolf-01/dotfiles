@@ -109,6 +109,11 @@ let
     bash coreutils uv openssh rsync sops jq
   ]);
 
+  # phone-usage-collect is a uv script; ssh and rsync reach the phone; jq for bin/run-log.
+  phoneUsagePath = lib.makeBinPath (with pkgs; [
+    bash coreutils uv openssh rsync jq
+  ]);
+
   # sops for the Bridge password, uv for lifelog's header index, jq for bin/run-log.
   mailPath = lib.makeBinPath (with pkgs; [
     bash coreutils isync notmuch sops uv jq
@@ -946,6 +951,42 @@ in
     Unit.Description = "WhatsApp backup mirror (hourly)";
     Timer = {
       OnCalendar = "*:00";
+      Persistent = true;
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
+  # --- Phone app usage → the lifelog record ---
+  # ActivityWatch's sync folder, pulled from the phone the way whatsapp-mirror
+  # pulls its backup. What a run records, and what counts as a skip or a fail:
+  # `phone-usage-collect --help`.
+  # Five to the hour: ahead of jarvis-sync's :05, and clear of the other hourly
+  # jobs' minutes.
+
+  systemd.user.services.phone-usage-collect = {
+    Unit = {
+      Description = "Record the phone's app sessions and unlocks from ActivityWatch";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      Environment = [
+        "PATH=${phoneUsagePath}"
+        "SSH_AUTH_SOCK=${sshAuthSock}"
+      ];
+      ExecStart = "${secrets}/scripts/phone-usage-collect pull --record";
+      # A hung oneshot would make every later firing a silent no-op.
+      TimeoutStartSec = "10min";
+      Nice = 10;
+      IOSchedulingClass = "idle";
+    };
+  };
+
+  systemd.user.timers.phone-usage-collect = {
+    Unit.Description = "Phone usage collection (hourly)";
+    Timer = {
+      OnCalendar = "*:55:00";
       Persistent = true;
     };
     Install.WantedBy = [ "timers.target" ];
