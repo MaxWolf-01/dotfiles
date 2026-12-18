@@ -455,9 +455,20 @@ in
       ExecStart = pkgs.writeShellScript "instagram-saves" ''
         set -uo pipefail
         store=data/encrypted/instagram-saves # on pc, from its home
-        work=$(mktemp -d)
-        trap 'rm -rf "$work"' EXIT
+        # Kept until carried: a run killed partway leaves it for the next one to carry first.
+        work=${home}/.cache/instagram-saves
         log() { ${dotfiles}/bin/run-log instagram-saves "$@"; }
+        # The media before the ledger lines pc lacks, so a line on pc never names a file
+        # it lacks; a line is unique by its timestamp, so carrying twice adds nothing.
+        carry() {
+          [ -e "$work/ledger.tsv" ] || return 0
+          rsync -a --ignore-existing --exclude=/ledger.tsv --exclude=/saved.tsv --exclude=/pc-ledger.tsv \
+              "$work/" "pc:$store/" &&
+            rsync -a "pc:$store/ledger.tsv" "$work/pc-ledger.tsv" &&
+            { grep -vxFf "$work/pc-ledger.tsv" "$work/ledger.tsv" || [ $? = 1 ]; } |
+              ssh pc "cat >> $store/ledger.tsv" &&
+            rm -rf "$work"
+        }
 
         ssh -o BatchMode=yes pc mountpoint -q data/encrypted
         case $? in
@@ -465,19 +476,20 @@ in
           255) log skip --reason "pc is not reachable"; exit 0 ;;
           *) log skip --reason "pc's ~/data/encrypted is not mounted"; exit 0 ;;
         esac
+        if ! carry; then
+          log fail --reason "carrying an earlier run's downloads in $work to pc:$store failed"; exit 3
+        fi
+        mkdir -p "$work"
         if ! rsync -a "pc:$store/saved.tsv" "pc:$store/ledger.tsv" "$work/"; then
           log fail --reason "copying the ledger from pc:$store failed"; exit 3
         fi
-        lines=$(wc -l < "$work/ledger.tsv")
 
         ${secrets}/scripts/instagram-saves fetch "$work/saved.tsv" --dest "$work" --record \
           --logged-in ${home}/.mozilla/firefox/default --limit 60 --pause 180 360
         status=$?
 
-        # The media before the lines, so a line on pc never names a file it lacks.
-        if ! { rsync -a --exclude=/ledger.tsv --exclude=/saved.tsv "$work/" "pc:$store/" &&
-               tail -n "+$((lines + 1))" "$work/ledger.tsv" | ssh pc "cat >> $store/ledger.tsv"; }; then
-          log fail --reason "carrying this run's downloads to pc:$store failed; its posts will be requested again"
+        if ! carry; then
+          log fail --reason "carrying this run's downloads to pc:$store failed; the next run carries them from $work"
           exit 3
         fi
         exit "$status"
