@@ -11,14 +11,18 @@
 #
 # NO_CLEANUP: every copy of one AppImage version unpacks into the same directory,
 # named after the file's hash, and without this flag deletes it on exit. A second
-# launch while the app runs would take the running app's files with it. The
-# trees stay in /var/tmp, where systemd-tmpfiles deletes files unread for 30
-# days (Ubuntu's default): whole trees of replaced versions, and in the current
-# one the files the app never loaded. The next launch unpacks what is missing.
-# A running app that later needs such a file fails; under the unit,
-# Restart=on-failure brings it back.
+# launch while the app runs would take the running app's files with it.
 #
-# TMPDIR: /tmp is tmpfs here, so the default would hold the unpacked tree in RAM.
+# TMPDIR is where the runtime unpacks, under appimage_extracted_<md5 of the file>,
+# and the only setting that moves it; the app inherits it too. The tree (~300 MB)
+# lives in ~/.cache, which holds what an app can rebuild and which the backups
+# skip. Not /tmp, a tmpfs here that would hold it in RAM, nor /var/tmp, whose
+# daily clean deletes files the running app has not read for 30 days, so the app
+# crashes when it later needs one. Nothing deletes from ~/.cache, so the unit
+# removes the trees of replaced versions before it starts the app, a copy
+# launched from the grid still running an old version included.
+# The naming: https://github.com/AppImage/type2-runtime/blob/main/src/runtime/runtime.c
+# (search appimage_extracted_).
 #
 # Startup lives here, not in ~/.config/autostart: the app rewrites its own
 # .desktop file whenever its "start on login" setting changes, which would drop
@@ -36,11 +40,20 @@
 { config, lib, pkgs, ... }:
 let
   appImage = "${config.home.homeDirectory}/applications/VibeTyper.AppImage";
+  unpacked = "${config.xdg.cacheHome}/vibe-typer";
   environment = [
     "APPIMAGE_EXTRACT_AND_RUN=1"
     "NO_CLEANUP=1"
-    "TMPDIR=/var/tmp"
+    "TMPDIR=${unpacked}"
   ];
+  # $1 the AppImage, $2 the directory it unpacks into.
+  pruneTrees = pkgs.writeShellScript "vibe-typer-prune" ''
+    set -eu
+    current=appimage_extracted_$(${pkgs.coreutils}/bin/md5sum <"$1" | ${pkgs.coreutils}/bin/cut -d' ' -f1)
+    [ -d "$2" ] || exit 0
+    ${pkgs.findutils}/bin/find "$2" -mindepth 1 -maxdepth 1 -type d -name 'appimage_extracted_*' \
+      ! -name "$current" -exec ${pkgs.coreutils}/bin/rm -rf {} +
+  '';
   entry = "${config.home.homeDirectory}/.local/share/applications/com.vibetyper.app.desktop";
   exec = "Exec=env ${lib.concatStringsSep " " environment} ${appImage}";
   # Writes only when the line differs: a write is itself a change the path unit sees.
@@ -60,6 +73,7 @@ in
     };
     Service = {
       Environment = environment;
+      ExecStartPre = "${pruneTrees} ${appImage} ${unpacked}";
       ExecStart = "${appImage} --autostart";
       Restart = "on-failure";
       RestartSec = 5;
