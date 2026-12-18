@@ -207,11 +207,7 @@ reads from the copy `jarvis-sync` ships. The backup key stays on the laptop.
 
 ## Phone usage
 
-ActivityWatch on the phone records every app session and unlock;
-`phone-usage-collect pull` copies its sync folder from the phone (zephylux
-only, hourly) into `~/Documents/lifelog/phone.sqlite`, which `lifelog
-phone_sessions`, `phone_unlocks` and `phone_totals` read and `lifelog day`
-draws as on the phone. `phone-usage-collect --help` says how.
+`phone-usage-collect` (hourly, zephylux) records the phone's app usage for lifelog; its `--help` says how.
 
 ## Knowledge Base Publishing
 
