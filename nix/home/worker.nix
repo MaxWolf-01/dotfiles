@@ -10,7 +10,8 @@
 # marketplace add MaxWolf-01/agents`, `claude plugin install mx@MaxWolf-01`).
 # Dispatch updates the plugin at the start of every run. Claude signs in with
 # no browser: `clawd push` on zephylux gives the user its account's
-# token.
+# token. agy signs in by hand too: `agy login --no-browser` prints a URL and
+# takes the code it shows.
 { name, identity }:
 { config, osConfig, pkgs, lib, ... }:
 
@@ -20,6 +21,7 @@ let
   # so the record names the commands a worker types and cannot list a tool that
   # is not installed. A package without mainProgram fails evaluation.
   toolchain = with pkgs; [
+    antigravity-cli # agy, which works a ticket a Gemini model is spawned on
     ast-grep
     chromium
     curl
