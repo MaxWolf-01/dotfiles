@@ -21,6 +21,7 @@ let
   # is not installed. A package without mainProgram fails evaluation.
   toolchain = with pkgs; [
     ast-grep
+    bubblewrap # what a test run is contained in
     chromium
     curl
     fd

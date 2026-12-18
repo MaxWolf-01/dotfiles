@@ -427,6 +427,7 @@
     age-plugin-yubikey
     antigravity-cli # agy
     ast-grep
+    bubblewrap # what a test run is contained in
     cargo
     csvlens
     curl

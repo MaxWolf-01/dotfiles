@@ -50,14 +50,19 @@ install:
 
 # Seconds a file stopped at its timeout has to end before it is killed.
 KILL_AFTER = 10
+# Bytes past which no file a test writes grows.
+FILE_LIMIT = 2147483648
 
-# Each file runs in a systemd scope of its own, killed whole once the file ends, so nothing it started outlives it,
-# whatever session it moved that to. Its TMPDIR is a directory of its own, removed once the scope is killed, with a path
-# short enough for the unix sockets the tests make under it.
-# The scope's own deadline kills it where the make running it was killed first.
-# A tmux pane runs in a scope of tmux's own, and ends on the hangup its server's death sends it.
+# Each file runs in a PID namespace of its own (bubblewrap), so nothing it started outlives it, whatever session it
+# moved that to, and however the file or the make running it ends. Its TMPDIR is a directory of its own, removed once
+# the file has ended, with a path short enough for the unix sockets the tests make under it.
+# Some of what a file drives refuses to run in one: `systemctl --user` refuses a caller in another PID namespace than
+# the user manager's, and ssh a config file whose owner, root, the namespace's user mapping shows as nobody. A file
+# that drives either says so on a line `# runs outside the namespace: <why>` among its first five, and runs in a systemd
+# scope of its own instead, killed whole once the file ends. The scope's own deadline kills it where the make running it
+# was killed first. A tmux pane runs in a scope of tmux's own, and ends on the hangup its server's death sends it.
 # A sub-make given no files would run the default goal instead.
-run-files = $(if $(2),$(NICE) $(MAKE) --no-print-directory -k $(1) RESULTS=$$results TIMEOUT=$(TIMEOUT) KILL_AFTER=$(KILL_AFTER) $(patsubst %,run/%,$(2));)
+run-files = $(if $(2),$(NICE) $(MAKE) --no-print-directory -k $(1) RESULTS=$$results TIMEOUT=$(TIMEOUT) KILL_AFTER=$(KILL_AFTER) FILE_LIMIT=$(FILE_LIMIT) $(patsubst %,run/%,$(2));)
 
 run/%:
 	@$(if $(RESULTS),,$(error run/$* is run by `make test` or `make test-full-path`, which collect its result))
@@ -66,10 +71,15 @@ run/%:
 		echo "$*: its dependencies did not install" >> "$(RESULTS)/failed"; exit 0; \
 	fi; \
 	start=$$(date +%s); unit="test-$$(systemd-escape -- '$*')-$$$$"; scratch=$$(mktemp -d /tmp/t.XXXXXX); \
-	( TMPDIR=$$scratch systemd-run --user --scope --quiet --collect --unit="$$unit" \
-		-p RuntimeMaxSec=$$(( $(TIMEOUT) + $(KILL_AFTER) + 30 )) timeout -k $(KILL_AFTER) $(TIMEOUT) ./$* < /dev/null 2>&1; \
-		rc=$$?; systemctl --user kill --signal=SIGKILL "$$unit.scope" 2>/dev/null; rm -rf "$$scratch"; exit $$rc ) \
-		| tee "$$log"; rc=$${PIPESTATUS[0]}; \
+	( if head -n 5 $* | grep -q '^# runs outside the namespace: '; then \
+		TMPDIR=$$scratch systemd-run --user --scope --quiet --collect --unit="$$unit" \
+			-p RuntimeMaxSec=$$(( $(TIMEOUT) + $(KILL_AFTER) + 30 )) \
+			prlimit --fsize=$(FILE_LIMIT) timeout -k $(KILL_AFTER) $(TIMEOUT) ./$* < /dev/null 2>&1; rc=$$?; \
+		systemctl --user kill --signal=SIGKILL "$$unit.scope" 2>/dev/null; \
+	  else \
+		TMPDIR=$$scratch prlimit --fsize=$(FILE_LIMIT) bwrap --unshare-pid --die-with-parent --dev-bind / / --proc /proc \
+			timeout -k $(KILL_AFTER) $(TIMEOUT) ./$* < /dev/null 2>&1; rc=$$?; \
+	  fi; rm -rf "$$scratch"; exit $$rc ) | tee "$$log"; rc=$${PIPESTATUS[0]}; \
 	case $$rc in \
 		0) grep '^skip ' "$$log" | sed 's|^|$*: |' >> "$(RESULTS)/partly" ;; \
 		77) echo "$*: $$(sed -n 's/^skip: //p' "$$log" | tail -1)" >> "$(RESULTS)/skipped" ;; \
