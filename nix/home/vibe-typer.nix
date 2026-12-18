@@ -19,7 +19,10 @@
 # skip. Not /tmp, a tmpfs here that would hold it in RAM, nor /var/tmp, whose
 # daily clean deletes files the running app has not read for 30 days, so the app
 # crashes when it later needs one. Nothing deletes from ~/.cache, so the unit
-# removes the trees of replaced versions before it starts the app.
+# removes the trees of replaced versions before it starts the app, a copy
+# launched from the grid still running an old version included.
+# The naming: https://github.com/AppImage/type2-runtime/blob/main/src/runtime/runtime.c
+# (search appimage_extracted_).
 #
 # Startup lives here, not in ~/.config/autostart: the app rewrites its own
 # .desktop file whenever its "start on login" setting changes, which would drop
