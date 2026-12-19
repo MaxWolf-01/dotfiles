@@ -298,19 +298,12 @@ class Make:
             stretches.append({"at": round(at, 3), "seconds": round((hi - lo).total_seconds(), 3), "clock": lo.isoformat(timespec="milliseconds")})
             at += (hi - lo).total_seconds()
 
-        def project_time(clock: dt.datetime) -> float:
-            for st in reversed(stretches):
-                c = dt.datetime.fromisoformat(st["clock"])
-                if clock >= c:
-                    return st["at"] + min((clock - c).total_seconds(), st["seconds"])
-            return 0.0
-
         words = []
         for n, (e, w) in enumerate(zip(entries, got)):
             for x in w["words"]:
                 f = next((a for a in reversed(e.audio) if a.at <= x["start"]), e.audio[0])
                 c = dt.datetime.fromisoformat(f.clock) + dt.timedelta(seconds=x["start"] - f.at)
-                s = project_time(c)
+                s = project_time(stretches, c)
                 words.append({**x, "start": round(s, 3), "end": round(s + x["end"] - x["start"], 3),
                               **({"speaker_id": f"r{n + 1}:{x.get('speaker_id')}"} if len(entries) > 1 else {})})
         words.sort(key=lambda x: x["start"])
@@ -479,37 +472,60 @@ def add_people(folder: Path, ids: list[str]) -> None:
     tmp.replace(path)
 
 
-def build_audio(entries: list[Entry], stretches: list[dict], out: Path) -> None:
-    """The project's audio, 16 kHz mono FLAC in its time: each entry's files placed where the clock puts
-    them, silence where an entry did not run, the entries mixed where they overlap."""
+def project_time(stretches: list[dict], clock: dt.datetime) -> float:
+    """Seconds into the project of a clock time, as the stretches lay the clock out."""
+    for st in reversed(stretches):
+        c = dt.datetime.fromisoformat(st["clock"])
+        if clock >= c:
+            return st["at"] + min((clock - c).total_seconds(), st["seconds"])
+    return 0.0
+
+
+def build_audio(entries: list[Entry], stretches: list[dict], out: Path, frm: float = 0.0, to: float | None = None) -> None:
+    """Seconds frm to `to` of the project's audio, 16 kHz mono FLAC: each entry's files placed where the
+    clock puts them, silence where an entry did not run, the entries mixed where they overlap.
+
+    The files of one recording are read as one stream, so they share a format, but recordings
+    differ (rec's 48 kHz FLAC, a phone's 44.1 kHz stereo AAC): each is brought to one format
+    before they are joined to silence and mixed."""
     total = sum(st["seconds"] for st in stretches)
-
-    def project_time(clock: dt.datetime) -> float:
-        for st in reversed(stretches):
-            c = dt.datetime.fromisoformat(st["clock"])
-            if clock >= c:
-                return st["at"] + min((clock - c).total_seconds(), st["seconds"])
-        return 0.0
-
+    to = total if to is None else min(to, total)
     with tempfile.TemporaryDirectory(prefix="scribe-mix-") as tmp:
-        tracks = []
+        inputs, graph, tracks = [], [], []
         for n, e in enumerate(entries):
-            lines, at, k = [], 0.0, 0
+            runs: list[list] = []  # [project start, project end, [(file, seconds into it, seconds)]]
             for lo, hi, a, off in sorted(e.pieces, key=lambda p: p[0]):
-                start = project_time(lo)
-                if start - at > 0.001:
-                    k += 1
-                    gap = Path(tmp) / f"silence-{n}-{k}.wav"
-                    run_cmd(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", f"{start - at:.3f}",
-                             "-c:a", "pcm_s16le", str(gap)], "making silence")
-                    lines.append(f"file '{gap}'")
-                quoted = str(a.path).replace("'", "'\\''")
-                lines += [f"file '{quoted}'", f"inpoint {off:.3f}", f"outpoint {off + (hi - lo).total_seconds():.3f}"]
-                at = start + (hi - lo).total_seconds()
-            lst = Path(tmp) / f"track-{n}.txt"
-            lst.write_text("\n".join(lines) + "\n")
-            tracks.append(lst)
-        inputs = [x for t in tracks for x in ("-f", "concat", "-safe", "0", "-i", str(t))]
-        mix = ["-filter_complex", f"amix=inputs={len(tracks)}:normalize=0:duration=longest"] if len(tracks) > 1 else ["-map", "0:a:0"]
-        run_cmd(["ffmpeg", "-nostdin", "-v", "error", "-y", *inputs, *mix, "-ac", "1", "-ar", "16000", "-sample_fmt", "s16", "-t", f"{total:.3f}",
-                 "-c:a", "flac", str(out)], "making the project's audio")
+                s, d = project_time(stretches, lo), (hi - lo).total_seconds()
+                a0, a1 = max(s, frm), min(s + d, to)
+                if a1 <= a0:
+                    continue
+                off, s, d = off + a0 - s, a0, a1 - a0
+                prev = runs[-1] if runs else None
+                if prev and abs(prev[1] - s) < 0.001 and off < 0.001 and abs(prev[2][-1][1] + prev[2][-1][2] - prev[2][-1][0].seconds) < 0.001:
+                    prev[1] = s + d
+                    prev[2].append((a, off, d))
+                else:
+                    runs.append([s, s + d, [(a, off, d)]])
+            parts, at = [], frm
+            for s, end, files in runs:
+                if s - at > 0.001:
+                    graph.append(f"aevalsrc=0:c=mono:s=16000:d={s - at:.6f}[g{n}_{len(parts)}]")
+                    parts.append(f"[g{n}_{len(parts)}]")
+                k = len(inputs)
+                lst = Path(tmp) / f"run-{k}.txt"
+                lst.write_text("".join("file '" + str(a.path).replace("'", "'\\''") + "'\n" for a, _, _ in files))
+                inputs.append(lst)
+                graph.append(f"[{k}:a:0]atrim=start={files[0][1]:.6f}:duration={end - s:.6f},asetpts=N/SR/TB,"
+                             f"aresample=16000,aformat=sample_fmts=fltp:channel_layouts=mono[r{k}]")
+                parts.append(f"[r{k}]")
+                at = end
+            if parts:
+                graph.append(f"{''.join(parts)}concat=n={len(parts)}:v=0:a=1[t{n}]")
+                tracks.append(f"[t{n}]")
+        if not tracks:
+            raise Failed(f"nothing of the project was recorded between {frm:.1f} and {to:.1f} s")
+        graph.append(f"{''.join(tracks)}amix=inputs={len(tracks)}:normalize=0:duration=longest[mix]" if len(tracks) > 1
+                     else f"{tracks[0]}anull[mix]")
+        run_cmd(["ffmpeg", "-nostdin", "-v", "error", "-y", *(x for f in inputs for x in ("-f", "concat", "-safe", "0", "-i", str(f))), "-filter_complex", ";".join(graph), "-map", "[mix]",
+                 "-ac", "1", "-ar", "16000", "-sample_fmt", "s16", "-t", f"{to - frm:.3f}", "-c:a", "flac", str(out)],
+                "making the project's audio")
