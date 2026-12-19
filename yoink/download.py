@@ -49,7 +49,10 @@ def video_meta(url: str, via: str) -> tuple[dict, str]:
 
 
 def pick_meta(info: str) -> dict:
-    data = json.loads(info)
+    try:
+        data = json.loads(info)
+    except ValueError:
+        raise Failed(f"yt-dlp gave no video's details: {info[:200]!r}") from None
     return {k: data.get(k) or "" for k in ("id", "title", "upload_date", "duration", "channel", "description", "webpage_url")}
 
 
@@ -197,6 +200,18 @@ def fetch(url: str, jar: http.cookiejar.CookieJar) -> tuple[bytes, str]:
     if b"geo.captcha-delivery.com" in body or b"/_Incapsula_Resource" in body:
         raise Failed("the site served a bot check instead of the page — open it in Firefox once, then retry")
     return body, content_type
+
+
+def suffix_for(content_type: str, url: str) -> str:
+    """The file extension a fetched body is saved under, which is what yapit routes an upload to its extractor by."""
+    if "pdf" in content_type:
+        return ".pdf"
+    if "html" in content_type or "xml" in content_type:
+        return ".html"
+    url_suffix = Path(urlparse(url).path).suffix.lower()
+    if url_suffix in (".pdf", ".html", ".htm"):
+        return url_suffix
+    raise Failed(f"don't know what to do with content type {content_type!r}")
 
 
 class AudioSources(HTMLParser):
