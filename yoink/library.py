@@ -35,8 +35,13 @@ def video_folders(library: Path) -> dict[str, Path]:
 def talk_folders(library: Path) -> dict[str, Path]:
     """The folder of each talk yoink began, finished or not, by its video's id: the record yoink writes before
     anything is downloaded or paid for."""
-    return {json.loads(record.read_text())["id"]: record.parent.parent
-            for record in sorted(library.expanduser().glob("*/cache/talk.json"))}
+    found = {}
+    for record in sorted(library.expanduser().glob("*/cache/talk.json")):
+        try:
+            found[json.loads(record.read_text())["id"]] = record.parent.parent
+        except (ValueError, KeyError):
+            continue  # a record cut short is that folder's own trouble, which claim() meets there
+    return found
 
 
 def embed_audio(doc: Path, audio: str | None) -> int:

@@ -259,7 +259,7 @@ def request(audio: list[Audio], a: float, b: float, language: str, keyterms: lis
                      "what to change, and https://status.elevenlabs.io whether the service is down.")
     body = r.json()
     run_of = audio[first : last + 1]
-    start, now = a - audio[first].at, dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    start, now = a - audio[first].at, dt.datetime.now().astimezone().isoformat(timespec="milliseconds")
     record = {"files": [{"sha256": x.sha256, "seconds": x.seconds} for x in run_of], "start": round(start, 3), "end": round(b - audio[first].at, 3),
               "at": now, "request": {"model": MODEL, "transcription_id": body.get("transcription_id"), "bytes": total, "seconds": round(time.monotonic() - started, 1),
                                      "audio_seconds": round(b - a, 3), "keyterms": terms, "headers": headers}, "response": body}
