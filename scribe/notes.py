@@ -13,7 +13,7 @@ from pathlib import Path
 
 from scribe.common import LOG, Progress, claude
 from scribe.common import transcript_lines
-from scribe.conversation import known_about
+from scribe.conversation import known_about, labels
 
 
 REFS = {"type": "array", "items": {"type": "string"}, "description": "turn ids, e.g. t12"}
@@ -130,7 +130,7 @@ def notes(conv: dict, context: str = "", model: str = "opus", progress: Progress
     progress = progress or Progress([])
     me = conv["meta"].get("me")
     reader = f"{me}, one of the speakers," if me else "the person who recorded it"
-    names = {sp["id"]: sp["name"] for sp in conv["speakers"]}
+    names = labels(conv["speakers"])
     draft = claude(NOTES_SYSTEM.replace("{reader}", reader), known_about(context) + transcript_lines(conv["turns"], lambda t: names[t["spk"]]),
                    ANALYSIS_SCHEMA, model, progress, "drafting the notes")
     by_id = {t["id"]: t for t in conv["turns"]}

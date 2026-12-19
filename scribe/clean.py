@@ -14,7 +14,7 @@ import hashlib
 import json
 
 from scribe.common import LOG, Progress, claude
-from scribe.conversation import known_about, when
+from scribe.conversation import known_about, labels, when
 
 
 PART = 250
@@ -42,7 +42,7 @@ def clean(conv: dict, before: dict | None = None, context: str = "", model: str 
           progress: Progress | None = None, going_on: bool = False) -> dict:
     progress = progress or Progress([])
     turns = conv["turns"][:-1] if going_on else conv["turns"]
-    names = {sp["id"]: sp["name"] for sp in conv["speakers"]}
+    names = labels(conv["speakers"])
     raw = [hashlib.sha256(json.dumps([t["id"], t["text"]]).encode()).hexdigest()[:16] for t in turns]
     out = {"turns": [], "raw": []}
     if before:
@@ -75,7 +75,7 @@ def clean(conv: dict, before: dict | None = None, context: str = "", model: str 
 def markdown(conv: dict, cleaned: dict, title: str) -> str:
     """The clean-up as a reader sees it: speaker and time per turn, as the transcript has them."""
     by_id = {t["id"]: t for t in conv["turns"]}
-    names = {sp["id"]: sp["name"] for sp in conv["speakers"]}
+    names = labels(conv["speakers"])
     lines = [f"# {title}, cleaned up", "",
              "Made easy to read by Claude from the raw transcript: filler dropped, misheard words corrected, [?] where unclear.", ""]
     for c in cleaned["turns"]:

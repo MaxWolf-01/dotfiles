@@ -127,6 +127,24 @@ def people(conv: dict) -> list[dict]:
     return [sp for sp in conv["speakers"] if sp["kind"] == "person"]
 
 
+def labels(speakers: list[dict]) -> dict[str, str]:
+    """What each speaker, by id, is called wherever names are shown: their name, and where two share it, what tells
+    them apart. People known by voice carry their person id, "Alex (alex-ortner)"; someone who only has the name of
+    a person known by voice is "Alex (unconfirmed)"."""
+    out = {}
+    for sp in speakers:
+        same = [o for o in speakers if o["name"] == sp["name"]]
+        known = [o for o in same if o.get("person")]
+        rest = [o for o in same if not o.get("person")]
+        if sp.get("person"):
+            tag = sp["person"] if len(known) > 1 else ""
+        else:
+            n = next(i for i, o in enumerate(rest) if o is sp) + 1
+            tag = " ".join(["unconfirmed"] * bool(known) + [str(n)] * (n > 1))
+        out[sp["id"]] = sp["name"] + (f" ({tag})" if tag else "")
+    return out
+
+
 def with_surnames(to: dict[str, str]) -> dict[str, str]:
     """The renames, and for a person whose first name stayed, their surname alone: notes say both."""
     surnames = {}
