@@ -15,7 +15,7 @@ import subprocess
 from pathlib import Path
 
 from scribe.common import LOG, Failed, hms, read_json
-from scribe.conversation import SENTENCE_END, people, stretches, when
+from scribe.conversation import SENTENCE_END, labels, people, stretches, when
 from scribe.notes import CITATION, fit_notes, no_notes
 
 
@@ -250,7 +250,7 @@ def ref(t: dict, names: dict, conv: dict | None = None) -> str:
 def refs_md(text: str, conv: dict) -> str:
     """Citations in prose, [t12, t40], as (Andre 2:58; Leah 3:10). Unknown ids are left out."""
     by_id = {t["id"]: t for t in conv["turns"]}
-    names = {sp["id"]: sp["name"] for sp in conv["speakers"]}
+    names = labels(conv["speakers"])
 
     def one(m):
         shown = [ref(by_id[x.strip()], names, conv) for x in m.group(1).split(",") if x.strip() in by_id]
@@ -266,13 +266,13 @@ def title_of(conv: dict, an: dict) -> str:
 def transcript_markdown(conv: dict, an: dict, figs: list[dict]) -> str:
     """<folder>.md: the transcript, a heading where each chapter starts, each figure where it was shown."""
     meta = conv["meta"]
-    names = {sp["id"]: sp["name"] for sp in conv["speakers"]}
+    names = labels(conv["speakers"])
     L = [
         "---",
         f"title: {json.dumps(title_of(conv, an), ensure_ascii=False)}",
         f"date: {meta['date']}",
         f'duration: "{hms(meta["duration"])}"',
-        f"speakers: [{', '.join(sp['name'] for sp in people(conv))}]",
+        f"speakers: [{', '.join(names[sp['id']] for sp in people(conv))}]",
         f"url: {meta['url']}" if meta.get("url") else f"source: {json.dumps(meta['source'], ensure_ascii=False)}",
         f"transcription: {meta['transcription']}",
         "---",
@@ -312,7 +312,7 @@ def transcript_markdown(conv: dict, an: dict, figs: list[dict]) -> str:
 def analysis_markdown(conv: dict, an: dict, st: dict, name: str) -> str:
     """analysis.md: Claude's notes on the conversation, and its statistics, with what made them."""
     by_id = {t["id"]: t for t in conv["turns"]}
-    names = {sp["id"]: sp["name"] for sp in conv["speakers"]}
+    names = labels(conv["speakers"])
     persons = people(conv)
 
     def at(item: dict, text: str) -> str:
@@ -342,8 +342,8 @@ def analysis_markdown(conv: dict, an: dict, st: dict, name: str) -> str:
         L += ["## People", ""]
         for sp in persons:
             pp = st["per_person"][sp["id"]]
-            sketch = refs_md(sketches.get(sp["name"], ""), conv)
-            L.append(f"- **{sp['name']}** ({pp['share']}% of talking time, {pp['words']:,} words)" + (f": {sketch}" if sketch else ""))
+            sketch = refs_md(sketches.get(names[sp["id"]], ""), conv)
+            L.append(f"- **{names[sp['id']]}** ({pp['share']}% of talking time, {pp['words']:,} words)" + (f": {sketch}" if sketch else ""))
         L += ["", "## Chapters", ""]
         for i, c in enumerate(an["chapters"], 1):
             L.append(f"{i}. **{c['title']}** [{when(conv, by_id[c['start_turn']]['s'])}]. {refs_md(c['summary'], conv)}")
@@ -357,13 +357,13 @@ def analysis_markdown(conv: dict, an: dict, st: dict, name: str) -> str:
             L += [f"> {q['text']}", ">", f"> {ref(by_id[q['turn']], names, conv)}. {refs_md(q['note'], conv)}", ""]
         if not an["quotes"]:
             L += ["None found.", ""]
-    L += statistics_md(persons, st)
+    L += statistics_md(persons, names, st)
     return "\n".join(L).rstrip() + "\n"
 
 
-def statistics_md(persons: list[dict], st: dict) -> list[str]:
+def statistics_md(persons: list[dict], names: dict[str, str], st: dict) -> list[str]:
     text = stats_text(st)
-    header = ["| | " + " | ".join(sp["name"] for sp in persons) + " |", "|---|" + "---|" * len(persons)]
+    header = ["| | " + " | ".join(names[sp["id"]] for sp in persons) + " |", "|---|" + "---|" * len(persons)]
     L = ["## Statistics", "", f"{text['method']} {text['pause']}", "", *header]
     for label, key, unit in STAT_ROWS:
         L.append(f"| {label} | " + " | ".join(stat_cell(st["per_person"][sp["id"]][key], unit) for sp in persons) + " |")
@@ -425,10 +425,11 @@ def to_html(conv: dict, an: dict, st: dict, figs: list[dict], md: str, audio: st
     the file named audio beside it, else shows no player. Figures are linked, not embedded, so they show
     where the page sits in its folder."""
     colours = {sp["id"]: i for i, sp in enumerate(people(conv))}
+    names = labels(conv["speakers"])
     meta = conv["meta"]
     data = {
         "meta": {k: meta.get(k, "") for k in ("source", "url", "date", "duration", "transcription")},
-        "speakers": [{"id": sp["id"], "name": sp["name"], "kind": sp["kind"], "c": colours.get(sp["id"], -1)} for sp in conv["speakers"]],
+        "speakers": [{"id": sp["id"], "name": names[sp["id"]], "kind": sp["kind"], "c": colours.get(sp["id"], -1)} for sp in conv["speakers"]],
         "turns": [
             {"id": t["id"], "spk": t["spk"], "s": t["s"], "e": t["e"],
              "w": [[w["w"], round(w["s"], 2)] for w in conv["words"][t["w0"] : t["w1"]]],

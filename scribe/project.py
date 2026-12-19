@@ -36,6 +36,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -49,7 +50,7 @@ from scribe import people as people_store
 from scribe import voices as voices_step
 from scribe import words as words_step
 from scribe.common import LOG, Failed, Progress, read_json, recording_date, run_cmd, sha256_of, slug, write_json
-from scribe.conversation import shape_of, with_surnames
+from scribe.conversation import labels, people, shape_of, with_surnames
 from scribe.page import render_folder
 
 
@@ -394,11 +395,12 @@ class Make:
     def follow_names(self, conv_path: Path) -> None:
         """A known person's name, changed with `scribe people`, shows here too; the notes follow it."""
         conv = read_json(conv_path)
-        to = {}
+        before = labels(conv["speakers"])
         for sp in conv["speakers"]:
-            if sp.get("person") and (person := people_store.known(sp["person"])) and person["name"] != sp["name"]:
-                to[sp["name"]] = person["name"]
+            if sp.get("person") and (person := people_store.known(sp["person"])):
                 sp["name"] = person["name"]
+        now = labels(conv["speakers"])
+        to = {before[i]: now[i] for i in now if before[i] != now[i]}
         if not to:
             return
         write_json(conv_path, conv)
@@ -427,6 +429,42 @@ class Make:
             figures.write_text(subprocess_in(self.folder, [str(SLIDES), str(video), "--out", "slides", "--name", self.folder.name]))
 
         self.step("slides", sha256_of(video), [figures], find)
+
+
+def who(folder: Path) -> str:
+    """Who is heard in a project, by what is left to do about each, with the command that does it."""
+    folder = folder.expanduser().resolve()
+    conv = read_json(folder / "conversation.json")
+    label = labels(conv["speakers"])
+    talk = read_project(folder).get("url")  # its speakers are never kept by voice, so there is nothing to confirm
+    known_names = {sp["name"] for sp in conv["speakers"] if sp.get("person")}
+    of: dict[str, list[str]] = {}
+    for sp in people(conv):
+        if sp.get("person"):
+            of.setdefault("known", []).append(f"{sp['name']} ({sp['person']})")
+            continue
+        group = ("guests" if sp.get("role") or re.fullmatch(r"Guest \d+", sp["name"]) else
+                 "talk" if talk else "unlike" if sp["name"] in known_names else
+                 "waiting" if sp.get("fingerprint") else "brief" if was_heard(folder) else "unheard")
+        of.setdefault(group, []).append(label[sp["id"]])
+    rename = f"scribe rename {shlex.quote(str(folder))}"
+    name_one = lambda group: f"{rename} {shlex.quote(of[group][0] + '=NAME')}"  # noqa: E731
+    says = {
+        "known": ("known by voice", None),
+        "waiting": ("named by Claude, waiting to be confirmed", lambda g: f"{rename} {shlex.join(of[g])}"),
+        "unlike": ("named by Claude after someone known by voice whom they sound unlike", name_one),
+        "talk": ("named", None),
+        "brief": ("named, heard too little to be known by voice", None),
+        "unheard": ("named before voices were compared", lambda g: f"scribe make {shlex.quote(str(folder))} --again voices"),
+        "guests": ("guests nobody named", name_one),
+    }
+    return "\n".join(line for g, (what, command) in says.items() if g in of
+                     for line in (f"{what}: {', '.join(of[g])}", *([f"  {command(g)}"] if command else [])))
+
+
+def was_heard(folder: Path) -> bool:
+    """Whether the voices were ever fingerprinted; in a folder from before `scribe make` they were not."""
+    return (folder / "cache" / "voices.json").exists()
 
 
 def subprocess_in(cwd: Path, cmd: list[str]) -> str:

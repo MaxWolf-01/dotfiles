@@ -3,7 +3,7 @@
 Its shape, as `scribe voices` prints it and every later step reads it:
 
     {"meta": {"source", "sha256", "date", "duration", "language", "me", "url"?, "transcription", "built"},
-     "speakers": [{"id", "name", "kind": "person|not-a-person", "voices": [...], "person"?, "fingerprint"?}],
+     "speakers": [{"id", "name", "kind": "person|not-a-person", "voices": [...], "role"?, "person"?, "fingerprint"?}],
      "words": [{"w", "s", "e", "voice", "spk", "event"?}],
      "turns": [{"id", "spk", "s", "e", "w0", "w1", "text"}],
      "stretches"?: [{"at", "seconds", "clock", "recording"}]}
@@ -11,7 +11,7 @@ Its shape, as `scribe voices` prints it and every later step reads it:
 Times are seconds of the conversation's audio. `stretches`, where a project made the
 conversation from recordings, turns a time back into the clock time it was said at.
 A speaker's `person` is the id of someone `scribe` knows by voice; their `name` follows
-that person's.
+that person's. `role` is true where the name says only what someone did, such as "Host".
 """
 
 import datetime as dt
@@ -125,6 +125,25 @@ NOT_A_PERSON = "Not a person"
 
 def people(conv: dict) -> list[dict]:
     return [sp for sp in conv["speakers"] if sp["kind"] == "person"]
+
+
+def labels(speakers: list[dict]) -> dict[str, str]:
+    """What each speaker, by id, is called wherever names are shown: their name, and where two share it, what tells
+    them apart. People known by voice carry their person id, "Alex (alex-ortner)"; someone who only has the name of
+    a person known by voice is "Alex (unconfirmed)". Two nobody knows by voice, as a person and a sound of one name,
+    are numbered."""
+    out = {}
+    for sp in speakers:
+        same = [o for o in speakers if o["name"] == sp["name"]]
+        known = [o for o in same if o.get("person")]
+        rest = [o["id"] for o in same if not o.get("person")]
+        if sp.get("person"):
+            tag = sp["person"] if len(known) > 1 else ""
+        else:
+            number = str(rest.index(sp["id"]) + 1) if rest.index(sp["id"]) else ""
+            tag = f"{'unconfirmed' if known else ''} {number}".strip()
+        out[sp["id"]] = sp["name"] + (f" ({tag})" if tag else "")
+    return out
 
 
 def with_surnames(to: dict[str, str]) -> dict[str, str]:

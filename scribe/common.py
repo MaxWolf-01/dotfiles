@@ -127,6 +127,8 @@ class Progress:
         self.tty = sys.stderr.isatty()
         self.live = False
         self.charges: list[tuple[float | None, str]] = []
+        self.kept = False
+        """Whether audio was asked for that had all been transcribed before."""
         self.calls: list[dict] = []
         if stages:
             self.say(f"stages: {', '.join(stages)}")
@@ -174,6 +176,8 @@ class Progress:
         lines = []
         for usd, how in self.charges:
             lines.append(f"paid:   {'' if usd is None else f'${usd:.2f} to ElevenLabs, '}{how}")
+        if self.kept and not self.charges:
+            lines.append("paid:   nothing, every second was transcribed before")
         if self.calls:
             models: dict[str, list[int]] = {}
             for r in self.calls:
@@ -183,7 +187,7 @@ class Progress:
                     t[1] += u["outputTokens"]
             used = "; ".join(f"{m}, {i:,} tokens in, {o:,} out" for m, (i, o) in models.items())
             listed = sum(r.get("total_cost_usd") or 0 for r in self.calls)
-            lines.append(f"claude: {len(self.calls)} calls" + (f", {used}" if used else ""))
+            lines.append(f"claude: {len(self.calls)} call{'' if len(self.calls) == 1 else 's'}" + (f", {used}" if used else ""))
             lines.append(f"        ${listed:.2f} at API list price, which a subscription does not pay")
         if lines:
             self.say("\n".join(lines))

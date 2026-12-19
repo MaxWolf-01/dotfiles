@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stands in for scribe/embed.py in the checks: a piece's fingerprint is the voice of the person
 $SCRIBE_TEST_VOICES says spoke most of it, [[from, to, label], ...] in seconds of the conversation,
-plus a little noise. A label "alex~0.4" is a voice that matches alex's at 0.4. Logs each call, and
+plus noise of $SCRIBE_TEST_NOISE, 0.35 unless set. A label "alex~0.4" is a voice that matches alex's at 0.4. Logs each call, and
 how many pieces it heard, to $SCRIBE_TEST_CALLS."""
 
 import hashlib
@@ -40,9 +40,10 @@ def who(a: float, b: float) -> str | None:
 
 
 rng = random.Random(0)
+noise = float(os.environ.get("SCRIBE_TEST_NOISE") or 0.35)
 out = []
 at = ask.get("at", 0.0)
 for a, b in ask["pieces"]:
     label = who(at + a, at + b)
-    out.append(None if label is None or b - a < 0.4 else [x + rng.gauss(0, 0.35) for x in voice(label)])
+    out.append(None if label is None or b - a < 0.4 else [x + rng.gauss(0, noise) for x in voice(label)])
 json.dump(out, sys.stdout)
