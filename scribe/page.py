@@ -414,6 +414,12 @@ def model_name(generated: dict | None) -> str:
     return ", ".join(named(i) for i in ids)
 
 
+def clock_seconds(iso: str) -> float:
+    """Seconds into its day of a clock time, in the time zone it was recorded in."""
+    t = dt.datetime.fromisoformat(iso)
+    return t.hour * 3600 + t.minute * 60 + t.second + t.microsecond / 1e6
+
+
 def to_html(conv: dict, an: dict, st: dict, figs: list[dict], md: str, audio: str | None) -> str:
     """report.html: the template with the data embedded. The audio is optional: the page plays
     the file named audio beside it, else shows no player. Figures are linked, not embedded, so they show
@@ -438,6 +444,7 @@ def to_html(conv: dict, an: dict, st: dict, figs: list[dict], md: str, audio: st
         "notes_by": model_name(an.get("generated")),
         "md": md,
         "audio": audio,
+        "clock": [[st["at"], clock_seconds(st["clock"])] for st in conv.get("stretches") or []],
         "built": dt.datetime.now().isoformat(timespec="seconds"),
     }
     blob = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
