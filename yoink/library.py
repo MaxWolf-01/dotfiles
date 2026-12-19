@@ -1,5 +1,6 @@
 """What the library holds: which link or video a folder of it came from, and the markdown and media yapit wrote there."""
 
+import json
 import re
 from collections.abc import Iterator
 from pathlib import Path
@@ -29,6 +30,13 @@ def video_folders(library: Path) -> dict[str, Path]:
     """The folder of each YouTube video whose finished transcript is in the library, by the video's id.
     A talk's transcript is written last, so a talk a run left half done is not among them."""
     return {video: folder for folder, head in heads(library) for video in VIDEO_URL.findall(head)}
+
+
+def talk_folders(library: Path) -> dict[str, Path]:
+    """The folder of each talk yoink began, finished or not, by its video's id: the record yoink writes before
+    anything is downloaded or paid for."""
+    return {json.loads(record.read_text())["id"]: record.parent.parent
+            for record in sorted(library.expanduser().glob("*/cache/talk.json"))}
 
 
 def embed_audio(doc: Path, audio: str | None) -> int:
