@@ -8,8 +8,10 @@ A project is a folder holding project.toml:
     want = ["transcript", "clean"]
 
 It lists `recordings` by id, whole or a stretch of clock time, or names the `url` of a talk
-whose files are handed over with --audio and --video; never both. `people` are ids of people
-known by voice, recognised without asking Claude, or plain names of people expected.
+whose files are handed over with --audio and --video; never both. `people` is who is expected,
+by the id of someone known by voice or by a plain name, for Claude to name the voices by.
+Every voice is compared with everyone known by voice, listed or not; someone becoming known
+remakes nothing until --again voices.
 `me` is who the notes are written for, `context` what is known about the recording, `date`,
 `language` and `keyterms` what the transcription is told. `want` picks from transcript,
 notes, clean, slides and page; without it a project gets transcript, notes and page, and
@@ -21,7 +23,7 @@ is mixed. Recordings are found with `rec path`, and nothing else here knows wher
 
 Beside project.toml, make writes conversation.json, analysis.json, clean.json, figures.json and
 slides/, <folder>.md, analysis.md, clean.md, report.html and audio.opus, and in cache/ what
-each step was made from (make.json), the words of each recording and the project's audio.
+each step was made from (make.json), the words of each recording and the voices' fingerprints.
 A step runs when what it is made from changed: the list, the audio, or what the step before
 made. A new prompt or model in scribe itself changes nothing until --again names the step;
 renaming someone makes nothing again but the page. An output that is there with no record of
@@ -160,10 +162,7 @@ class Make:
     def run(self) -> None:
         words = self.words()
         conv_path = self.folder / "conversation.json"
-        audio = self.voice_audio
-        key = self.voices_key()
-        self.step("voices", key, [conv_path], lambda: self.voices(words, audio()))
-        self.keep_people(conv_path, key)
+        self.step("voices", self.voices_key(), [conv_path], lambda: self.voices(words))
         self.follow_names(conv_path)
         self.follow_project(conv_path)
         conv = read_json(conv_path)
@@ -172,7 +171,8 @@ class Make:
             self.step("notes", digest(shape, self.p.get("context", ""), self.p.get("me", "")), [self.folder / "analysis.json"],
                       lambda: write_json(self.folder / "analysis.json", notes_step.notes(read_json(conv_path), self.p.get("context", ""), self.model, self.progress)))
         if "clean" in self.want:
-            self.step("clean", digest(shape, self.p.get("context", "")), [self.folder / "clean.json"], lambda: self.clean(conv_path))
+            going_on = self.going_on()
+            self.step("clean", digest(shape, self.p.get("context", ""), going_on), [self.folder / "clean.json"], lambda: self.clean(conv_path, going_on))
         if "slides" in self.want:
             self.slides()
         self.opus()
@@ -187,28 +187,18 @@ class Make:
         self.progress.say("made " + ", ".join(self.ran) if self.ran else "nothing to make: everything is up to date")
 
     def voices_key(self) -> str:
-        return digest(read_json(self.folder / "cache" / "words.json"), self.p.get("people", []), self.p.get("context", ""), self.known())
+        return digest(read_json(self.folder / "cache" / "words.json"), self.p.get("people", []), self.p.get("context", ""))
 
     def reckon(self) -> None:
-        """After a rename: the conversation as it is now is what its list and the notes are made from."""
+        """After a rename: the conversation as it is now is what the notes and the clean-up are made from."""
         conv = read_json(self.folder / "conversation.json")
-        if "voices" in self.records and (self.folder / "cache" / "words.json").exists():
-            self.record("voices", self.voices_key())
-        for name, extra in (("notes", [self.p.get("me", "")]), ("clean", [])):
+        for name, extra in (("notes", [self.p.get("me", "")]), ("clean", [self.going_on()])):
             if name in self.records:
                 self.record(name, digest(shape_of(conv), self.p.get("context", ""), *extra))
 
     def title(self) -> str:
         an = self.folder / "analysis.json"
         return (read_json(an)["title"] if an.exists() else "") or self.p.get("title") or self.folder.name
-
-    def known(self) -> list:
-        """The people of the list known by voice, with their fingerprints: what voices compares the voices to."""
-        out = []
-        for x in self.p.get("people", []):
-            if (person := people_store.known(x)) and person.get("fingerprint"):
-                out.append({"id": person["id"], "fingerprint": person["fingerprint"]})
-        return out
 
     # ------------------------------------------------------------ words
 
@@ -220,7 +210,7 @@ class Make:
             got = self.words_of("talk", entry.audio, False, None)
             merged = {**got, "stretches": []}
         else:
-            entries = [self.entry(x) for x in self.p["recordings"]]
+            entries = self.entries()
             got = [self.words_of(e.id + (f"#{e.clock[0]:%H%M}-{e.clock[1]:%H%M}" if e.clock else ""), e.audio, e.running, e.span) for e in entries]
             merged = self.merge(entries, got)
         if not out.exists() or read_json(out) != merged:
@@ -231,7 +221,7 @@ class Make:
         terms = self.p.get("keyterms", [])
         lang = self.p.get("language", "auto")
         out = self.folder / "cache" / "words" / f"{slug(name, 80)}.json"
-        key = digest([a.sha256 for a in audio], span, lang, terms)
+        key = digest([a.sha256 for a in audio], span, lang, terms, running)
         self.step(f"words {name}" if name != "talk" else "words", key, [out], lambda: write_json(out, words_step.transcribe(
             audio, running, span, lang, terms, fresh="words" in self.again, key=fetch_key, progress=self.progress)))
         return read_json(out)
@@ -252,6 +242,15 @@ class Make:
         if not known:
             raise Failed("this project names a url, and its audio was never given: `scribe make PROJECT --audio FILE`")
         return Entry("talk", [words_step.Audio(None, known["sha256"], known["seconds"])], False)
+
+    def going_on(self) -> bool:
+        """Whether a recording of the list still runs."""
+        return bool(self.p.get("recordings")) and any(e.running for e in self.entries())
+
+    def entries(self) -> list[Entry]:
+        if not hasattr(self, "_entries"):
+            self._entries = [self.entry(x) for x in self.p["recordings"]]
+        return self._entries
 
     def entry(self, line: str) -> Entry:
         m = STRETCH.match(line.strip())
@@ -316,18 +315,19 @@ class Make:
 
     # ------------------------------------------------------------ the audio
 
-    def voice_audio(self) -> list:
-        """The audio the conversation's times refer to, as the words step's inputs: built for a project of recordings."""
+    def talk_file(self) -> list:
+        """A talk's audio, which a step that hears it needs."""
+        audio = self.talk_audio().audio
+        if audio[0].path is None:
+            raise Failed("this step has to hear the talk, whose audio is gone: give it again with --audio FILE")
+        return audio
+
+    def cut(self, a: float, b: float, to: Path) -> None:
+        """Seconds a to b of the audio the conversation's times refer to, as 16 kHz mono WAV at `to`."""
         if self.p.get("url"):
-            entry = self.talk_audio()
-            if entry.audio[0].path is None:
-                raise Failed("this step has to hear the talk, whose audio is gone: give it again with --audio FILE")
-            return entry.audio
-        flac = self.folder / "cache" / "audio.flac"
-        entries = [self.entry(x) for x in self.p["recordings"]]
-        stretches = read_json(self.folder / "cache" / "words.json")["stretches"]
-        build_audio(entries, stretches, flac)
-        return [words_step.Audio(flac, sha256_of(flac), words_step.duration_of(flac))]
+            words_step.pcm(self.talk_file(), a, b, to, fmt="wav")
+        else:
+            build_audio(self.entries(), read_json(self.folder / "cache" / "words.json")["stretches"], to, a, b)
 
     def opus(self) -> None:
         """audio.opus, the audio the page plays, made once from the project's audio."""
@@ -336,56 +336,49 @@ class Make:
         if opus.exists() and self.records.get("opus", key) == key and "page" not in self.again:
             self.records.get("opus") or self.record("opus", key)
             return
-        try:
-            src = self.voice_audio()[0].path
-        except Failed as exc:
-            LOG.write(f"audio.opus not made: {exc}")
+        if opus.exists() and self.going_on() and "page" not in self.again:  # made from the whole project, so once it has ended
+            LOG.write("audio.opus kept as it is until the recording ends")
             return
         part = self.folder / "cache" / "audio.opus.part"
-        run_cmd(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(src), "-map", "0:a:0", "-vn", "-ac", "1", "-c:a", "libopus", "-b:a", "24k",
-                 "-application", "voip", "-f", "opus", str(part)], "making audio.opus")
+        with tempfile.TemporaryDirectory(prefix="scribe-opus-") as tmp:
+            try:
+                if self.p.get("url"):
+                    src = self.talk_file()[0].path
+                else:
+                    src = Path(tmp) / "audio.flac"
+                    build_audio(self.entries(), read_json(self.folder / "cache" / "words.json")["stretches"], src)
+            except Failed as exc:
+                LOG.write(f"audio.opus not made: {exc}")
+                return
+            run_cmd(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(src), "-map", "0:a:0", "-vn", "-ac", "1", "-c:a", "libopus", "-b:a", "24k",
+                     "-application", "voip", "-f", "opus", str(part)], "making audio.opus")
         part.replace(opus)
         self.record("opus", key)
 
     # ------------------------------------------------------------ the steps past words
 
-    def voices(self, words: Path, audio: list) -> None:
-        known = [{**people_store.known(x["id"]), "fingerprint": x["fingerprint"]} for x in self.known()]
-        names = [x for x in self.p.get("people", []) if not people_store.known(x)]
-        names += [people_store.known(x)["name"] for x in self.p.get("people", []) if people_store.known(x)]
+    def voices(self, words: Path) -> None:
+        """conversation.json, the voices heard before not heard again and their names kept, unless --again voices."""
+        names = [(people_store.known(x) or {"name": x})["name"] for x in self.p.get("people", [])]
         w = read_json(words)
-        conv = voices_step.hear(w, audio, known, names, self.p.get("context", ""), self.p.get("me", ""), self.model, self.progress)
+        conv_path = self.folder / "conversation.json"
+        before = read_json(conv_path) if conv_path.exists() and "voices" not in self.again else None
+        cache = self.folder / "cache" / "voices.json"
+        layout = digest(self.records.get("audio"), [(st["at"], st["clock"]) for st in w.get("stretches", [])])
+        heard = read_json(cache)["pieces"] if cache.exists() and read_json(cache)["layout"] == layout else {}
+        conv = voices_step.hear(w, self.cut, people_store.every(), names, self.p.get("context", ""), self.p.get("me", ""), self.model, self.progress,
+                                before, heard)
+        write_json(cache, {"layout": layout, "pieces": heard})
         meta = conv["meta"]
         meta["source"] = self.p.get("title") or self.folder.name
         meta["sha256"] = w["audio"][0]["sha256"]
-        meta["date"] = str(self.p.get("date") or (w["stretches"][0]["clock"][:10] if w.get("stretches") else recording_date(audio[0].path)))
+        meta["date"] = str(self.p.get("date") or (w["stretches"][0]["clock"][:10] if w.get("stretches") else recording_date(self.talk_file()[0].path)))
         if self.p.get("url"):
             meta["url"] = self.p["url"]
         meta["built"] = dt.datetime.now().isoformat(timespec="seconds")
         if w.get("stretches"):
             conv["stretches"] = w["stretches"]
         write_json(self.folder / "conversation.json", conv)
-        (self.folder / "cache" / "audio.flac").unlink(missing_ok=True)
-
-    def keep_people(self, conv_path: Path, voices_key: str) -> None:
-        """Everyone Claude named is kept by voice, and joins the project's list; the conversation and
-        its record are those of the list with them, so the next make finds nothing to do."""
-        conv = read_json(conv_path)
-        new = []
-        for sp in conv["speakers"]:
-            if sp.get("named") and sp.get("fingerprint") and not sp.get("person"):
-                person = people_store.keep(sp["name"], sp["fingerprint"], f"{self.p.get('title') or self.folder.name} ({self.folder})")
-                sp["person"] = person["id"]
-                new.append(person["id"])
-                LOG.write(f"kept {sp['name']}'s voice as {person['id']}")
-        if not new:
-            return
-        write_json(conv_path, conv)
-        add_people(self.folder, new)
-        self.p = read_project(self.folder)
-        if self.records.get("voices") == voices_key:
-            self.record("voices", self.voices_key())
-        self.progress.say(f"kept the voices of {', '.join(new)}, who are now on the project's list")
 
     def follow_project(self, conv_path: Path) -> None:
         """The date, url and reader project.toml gives, in the conversation, without hearing it again."""
@@ -414,14 +407,10 @@ class Make:
             write_json(an, notes_step.fit_notes(notes_step.rename_in_notes(read_json(an), with_surnames(to)), conv))
         LOG.write("names followed: " + ", ".join(f"{a} to {b}" for a, b in to.items()))
 
-    def clean(self, conv_path: Path) -> None:
+    def clean(self, conv_path: Path, going_on: bool) -> None:
         out = self.folder / "clean.json"
         before = read_json(out) if out.exists() and "clean" not in self.again else None
-        conv = read_json(conv_path)
-        try:
-            got = clean_step.clean(conv, before, self.p.get("context", ""), self.model, progress=self.progress)
-        except Failed:
-            got = clean_step.clean(conv, None, self.p.get("context", ""), self.model, progress=self.progress)
+        got = clean_step.clean(read_json(conv_path), before, self.p.get("context", ""), self.model, progress=self.progress, going_on=going_on)
         write_json(out, got)
 
     def slides(self) -> None:
@@ -459,19 +448,6 @@ def fetch_key() -> str:
     return key
 
 
-def add_people(folder: Path, ids: list[str]) -> None:
-    """ids appended to project.toml's people, the rest of the file as it was."""
-    path = folder / "project.toml"
-    text = path.read_text()
-    have = tomllib.loads(text).get("people", [])
-    line = "people = [" + ", ".join(json.dumps(x, ensure_ascii=False) for x in [*have, *[i for i in ids if i not in have]]) + "]"
-    found = re.search(r"^people\s*=\s*\[[^\]]*\]", text, flags=re.M | re.S)
-    text = text[: found.start()] + line + text[found.end():] if found else text.rstrip("\n") + "\n" + line + "\n"
-    tmp = path.with_name("project.toml.tmp")
-    tmp.write_text(text)
-    tmp.replace(path)
-
-
 def project_time(stretches: list[dict], clock: dt.datetime) -> float:
     """Seconds into the project of a clock time, as the stretches lay the clock out."""
     for st in reversed(stretches):
@@ -482,7 +458,7 @@ def project_time(stretches: list[dict], clock: dt.datetime) -> float:
 
 
 def build_audio(entries: list[Entry], stretches: list[dict], out: Path, frm: float = 0.0, to: float | None = None) -> None:
-    """Seconds frm to `to` of the project's audio, 16 kHz mono FLAC: each entry's files placed where the
+    """Seconds frm to `to` of the project's audio, 16 kHz mono, FLAC or WAV by out's suffix: each entry's files placed where the
     clock puts them, silence where an entry did not run, the entries mixed where they overlap.
 
     The files of one recording are read as one stream, so they share a format, but recordings
@@ -527,5 +503,5 @@ def build_audio(entries: list[Entry], stretches: list[dict], out: Path, frm: flo
         graph.append(f"{''.join(tracks)}amix=inputs={len(tracks)}:normalize=0:duration=longest[mix]" if len(tracks) > 1
                      else f"{tracks[0]}anull[mix]")
         run_cmd(["ffmpeg", "-nostdin", "-v", "error", "-y", *(x for f in inputs for x in ("-f", "concat", "-safe", "0", "-i", str(f))), "-filter_complex", ";".join(graph), "-map", "[mix]",
-                 "-ac", "1", "-ar", "16000", "-sample_fmt", "s16", "-t", f"{to - frm:.3f}", "-c:a", "flac", str(out)],
+                 "-ac", "1", "-ar", "16000", "-sample_fmt", "s16", "-t", f"{to - frm:.3f}", "-c:a", "flac" if out.suffix == ".flac" else "pcm_s16le", str(out)],
                 "making the project's audio")

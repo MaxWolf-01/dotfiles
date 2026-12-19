@@ -6,22 +6,29 @@ fingerprinted on this machine, the stretches are grouped by how alike they sound
 group that sounds like someone known is that person. Claude names the groups nobody knows,
 from what they say; a group it cannot name stays a role or "Guest 1".
 
+Heard again as a recording grows, the stretches fingerprinted before are not heard again,
+and a voice keeps the name it had: Claude is asked only about a voice new to the conversation.
+
 The fingerprints come from the embedding model of pyannote's speaker-diarization-community-1,
 run on the CPU by embed.py beside this file, the one program that loads it. $SCRIBE_EMBED
-names another command that does embed.py's job, which reads {"audio": wav, "pieces": [[from, to], ...]}
-and prints one fingerprint, or null, per piece.
+names another command that does embed.py's job, which reads {"audio": wav, "at": seconds,
+"pieces": [[from, to], ...]}, the pieces in seconds of the wav, which starts `at` seconds into
+the conversation, and prints one fingerprint, or null, per piece.
 """
 
+import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import tempfile
+from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 
 from scribe.common import LOG, Failed, Progress, claude, hms, transcript_lines
 from scribe.conversation import NOT_A_PERSON, build_turns, fix_strays, known_about, stretches, talking_time, words_of
-from scribe.words import Audio, pcm
 
 
 EMBED = ["uv", "run", "--script", "--quiet", str(Path(__file__).resolve().parent / "embed.py")]
@@ -32,14 +39,17 @@ PIECE_LONGEST = 10.0
 CLUSTER_SHORTEST = 1.2
 """Seconds: pieces at least this long are grouped; a shorter one goes to the group it sounds clearly like."""
 SAME_VOICE = 0.45
-"""Cosine similarity, on average, above which two groups of pieces are one voice."""
+"""Cosine similarity, on average, above which two groups of pieces are one voice. A group too small for
+a fingerprint of its own is the known person it matches this well; the nearest other person measured 0.31 to 0.39."""
 GROUP_FEWEST = 3
-"""Pieces: a group with fewer is no voice of its own; its pieces go where they sound like."""
+"""Pieces: a group with fewer is no voice of its own; its pieces go where they sound like. A known
+person with no group of their own needs this many pieces that clearly sound like them to be heard at all."""
 KNOWN = 0.6
 """Cosine similarity of a group's fingerprint to a person's above which the group is that person.
 Max's matched him at 0.91 across recordings, the nearest other person at 0.35."""
 CLEAR, MARGIN = 0.35, 0.2
-"""A piece clearly sounds like a voice when it matches it this well, and this much better than the next."""
+"""A piece clearly sounds like a voice when it matches it this well, and this much better than the next.
+A voice Claude gives a known speaker's name joins them unless it matches them below CLEAR."""
 NEAR = 15.0
 """Seconds: an unclear piece takes the voice of the nearest clear piece of its service voice this close."""
 SAMPLES, SAMPLE_SHORTEST, SAMPLE_ALIKE = 5, 2.0, 0.5
@@ -48,36 +58,41 @@ moments, each matching the group's average at SAMPLE_ALIKE or better, which drop
 SAMPLES_MOST = 12
 
 
-def hear(words_out: dict, audio: list[Audio], people: list[dict], names: list[str] = (), context: str = "", me: str = "",
-         model: str = "opus", progress: Progress | None = None) -> dict:
-    """conversation.json from the words step's output and the audio its times refer to.
+def hear(words_out: dict, cut: Callable[[float, float, Path], None], people: list[dict], names: list[str] = (), context: str = "",
+         me: str = "", model: str = "opus", progress: Progress | None = None, before: dict | None = None,
+         heard: dict | None = None) -> dict:
+    """conversation.json from the words step's output, and cut, which writes seconds a to b of the
+    audio the words' times refer to as a 16 kHz mono WAV.
 
-    people are the known: {"id", "name", "fingerprint"}. names are people expected whose voice is not known."""
+    people are everyone known by voice: {"id", "name", "fingerprint"}. names are the people expected, for Claude.
+    before is the conversation as heard before: a voice keeps its name, and Claude hears only of new ones.
+    heard holds the fingerprints of pieces heard before, by piece; it is given the new ones and loses the gone."""
     import numpy as np
 
     progress = progress or Progress([])
     words = words_of(words_out)
     pieces = pieces_of(words)
-    vectors = embed(audio, words_out, pieces, progress)
-    known = [p for p in people if p.get("fingerprint")]
-    groups = group(pieces, vectors)
+    vectors = fingerprints(pieces, words, cut, {} if heard is None else heard, progress)
+    known = {p["id"]: {**p, "fp": unit(np.array(p["fingerprint"]))} for p in people if p.get("fingerprint")}
     speakers = []
-    for g in groups:
+    for g in group(pieces, vectors):
         fp = fingerprint(g, pieces, vectors)
         centre = unit(np.mean([vectors[i] for i in g], axis=0))
-        sims = [(float(unit(np.array(p["fingerprint"])) @ (fp if fp is not None else centre)), p) for p in known]
-        best = max(sims, key=lambda x: x[0], default=(0.0, None))
-        person = best[1] if best[0] >= KNOWN else None
+        person = recognise(fp, centre, known)
         same = next((sp for sp in speakers if person and sp.get("person") == person["id"]), None)
         if same:
             same["pieces"] += g
             continue
         speakers.append({"pieces": list(g), "centre": centre, "fingerprint": fp, "person": person["id"] if person else None,
                          "name": person["name"] if person else ""})
-    for p in known:  # someone known whose voice formed no group of its own can still say a few clear words
+    for p in known.values():  # someone known whose voice formed no group of its own can still say a few clear words
         if not any(sp["person"] == p["id"] for sp in speakers):
-            speakers.append({"pieces": [], "centre": unit(np.array(p["fingerprint"])), "fingerprint": None, "person": p["id"], "name": p["name"]})
-    owner = assign(pieces, vectors, speakers)
+            speakers.append({"pieces": [], "centre": p["fp"], "fingerprint": None, "person": p["id"], "name": p["name"], "groupless": True})
+    owner, clear = assign(pieces, vectors, speakers)
+    unheard = [k for k, sp in enumerate(speakers) if sp.get("groupless") and sum(1 for i in range(len(pieces)) if clear[i] and owner[i] == k) < GROUP_FEWEST]
+    if unheard:
+        speakers = [sp for k, sp in enumerate(speakers) if k not in unheard]
+        owner, clear = assign(pieces, vectors, speakers)
     for v in sorted({p["voice"] for i, p in enumerate(pieces) if owner[i] is None}):  # heard too little to tell: a voice of its own
         speakers.append({"pieces": [], "centre": None, "fingerprint": None, "person": None, "name": ""})
         for i, p in enumerate(pieces):
@@ -104,16 +119,18 @@ def hear(words_out: dict, audio: list[Audio], people: list[dict], names: list[st
         after = w["spk"] or after
     moved = fix_strays(words)
     LOG.write(f"{moved} words moved off a speaker silent for 90 s either side")
-    heard = {w["spk"] for w in words}
-    out = [sp for sp in speakers if sp["id"] in heard]
-    unknown = [sp for sp in out if not sp["person"]]
+    spoke = {w["spk"] for w in words}
+    out = [sp for sp in speakers if sp["id"] in spoke]
+    if before:
+        carry_names(out, words, before)
+    unknown = [sp for sp in out if not sp["person"] and not sp.get("carried")]
     if unknown:
         name_unknown(unknown, out, words, names, context, model, progress)
-        out = merge_same_names(out, words)
     else:
-        LOG.write("every voice is someone known; Claude is not asked")
+        LOG.write("every voice is known or was named before; Claude is not asked")
     air = talking_time(stretches(words))
     out.sort(key=lambda sp: (sp["kind"] != "person", -air.get(sp["id"], 0.0)))
+    out = merge_same_names(out, words, known)
     me_name = next((p["name"] for p in people if p["id"] == me), me)
     return {
         "meta": {"source": Path(words_out["audio"][0]["file"] or "").name if words_out.get("audio") else "",
@@ -122,7 +139,6 @@ def hear(words_out: dict, audio: list[Audio], people: list[dict], names: list[st
                  "language": words_out.get("language"), "me": me_name, "transcription": words_out.get("transcription", "")},
         "speakers": [{"id": sp["id"], "name": sp["name"], "kind": sp["kind"], "voices": sp["voices"],
                       **({"person": sp["person"]} if sp["person"] else {}),
-                      **({"named": True} if sp.get("named") else {}),
                       **({"fingerprint": [round(float(x), 5) for x in sp["fingerprint"]]} if sp["fingerprint"] is not None else {})}
                      for sp in out],
         "words": words,
@@ -130,21 +146,82 @@ def hear(words_out: dict, audio: list[Audio], people: list[dict], names: list[st
     }
 
 
-def merge_same_names(speakers: list[dict], words: list[dict]) -> list[dict]:
-    """Voices Claude gave one name are one speaker, the first of them, unless one of them is someone known."""
-    first: dict[tuple, dict] = {}
-    to: dict[str, str] = {}
+def recognise(fp, centre, known: dict) -> dict | None:
+    """The known person a group is: the nearest, matched at KNOWN by its fingerprint, or at SAME_VOICE
+    by its average where too little of it was heard for a fingerprint."""
+    if not known:
+        return None
+    v, bar = (fp, KNOWN) if fp is not None else (centre, SAME_VOICE)
+    sim, person = max(((float(p["fp"] @ v), p) for p in known.values()), key=lambda x: x[0])
+    return person if sim >= bar else None
+
+
+def carry_names(speakers: list[dict], words: list[dict], before: dict) -> None:
+    """A voice most of whose words were heard before, most of them as one speaker, keeps that speaker's
+    name, unless another voice holds more of that speaker's words: then it is a voice split off, and new."""
+    was = {(round(w["s"], 2), w["w"]): w["spk"] for w in before["words"]}
+    old = {sp["id"]: sp for sp in before["speakers"]}
+    mine = {sp["id"]: [was.get((round(w["s"], 2), w["w"])) for w in words if w["spk"] == sp["id"]] for sp in speakers}
+    seen = {k: Counter(x for x in v if x in old) for k, v in mine.items()}
+    heir: dict[str, str] = {}
+    for k, c in seen.items():
+        for o, n in c.items():
+            if o not in heir or n > seen[heir[o]][o]:
+                heir[o] = k
     for sp in speakers:
-        k = (sp["kind"], sp["name"])
-        if sp["person"] or sp["name"].startswith("Guest ") or k not in first or first[k]["person"]:
-            first.setdefault(k, sp)
+        c = seen[sp["id"]]
+        if sp["person"] or not c or c.total() * 2 < len(mine[sp["id"]]) or heir[c.most_common(1)[0][0]] != sp["id"]:
             continue
-        to[sp["id"]] = first[k]["id"]
-        first[k]["voices"] += [v for v in sp["voices"] if v not in first[k]["voices"]]
-        first[k]["fingerprint"] = first[k]["fingerprint"] if first[k]["fingerprint"] is not None else sp["fingerprint"]
+        o = old[c.most_common(1)[0][0]]
+        sp.update(name=o["name"], kind=o["kind"], person=o.get("person"), carried=True)
+        if o["kind"] != "person":
+            sp["fingerprint"] = None
+
+
+def merge_same_names(speakers: list[dict], words: list[dict], known: dict) -> list[dict]:
+    """Voices of one name are one speaker, the first of them; speakers come in order of talking time.
+    A voice given the name of someone known joins them, the nearest by voice where two share the name,
+    unless it sounds unlike them; two people known apart by voice stay two, and so do two guests."""
+    to: dict[str, str] = {}
+    kept: list[dict] = []
+    for sp in speakers:
+        guest = not sp["person"] and sp["name"].startswith("Guest ")
+        same = [k for k in kept if not guest and k["kind"] == sp["kind"] and (k["name"] == sp["name"] or (sp["person"] and k["person"] == sp["person"]))]
+        into = max((k for k in same if not apart(sp, k, known)), key=lambda k: likeness(sp, k, known), default=None)
+        if into is None:
+            kept.append(sp)
+            continue
+        if sp["person"] and not into["person"]:  # someone known joins a voice of their name: the voice is them
+            into.update(person=sp["person"], fingerprint=sp["fingerprint"], centre=sp["centre"])
+        to[sp["id"]] = into["id"]
+        into["voices"] += [v for v in sp["voices"] if v not in into["voices"]]
+        if into["fingerprint"] is None:
+            into["fingerprint"] = sp["fingerprint"]
     for w in words:
         w["spk"] = to.get(w["spk"], w["spk"])
-    return [sp for sp in speakers if sp["id"] not in to]
+    if to:
+        LOG.write("one speaker by name: " + ", ".join(f"{a} into {b}" for a, b in to.items()))
+    return kept
+
+
+def apart(a: dict, b: dict, known: dict) -> bool:
+    """Whether two speakers of one name are two people: two known apart, or one known whom the other sounds unlike."""
+    if a["person"] and b["person"]:
+        return a["person"] != b["person"]
+    return bool(a["person"] or b["person"]) and likeness(a, b, known) < CLEAR
+
+
+def likeness(a: dict, b: dict, known: dict) -> float:
+    """How alike two speakers sound; 1 where one of them was heard too little to tell."""
+    va, vb = voice_of(a, known), voice_of(b, known)
+    return 1.0 if va is None or vb is None else float(va @ vb)
+
+
+def voice_of(sp: dict, known: dict):
+    """A known person's fingerprint, else the speaker's own, else the average of its pieces."""
+    if sp["person"] in known:
+        return known[sp["person"]]["fp"]
+    return sp["fingerprint"] if sp["fingerprint"] is not None else sp["centre"]
 
 
 def pieces_of(words: list[dict]) -> list[dict]:
@@ -164,25 +241,40 @@ def pieces_of(words: list[dict]) -> list[dict]:
     return out
 
 
-def embed(audio: list[Audio], words_out: dict, pieces: list[dict], progress: Progress) -> list:
+def fingerprints(pieces: list[dict], words: list[dict], cut, heard: dict, progress: Progress) -> list:
+    """Each piece's fingerprint, unit length, or None where the model heard no voice in it. Pieces in
+    heard are not heard again; the others are added to it, and pieces no longer there leave it."""
+    import numpy as np
+
+    keys = [hashlib.sha256(f"{p['a']:.3f} {p['b']:.3f} {''.join(words[k]['w'] for k in p['words'])}".encode()).hexdigest()[:20] for p in pieces]
+    new = [i for i, k in enumerate(keys) if k not in heard]
+    if new:
+        for i, v in zip(new, embed(cut, [pieces[i] for i in new], progress)):
+            heard[keys[i]] = v
+    LOG.write(f"{len(new)} of {len(pieces)} pieces fingerprinted, the rest heard before")
+    for k in set(heard) - set(keys):
+        del heard[k]
+    return [None if heard[k] is None else unit(np.array(heard[k], dtype=float)) for k in keys]
+
+
+def embed(cut, pieces: list[dict], progress: Progress) -> list:
+    """The fingerprints of the pieces, as embed.py prints them."""
     import numpy as np
 
     cmd = shlex.split(os.environ["SCRIBE_EMBED"]) if os.environ.get("SCRIBE_EMBED") else EMBED
-    start = words_out.get("from") or 0.0
-    end = words_out.get("to") or sum(a.seconds for a in audio)
+    start, end = min(p["a"] for p in pieces), max(p["b"] for p in pieces)
     progress.say(f"fingerprinting {len(pieces)} stretches of {hms(end - start)} of audio")
     with tempfile.TemporaryDirectory(prefix="scribe-voices-") as tmp:
         wav = Path(tmp) / "audio.wav"
-        pcm(audio, start, end, wav, fmt="wav")
-        ask = {"audio": str(wav), "pieces": [[p["a"] - start, p["b"] - start] for p in pieces]}
+        cut(start, end, wav)
+        ask = {"audio": str(wav), "at": start, "pieces": [[p["a"] - start, p["b"] - start] for p in pieces]}
         try:
             r = subprocess.run(cmd, input=json.dumps(ask), capture_output=True, text=True)
         except FileNotFoundError:
             raise Failed(f"{cmd[0]} is not on PATH; it fingerprints the voices")
     if r.returncode:
         raise Failed(f"fingerprinting the voices failed (exit {r.returncode}): {r.stderr.strip()[-1500:]}")
-    got = json.loads(r.stdout)
-    return [unit(np.array(v, dtype=float)) if v is not None and not np.isnan(v).any() else None for v in got]
+    return [None if v is None or np.isnan(v).any() else [round(float(x), 5) for x in unit(np.array(v, dtype=float))] for v in json.loads(r.stdout)]
 
 
 def unit(v):
@@ -223,9 +315,10 @@ def fingerprint(g: list[int], pieces: list[dict], vectors: list):
     return unit(np.mean([vectors[i] for i in chosen], axis=0))
 
 
-def assign(pieces: list[dict], vectors: list, speakers: list[dict]) -> list[int | None]:
+def assign(pieces: list[dict], vectors: list, speakers: list[dict]) -> tuple[list[int | None], list[bool]]:
     """Each piece's speaker: its group's, else the one it clearly sounds like, else that of the nearest
-    clear piece of its service voice, else the speaker most of that service voice went to."""
+    clear piece of its service voice, else the speaker most of that service voice went to; and
+    whether the piece clearly sounds like them."""
     import numpy as np
 
     owner: list[int | None] = [None] * len(pieces)
@@ -256,7 +349,7 @@ def assign(pieces: list[dict], vectors: list, speakers: list[dict]) -> list[int 
             owner[i] = min(near, key=lambda x: x[0])[1]
         elif most.get(p["voice"]):
             owner[i] = max(most[p["voice"]].items(), key=lambda x: x[1])[0]
-    return owner
+    return owner, clear
 
 
 def label(speakers: list[dict], owner: list, pieces: list[dict], words: list[dict]) -> None:
@@ -290,7 +383,6 @@ NAMES_SCHEMA = {
                     "voice": {"type": "string"},
                     "kind": {"type": "string", "enum": ["person", "not-a-person"]},
                     "name": {"type": "string", "description": "The label a reader sees: a name, a role, or what the voice is"},
-                    "named": {"type": "boolean", "description": "true where name is who the person is, not a role"},
                     "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
                     "evidence": {"type": "array", "items": {"type": "object", "properties": {"turn": {"type": "string"}, "why": {"type": "string"}},
                                                             "required": ["turn", "why"]}},
@@ -305,18 +397,18 @@ NAMES_SCHEMA = {
 
 NAMES_SYSTEM = """You label the speakers in an automatic transcript of a recording. The
 voices were told apart by how they sound, and each turn carries its voice's label. Some voices
-are people already known by voice and carry their name; you label the others, which you are
-given the labels of. Your labels are used as they are, and can be corrected later.
+are named already, as people known by voice or named before, and carry their name; you label
+the others, which you are given the labels of. Your labels are used as they are, and can be corrected later.
 
 Work out who each voice is from what is said: self-introductions, being addressed by name (the
 person addressed usually speaks next), others talking about them, what they say about themselves.
 The transcription may misspell names; take the spelling from what is known about the recording or
 from the list of expected people when one of them is meant.
 
-For a person, name is who they are when the recording or what is known about it establishes that,
-with named true; otherwise their role, such as "Host", "Moderator" or "Audience member 1", numbering
-the people of one role in the order they first speak, with named false. Never invent a name: an
-unknown person keeps a role, with low confidence.
+For a person, name is who they are when the recording or what is known about it establishes that;
+otherwise their role, such as "Host", "Moderator" or "Audience member 1", numbering the people of
+one role in the order they first speak. Never invent a name: an unknown person keeps a role, with
+low confidence.
 
 Two voices can be one person, heard differently; give them the exact same name.
 
@@ -339,12 +431,11 @@ def name_unknown(unknown: list[dict], speakers: list[dict], words: list[dict], n
               + f"Voices to label:\n{info}\n\nTranscript:\n{transcript_lines(turns, lambda t: shown[t['spk']])}")
     answer = claude(NAMES_SYSTEM, prompt, NAMES_SCHEMA, model, progress, "naming the voices")
     said = {p["voice"]: p for p in answer["voices"]}
-    guests = 0
+    guests = max((int(sp["name"][6:]) for sp in speakers if sp not in unknown and re.fullmatch(r"Guest \d+", sp["name"])), default=0)
     for sp in unknown:
         p = said.get(sp["id"]) or {}
         sp["kind"] = p.get("kind", "person")
         sp["name"] = p.get("name") or ("" if sp["kind"] == "person" else NOT_A_PERSON)
-        sp["named"] = bool(p.get("named")) and sp["kind"] == "person" and bool(sp["name"])
         if not sp["name"]:
             guests += 1
             sp["name"] = f"Guest {guests}"

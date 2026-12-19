@@ -3,13 +3,17 @@
 The clean-up is a file of its own; the transcript it is made from is never changed. Claude
 gets the turns in parts, with the end of what it cleaned so far, so a part never loses the thread:
 
-    {"covers": n, "turns": [{"turn": "t12", "text": "..."}]}
+    {"turns": [{"turn": "t12", "text": "..."}], "raw": ["digest of each raw turn cleaned", ...]}
 
-`covers` is how many of the conversation's turns are cleaned; given an earlier clean-up of the
-same conversation grown since, only the turns past it are sent.
+Given an earlier clean-up of the same conversation grown since, the turns are cleaned again
+from the first raw turn that changed, such as a last turn its speaker went on with. While the
+recording runs, its last turn is left for the next clean-up.
 """
 
-from scribe.common import LOG, Failed, Progress, claude
+import hashlib
+import json
+
+from scribe.common import LOG, Progress, claude
 from scribe.conversation import known_about, when
 
 
@@ -35,33 +39,36 @@ SCHEMA = {"type": "object", "required": ["turns"], "properties": {
 
 
 def clean(conv: dict, before: dict | None = None, context: str = "", model: str = "opus", effort: str = "low",
-          progress: Progress | None = None) -> dict:
+          progress: Progress | None = None, going_on: bool = False) -> dict:
     progress = progress or Progress([])
-    turns = conv["turns"]
+    turns = conv["turns"][:-1] if going_on else conv["turns"]
     names = {sp["id"]: sp["name"] for sp in conv["speakers"]}
-    out = {"covers": 0, "turns": []}
+    raw = [hashlib.sha256(json.dumps([t["id"], t["text"]]).encode()).hexdigest()[:16] for t in turns]
+    out = {"turns": [], "raw": []}
     if before:
-        ids = {t["id"] for t in turns[: before["covers"]]}
-        if before["covers"] > len(turns) or any(t["turn"] not in ids for t in before["turns"]):
-            raise Failed("the earlier clean-up is of another conversation, or of one whose turns changed since; clean it again without it")
-        out = {"covers": before["covers"], "turns": list(before["turns"])}
+        same = next((k for k, (a, b) in enumerate(zip(raw, before.get("raw", []))) if a != b), min(len(raw), len(before.get("raw", []))))
+        if same < len(before.get("raw", [])):
+            LOG.write(f"the raw turns changed from turn {same + 1} on: cleaned again from there")
+        kept = {t["id"] for t in turns[:same]}
+        out = {"turns": [c for c in before["turns"] if c["turn"] in kept], "raw": raw[:same]}
     by_id = {t["id"]: t for t in turns}
 
     def line(t: dict) -> str:
         return f"{t['id']} [{when(conv, t['s'])}] {names[t['spk']]}: {t['text']}"
 
-    while out["covers"] < len(turns):
-        part = turns[out["covers"] : out["covers"] + PART]
+    while len(out["raw"]) < len(turns):
+        at = len(out["raw"])
+        part = turns[at : at + PART]
         shown = out["turns"][-CONTEXT:]
         prompt = "\n\n".join([
             known_about(context) + "The end of the cleaned transcript so far:\n"
             + ("\n".join(f"[{when(conv, by_id[c['turn']]['s'])}] {names[by_id[c['turn']]['spk']]}: {c['text']}" for c in shown) or "(nothing yet)"),
             "New raw turns:\n" + "\n".join(line(t) for t in part)])
-        got = claude(SYSTEM, prompt, SCHEMA, model, progress, f"cleaning turns {out['covers'] + 1} to {out['covers'] + len(part)}", effort)
+        got = claude(SYSTEM, prompt, SCHEMA, model, progress, f"cleaning turns {at + 1} to {at + len(part)}", effort)
         ids = {t["id"] for t in part}
         kept = [{"turn": c["turn"], "text": c["text"].strip()} for c in got["turns"] if c["turn"] in ids and c["text"].strip()]
         LOG.write(f"cleaned {len(part)} turns into {len(kept)}, {len(got['turns']) - len(kept)} dropped for citing no turn of the part")
-        out = {"covers": out["covers"] + len(part), "turns": out["turns"] + kept}
+        out = {"turns": out["turns"] + kept, "raw": raw[: at + len(part)]}
     return out
 
 
