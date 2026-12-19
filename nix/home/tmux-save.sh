@@ -23,6 +23,8 @@
 #   pick an unrelated process and write several lines into the state file.
 # - a pane path keeps runs of spaces; save.sh word-splits it. Both escape only
 #   the first space.
+# - the panes of a `job` (sessions named job-<name>) are saved without their
+#   contents: the job's log holds its output whole (job --help).
 # - resurrect's save hooks are not run, and its old-save pruning is left to the
 #   caller.
 # - a pane running a Claude Code session is saved with the command that resumes
@@ -108,7 +110,7 @@ declare -A fp=() hist_cy=()
 while IFS=$u read -r sess win wact wflags pidx title path pact pcmd ppid hist hbytes cx cy pw ph activity alt pane_id; do
     is_grouped "$sess" && continue
     key="$sess:$win.$pidx"
-    pane_keys+=("$key")
+    [[ $sess == job-* ]] || pane_keys+=("$key")
     fp[$key]="$pane_id $hist $hbytes $cx $cy $pw $ph $alt $activity"
     hist_cy[$key]="$hist $cy"
     path=${path/ /\\ }
