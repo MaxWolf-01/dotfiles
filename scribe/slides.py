@@ -32,6 +32,9 @@ import cv2
 import numpy as np
 import tyro
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scribe.common import hms  # noqa: E402
+
 
 @dataclass
 
@@ -296,13 +299,6 @@ def say(text: str) -> None:
 
 def die(text: str):
     sys.exit(f"scribe slides: {text}")
-
-
-def hms(t: float) -> str:
-    """Seconds as m:ss or h:mm:ss, rounded down as a player's clock is."""
-    t = int(t)
-    h, m, s = t // 3600, t % 3600 // 60, t % 60
-    return f"{h}:{m:02}:{s:02}" if h else f"{m}:{s:02}"
 
 
 if __name__ == "__main__":
