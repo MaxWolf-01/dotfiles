@@ -105,9 +105,11 @@ def transcribe(audio: list[Audio], running: bool, span: tuple[float, float] | No
     a, b = span or (0.0, total)
     pieces = [] if fresh else placed(audio)
     done = []
-    for p in sorted(pieces, key=lambda p: -p["at_ts"]):  # the newest wins where two overlap
-        if p["s"] < b and p["e"] > a and not any(p["s"] < q["e"] and q["s"] < p["e"] for q in done):
-            done.append(p)
+    for p in sorted(pieces, key=lambda p: -p["at_ts"]):  # the newest wins where two overlap; an older one keeps the rest
+        free = [(max(a, p["s"]), min(b, p["e"]))]
+        for q in done:
+            free = [(lo, hi) for f0, f1 in free for lo, hi in ((f0, min(f1, q["s"])), (max(f0, q["e"]), f1)) if lo < hi]
+        done += [{**p, "s": lo, "e": hi} for lo, hi in free]
     gaps, at = [], a
     for p in sorted(done, key=lambda p: p["s"]):
         if p["s"] - at >= SHORTEST:
@@ -128,8 +130,10 @@ def transcribe(audio: list[Audio], running: bool, span: tuple[float, float] | No
         done.append(request(audio, g0, g1, language, keyterms, key or env_key, progress))
     if not gaps:
         progress.paid(None, "nothing, every second was transcribed before")
-    words, voices = [], len(done) > 1
-    for k, p in enumerate(sorted(done, key=lambda p: p["s"])):
+    responses = list(dict.fromkeys(id(p["response"]) for p in sorted(done, key=lambda p: p["s"])))
+    words, voices = [], len(responses) > 1
+    for p in sorted(done, key=lambda p: p["s"]):
+        k = responses.index(id(p["response"]))
         lo, hi = max(a, p["s"]), min(end, p["e"])
         for w in p["response"]["words"]:
             s = p["offset"] + w["start"]
