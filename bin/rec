@@ -1,0 +1,652 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["tyro>=1.0.14"]
+# ///
+"""Record the best microphone plugged in, and find the recordings again.
+
+`rec` alone starts a recording, says which microphone it took and returns the prompt.
+The recording runs on, holding the machine awake, until `rec stop`, whichever terminal
+that is typed in. A USB microphone is taken over a Bluetooth one, and either over the
+machine's own. When the microphone goes away mid-recording, the recording pauses, keeps
+what it has, and puts up a desktop notification until `rec resume` or `rec stop`.
+
+A recording is one folder, $XDG_DATA_HOME/recordings/<id>/, named by its start and the
+machine (2026-12-19-190412-zephylux). It holds 16-bit mono FLAC files of a minute each,
+0001.flac on, and recording.json, which lists a file only once it is finished. A pause
+is the gap between two files' times; `end` is null while the recording runs. A
+recording whose recorder was killed is closed by the next `rec` that reads it, with
+what its files hold.
+
+JSON schema (`rec ls --json`, a list of these; recording.json is one):
+
+    {"id": "str", "machine": "str", "microphone": "str|null", "start": "ISO 8601",
+     "end": "ISO 8601|null", "files": [{"file": "str", "start": "ISO 8601", "seconds": float}]}
+
+JSON schema (`rec status --json`, and every control command's):
+
+    {"id": "str", "state": "recording|paused|microphone-gone", "microphone": "str",
+     "start": "ISO 8601", "seconds": float}
+
+`seconds` is how much audio the recording holds so far.
+
+Exit codes: 0 done; 1 nothing to act on (no recording runs, no such id, no
+microphone), or the recorder refused; 2 usage.
+
+Needs pw-dump and pw-record (PipeWire), ffmpeg and ffprobe; holding the machine
+awake needs systemd-run and systemd-inhibit. The recorder's own log is
+$XDG_STATE_HOME/rec/recorder.log.
+
+Environment: REC_FILE_SECONDS, the length of each file (default 60).
+
+Examples:
+
+    rec
+    rec toggle
+    rec status --quiet && echo recording
+    rec stop
+    rec ls
+    rec ls --json | jq -r '.[] | select(.end == null) | .id'
+    scribe words "$(rec path)"
+    rec add ~/Downloads/Recording_0412.m4a --from phone
+"""
+
+import datetime as dt
+import filecmp
+import fcntl
+import json
+import os
+import selectors
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Annotated, NoReturn
+
+import tyro
+
+
+@dataclass
+class Start:
+    """Start recording the best microphone plugged in (what `rec` alone does)."""
+
+
+@dataclass
+class Pause:
+    """Pause the running recording: nothing is recorded until `rec resume`."""
+
+
+@dataclass
+class Resume:
+    """Resume a paused recording, with the microphone it started with."""
+
+
+@dataclass
+class Toggle:
+    """Pause the running recording, or resume a paused one."""
+
+
+@dataclass
+class Stop:
+    """End the running recording, paused or not."""
+
+
+@dataclass
+class Status:
+    """Say whether a recording runs: exit 0 while one is open, paused included, 1 when none is."""
+
+    json: bool = False
+    """Print the recorder's state as JSON."""
+    quiet: bool = False
+    """Print nothing; the exit code says it."""
+
+
+@dataclass
+class Ls:
+    """List the recordings, oldest first."""
+
+    json: bool = False
+    """Print them as a JSON list of their recording.json."""
+    plain: bool = False
+    """Print tab-separated columns with no colour."""
+
+
+@dataclass
+class PathOf:
+    """Print the folder a recording is in."""
+
+    id: Annotated[str, tyro.conf.Positional] = ""
+    """The recording's id; the newest recording when none is given."""
+
+
+@dataclass
+class Add:
+    """Take in a recording made elsewhere, such as on the phone, as a recording of its own.
+
+    The file is copied in unchanged. Its start is the file's own creation_time tag, else
+    when the file was last written less its length. Adding the same file again does nothing."""
+
+    file: Annotated[Path, tyro.conf.Positional]
+    """The audio file, in any format ffmpeg reads."""
+    from_: Annotated[str, tyro.conf.arg(name="from")] = "phone"
+    """The machine it was recorded on, which goes into its id."""
+
+
+Command = (
+    Annotated[Start, tyro.conf.subcommand(name="start")]
+    | Annotated[Pause, tyro.conf.subcommand(name="pause")]
+    | Annotated[Resume, tyro.conf.subcommand(name="resume")]
+    | Annotated[Toggle, tyro.conf.subcommand(name="toggle")]
+    | Annotated[Stop, tyro.conf.subcommand(name="stop")]
+    | Annotated[Status, tyro.conf.subcommand(name="status")]
+    | Annotated[Ls, tyro.conf.subcommand(name="ls")]
+    | Annotated[PathOf, tyro.conf.subcommand(name="path")]
+    | Annotated[Add, tyro.conf.subcommand(name="add")]
+)
+
+
+def main() -> None:
+    if sys.argv[1:] == ["_record"]:
+        record()
+        return
+    cmd = tyro.cli(Command, default=Start(), description=__doc__)
+    match cmd:
+        case Start():
+            start()
+        case Pause():
+            control("pause")
+        case Resume():
+            control("resume")
+        case Toggle():
+            control("toggle")
+        case Stop():
+            control("stop")
+        case Status():
+            status(cmd)
+        case Ls():
+            ls(cmd)
+        case PathOf():
+            print(folder_of(cmd.id))
+        case Add():
+            add(cmd.file, cmd.from_)
+
+
+# --- where things are
+
+DATA = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "recordings"
+LOG = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "rec" / "recorder.log"
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+# An abstract socket: it goes when the recorder does, however it ends, so it is also what says one runs.
+ADDRESS = "\0rec:" + RUNTIME
+FILE_SECONDS = float(os.environ.get("REC_FILE_SECONDS", "60"))
+RATE = 48000
+FILE_NAME = "%04d.flac"
+
+
+def fail(message: str) -> NoReturn:
+    print(f"rec: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+# --- the commands
+
+
+def start() -> None:
+    settle()
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a") as log:
+        recorder = subprocess.Popen(
+            [
+                "systemd-run", "--user", "--scope", "--quiet", "--collect", "--description=rec: the recorder",
+                "systemd-inhibit", "--what=idle:sleep:handle-lid-switch", "--mode=block", "--who=rec",
+                "--why=a recording runs (rec stop ends it)",
+                sys.executable, str(Path(__file__).resolve()), "_record",
+            ],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log, start_new_session=True,
+        )
+    line = recorder.stdout.readline()
+    if not line:
+        recorder.wait()
+        tail = "".join(LOG.read_text().splitlines(keepends=True)[-5:])
+        fail(f"the recorder did not start; the end of {LOG}:\n{tail}")
+    said = json.loads(line)
+    if "error" in said:
+        fail(said["error"])
+    print(f"recording {said['id']} from {said['microphone']}; rec stop ends it")
+
+
+def control(do: str) -> None:
+    reply = ask(do)
+    if reply is None:
+        fail("no recording runs; rec starts one")
+    if "error" in reply:
+        fail(reply["error"])
+    print(describe(reply))
+
+
+def status(cmd: Status) -> None:
+    reply = ask("status")
+    if cmd.json and reply:
+        print(json.dumps(reply))
+    elif not cmd.quiet:
+        print(describe(reply) if reply else "no recording runs")
+    sys.exit(0 if reply else 1)
+
+
+def describe(state: dict) -> str:
+    so_far = clock(state["seconds"])
+    match state["state"]:
+        case "recording":
+            return f"recording {state['id']} from {state['microphone']}, {so_far} so far"
+        case "paused":
+            return f"paused {state['id']} after {so_far}; rec resume goes on"
+        case _:
+            return (f"{state['microphone']} went away from {state['id']} after {so_far}; "
+                    "plug it back in and rec resume, or rec stop")
+
+
+def ls(cmd: Ls) -> None:
+    settle()
+    recordings = sorted(all_recordings(), key=lambda r: r["start"])
+    if cmd.json:
+        print(json.dumps(recordings))
+        return
+    rows = [
+        (r["id"], r["start"][:16].replace("T", " "), clock(sum(f["seconds"] for f in r["files"])),
+         r["microphone"] or f"from {r['machine']}", "" if r["end"] else "open")
+        for r in recordings
+    ]
+    if cmd.plain or not sys.stdout.isatty() or os.environ.get("NO_COLOR"):
+        for row in rows:
+            print("\t".join(row))
+        return
+    widths = [max((len(row[i]) for row in rows), default=0) for i in range(len(rows[0]) if rows else 0)]
+    for row in rows:
+        cells = [cell.ljust(w) for cell, w in zip(row, widths)]
+        print(f"\033[1m{cells[0]}\033[0m  \033[2m{cells[1]}\033[0m  {cells[2]}  \033[2m{cells[3]}\033[0m  "
+              f"\033[33m{cells[4]}\033[0m".rstrip())
+    total = clock(sum(f["seconds"] for r in recordings for f in r["files"]))
+    print(f"\033[2m{len(rows)} recordings, {total}\033[0m")
+
+
+def folder_of(rec_id: str) -> Path:
+    settle()
+    if rec_id:
+        folder = DATA / rec_id
+        if not (folder / "recording.json").is_file():
+            fail(f"no recording {rec_id}; rec ls lists them")
+        return folder
+    recordings = sorted(all_recordings(), key=lambda r: r["start"])
+    if not recordings:
+        fail("no recordings yet")
+    return DATA / recordings[-1]["id"]
+
+
+def add(file: Path, machine: str) -> None:
+    if not file.is_file():
+        fail(f"{file} is not a file")
+    seconds = audio_seconds(file)
+    if seconds is None:
+        fail(f"ffmpeg finds no audio in {file}")
+    begin = tagged_start(file) or file.stat().st_mtime - seconds
+    rec_id = f"{id_time(begin)}-{machine}"
+    folder = DATA / rec_id
+    if folder.exists():
+        if filecmp.cmp(file, folder / file.name, shallow=False) if (folder / file.name).is_file() else False:
+            print(f"{file} is recording {rec_id} already")
+            return
+        fail(f"a recording {rec_id} exists already, from another file")
+    DATA.mkdir(parents=True, exist_ok=True)
+    # Built aside and renamed in whole, so the recording appears complete or not at all.
+    building = Path(tempfile.mkdtemp(prefix=f".{rec_id}.", dir=DATA))
+    shutil.copy2(file, building / file.name)
+    write(building, {
+        "id": rec_id, "machine": machine, "microphone": None, "start": stamp(begin), "end": stamp(begin + seconds),
+        "files": [{"file": file.name, "start": stamp(begin), "seconds": round(seconds, 3)}],
+    })
+    try:
+        building.rename(folder)
+    except OSError:
+        shutil.rmtree(building)
+        fail(f"a recording {rec_id} appeared while this one was added; run rec add again")
+    print(f"added {file} as {rec_id}")
+
+
+# --- the recorder: one process per recording, started by `rec`, controlled through ADDRESS
+
+
+@dataclass
+class Take:
+    """What runs from a start or resume to the next pause: pw-record piped into ffmpeg, which cuts the files."""
+
+    began: float
+    capture: subprocess.Popen
+    cutter: subprocess.Popen
+    pending: bytes = b""
+    listed: float = 0
+    """Seconds of this take in files already listed."""
+
+
+class Stopped(Exception):
+    """SIGTERM: the session or the machine is ending."""
+
+
+def record() -> None:
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        server.bind(ADDRESS)
+    except OSError:
+        running = ask("status")
+        announce({"error": f"{describe(running) if running else 'a recorder is starting'}; nothing new was started"})
+        return
+    server.listen()
+    try:
+        microphone = best_microphone(sources())
+    except RuntimeError as e:
+        announce({"error": str(e)})
+        return
+    if microphone is None:
+        announce({"error": "no microphone is plugged in"})
+        return
+    name, description = microphone
+    began = time.time()
+    machine = socket.gethostname().split(".")[0]
+    rec_id = f"{id_time(began)}-{machine}"
+    folder = DATA / rec_id
+    try:
+        folder.mkdir(parents=True)
+    except FileExistsError:
+        announce({"error": f"a recording {rec_id} exists already; try again in a second"})
+        return
+    recording = {"id": rec_id, "machine": machine, "microphone": description, "start": stamp(began),
+                 "end": None, "files": []}
+    write(folder, recording)
+    take = start_take(folder, name, began)
+    state = "recording"
+    announce({"id": rec_id, "microphone": description})
+
+    def reply_for(take_now: Take | None) -> dict:
+        held = sum(f["seconds"] for f in recording["files"])
+        if take_now:
+            held += max(time.time() - take_now.began - take_now.listed, 0)
+        return {"id": rec_id, "state": state, "microphone": description, "start": recording["start"],
+                "seconds": round(held, 3)}
+
+    def end_take() -> None:
+        nonlocal take
+        if take is None:
+            return
+        take.capture.send_signal(signal.SIGINT)
+        while (chunk := os.read(take.cutter.stdout.fileno(), 4096)):
+            take_lines(folder, recording, take, chunk)
+        reap(take)
+        selector.unregister(take.cutter.stdout)
+        take = None
+
+    def handle(conn: socket.socket) -> bool:
+        """One request; False once the recording has ended."""
+        nonlocal take, state
+        with conn:
+            request = conn.makefile().readline().strip()
+            do = {"toggle": "pause" if state == "recording" else "resume"}.get(request, request)
+            reply = None
+            if do == "pause" and state == "recording":
+                end_take()
+                state = "paused"
+            elif do == "resume" and state != "recording":
+                if missing := absent(name, description):
+                    reply = {"error": missing}
+                else:
+                    take = start_take(folder, name, time.time())
+                    selector.register(take.cutter.stdout, selectors.EVENT_READ, "take")
+                    state = "recording"
+                    withdraw()
+            elif do == "stop":
+                end_take()
+                withdraw()
+            conn.sendall((json.dumps(reply or reply_for(take)) + "\n").encode())
+            return do != "stop"
+
+    def on_term(*_):
+        raise Stopped
+
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    selector = selectors.DefaultSelector()
+    selector.register(server, selectors.EVENT_READ, "control")
+    selector.register(take.cutter.stdout, selectors.EVENT_READ, "take")
+    try:
+        running = True
+        while running:
+            for key, _ in selector.select():
+                if key.data == "control":
+                    running = handle(server.accept()[0])
+                    break
+                chunk = os.read(key.fileobj.fileno(), 4096)
+                if chunk:
+                    take_lines(folder, recording, take, chunk)
+                    continue
+                # The take ended though nothing asked it to: the microphone went away, or ffmpeg failed.
+                reap(take)
+                selector.unregister(take.cutter.stdout)
+                take = None
+                state = "microphone-gone"
+                print(f"{stamp(time.time())} {rec_id}: the take ended on its own", file=sys.stderr, flush=True)
+                notify("raise", "rec", "--while", str(os.getpid()), "Recording paused: the microphone went away",
+                       f"{description} is gone; what was recorded is kept. "
+                       "Plug it back in and run rec resume, or rec stop.")
+    except Stopped:
+        end_take()
+        withdraw()
+    recording["end"] = stamp(time.time())
+    write(folder, recording)
+
+
+def start_take(folder: Path, microphone: str, began: float) -> Take:
+    numbers = [int(p.stem) for p in folder.glob("[0-9][0-9][0-9][0-9].flac")]
+    capture = subprocess.Popen(
+        ["pw-record", "--target", microphone, "-P", "{ node.dont-fallback = true, node.dont-reconnect = true }",
+         "--rate", str(RATE), "--channels", "1", "--format", "s16", "--raw", "-"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, preexec_fn=die_with_parent,
+    )
+    # flush_packets keeps the open file whole up to its last packet when everything is killed.
+    cutter = subprocess.Popen(
+        ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-f", "s16le", "-ar", str(RATE), "-ac", "1",
+         "-i", "pipe:0", "-c:a", "flac", "-f", "segment", "-segment_time", str(FILE_SECONDS),
+         "-segment_start_number", str(max(numbers, default=0) + 1), "-segment_list", "pipe:1",
+         "-segment_list_type", "csv", "-segment_format_options", "flush_packets=1", FILE_NAME],
+        stdin=capture.stdout, stdout=subprocess.PIPE, cwd=folder, preexec_fn=die_with_parent,
+    )
+    capture.stdout.close()
+    return Take(began, capture, cutter)
+
+
+def take_lines(folder: Path, recording: dict, take: Take, chunk: bytes) -> None:
+    """ffmpeg's list of finished files, one `name,start,end` line each, in seconds since the take began."""
+    *lines, take.pending = (take.pending + chunk).split(b"\n")
+    for line in lines:
+        file, begin, end = line.decode().split(",")
+        seconds = float(end) - float(begin)
+        take.listed += seconds
+        recording["files"].append({"file": file, "start": stamp(take.began + float(begin)), "seconds": round(seconds, 3)})
+    if lines:
+        write(folder, recording)
+
+
+def reap(take: Take) -> None:
+    for process in (take.capture, take.cutter):
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def die_with_parent() -> None:
+    import ctypes
+
+    PR_SET_PDEATHSIG = 1
+    ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+
+
+def announce(said: dict) -> None:
+    """The one line `rec` waits for; the recorder's output goes to the log after it."""
+    sys.stdout.write(json.dumps(said) + "\n")
+    sys.stdout.flush()
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+
+
+def withdraw() -> None:
+    notify("withdraw", "rec")
+
+
+def notify(*args: str) -> None:
+    """bin/notify; a machine with no desktop to show it on records without it."""
+    try:
+        subprocess.run(["notify", *args], stdin=subprocess.DEVNULL)
+    except OSError as e:
+        print(f"rec: notify {args[0]}: {e}", file=sys.stderr, flush=True)
+
+
+def ask(do: str) -> dict | None:
+    """The recorder's reply to one request; None when no recorder runs."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        try:
+            conn.connect(ADDRESS)
+            conn.sendall(f"{do}\n".encode())
+            line = conn.makefile().readline()
+        except OSError:
+            return None
+    return json.loads(line) if line else None
+
+
+# --- microphones
+
+# Ranked by how the node is named: the first prefix that matches, else last. A USB receiver such as the
+# RØDE's is alsa_input.usb-…, a laptop's own microphone alsa_input.pci-….
+RANK = ("alsa_input.usb-", "bluez_input.")
+
+
+def sources() -> list[tuple[str, str]]:
+    """Every microphone PipeWire has, as (node name, description). RuntimeError when PipeWire cannot be asked."""
+    try:
+        nodes = json.loads(subprocess.run(["pw-dump"], capture_output=True, text=True, check=True).stdout)
+    except (OSError, subprocess.CalledProcessError, json.JSONDecodeError) as e:
+        raise RuntimeError(f"pw-dump cannot list the microphones: {e}") from None
+    found = []
+    for node in nodes:
+        props = (node.get("info") or {}).get("props") or {}
+        if node.get("type") == "PipeWire:Interface:Node" and props.get("media.class") == "Audio/Source":
+            found.append((props["node.name"], props.get("node.description") or props["node.name"]))
+    return found
+
+
+def absent(name: str, description: str) -> str | None:
+    """Why the microphone named cannot be recorded now, or None when it can."""
+    try:
+        if name in {n for n, _ in sources()}:
+            return None
+    except RuntimeError as e:
+        return str(e)
+    return f"{description} is not plugged in; plug it back in, or rec stop and rec again to take the best one there is"
+
+
+def best_microphone(found: list[tuple[str, str]]) -> tuple[str, str] | None:
+    def rank(source: tuple[str, str]) -> int:
+        return next((i for i, prefix in enumerate(RANK) if source[0].startswith(prefix)), len(RANK))
+
+    return min(found, key=rank, default=None)
+
+
+# --- recordings on disk
+
+
+def all_recordings() -> list[dict]:
+    return [json.loads(p.read_text()) for p in DATA.glob("*/recording.json")]
+
+
+def write(folder: Path, recording: dict) -> None:
+    """recording.json replaced in one step, so a reader never sees it half-written."""
+    fd, path = tempfile.mkstemp(prefix=".recording.", dir=folder)
+    with os.fdopen(fd, "w") as f:
+        json.dump(recording, f, ensure_ascii=False, indent=1)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(path, folder / "recording.json")
+
+
+def settle() -> None:
+    """Close every recording whose recorder is gone: list the files it left and give it an end."""
+    if not DATA.is_dir():
+        return
+    running = ask("status")
+    live = running["id"] if running else None
+    lock = os.open(DATA, os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for path in DATA.glob("*/recording.json"):
+            recording = json.loads(path.read_text())
+            if recording["end"] is None and recording["id"] != live:
+                close(path.parent, recording)
+    finally:
+        os.close(lock)
+
+
+def close(folder: Path, recording: dict) -> None:
+    listed = {f["file"] for f in recording["files"]}
+    for path in sorted(folder.glob("[0-9][0-9][0-9][0-9].flac")):
+        if path.name in listed or not (seconds := audio_seconds(path)):
+            continue
+        recording["files"].append(
+            {"file": path.name, "start": stamp(path.stat().st_mtime - seconds), "seconds": round(seconds, 3)})
+    last = recording["files"][-1] if recording["files"] else None
+    recording["end"] = (stamp(dt.datetime.fromisoformat(last["start"]).timestamp() + last["seconds"])
+                        if last else recording["start"])
+    write(folder, recording)
+
+
+def audio_seconds(path: Path) -> float | None:
+    """How long the audio in path plays, counted by decoding it: a file cut off by a kill states no length."""
+    probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate",
+                            "-of", "csv=p=0", str(path)], capture_output=True, text=True)
+    if probe.returncode or not probe.stdout.strip():
+        return None
+    rate = int(probe.stdout.split(",")[0])
+    decode = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "quiet", "-i", str(path), "-map", "a:0", "-ac", "1",
+                               "-f", "s16le", "-"], stdout=subprocess.PIPE)
+    size = sum(len(chunk) for chunk in iter(lambda: decode.stdout.read(1 << 16), b""))
+    decode.wait()
+    return size / 2 / rate
+
+
+def tagged_start(path: Path) -> float | None:
+    probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags=creation_time", "-of", "csv=p=0",
+                            str(path)], capture_output=True, text=True)
+    try:
+        when = dt.datetime.fromisoformat(probe.stdout.strip())
+    except ValueError:
+        return None
+    return when.timestamp() if when.tzinfo else when.replace(tzinfo=dt.timezone.utc).timestamp()
+
+
+def stamp(t: float) -> str:
+    return dt.datetime.fromtimestamp(t).astimezone().isoformat(timespec="milliseconds")
+
+
+def id_time(t: float) -> str:
+    return dt.datetime.fromtimestamp(t).strftime("%Y-%m-%d-%H%M%S")
+
+
+def clock(seconds: float) -> str:
+    s = int(seconds)
+    return f"{s // 3600}:{s // 60 % 60:02}:{s % 60:02}"
+
+
+if __name__ == "__main__":
+    main()
