@@ -1,225 +1,254 @@
 #!/usr/bin/env -S uv run --script --quiet
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["tyro>=1.0.14", "httpx"]
+# dependencies = ["tyro>=1.0.14", "httpx", "numpy", "scipy"]
 # ///
-"""Turn a recorded conversation into a transcript, notes and a report.
+"""Turn recorded audio into a transcript with names, notes and a report page.
 
-`run` makes one folder per recording, under $SCRIBE_DIR (default
-~/Documents/scribe/), named after the date and the recording, and renamed
-after the conversation's title once the notes exist. A later run on the same
-recording finds that folder again. The folder holds:
+Each step runs alone on the files it is given and prints its result, so steps compose in a pipe:
 
-- the original recording, copied in unchanged, unless --no-copy-recording
-- <folder>.md, the transcript: speakers and times, with a heading where each
-  chapter starts and the figures placed where they were shown
-- analysis.md: summary, people, chapters, what is planned, what is unresolved,
-  mentions, quotes and statistics
-- report.html: the transcript as one page, with the notes and a player, which works as a
-  file on its own; it loads its fonts from Google Fonts when it can
-- figures.json, when you add one: images to show in the transcript, each at
-  the time it was shown, as [{"s": seconds, "file": "path/in/the/folder.jpg"}].
-  An image goes in at the first sentence end after its time.
-- conversation.json: words, turns and speakers; everything else is derived from it
-- analysis.json: Claude's notes, which `regen` writes again
-- audio.opus: the audio the report plays
-- scribe.log: what each run did, with timings, request ids and costs
-- cache/: the transcription response, the speaker labels and intermediate files
+    scribe words AUDIO     words with times, as ElevenLabs Scribe heard them    $0.22 an hour
+    scribe voices WORDS    the same words, each with who said it                 laptop time; Claude for a voice nobody knows
+    scribe clean CONV      the transcript made easy to read                      Claude
+    scribe notes CONV      summary, chapters, follow-ups, quotes                 Claude
+    scribe slides VIDEO    the slides of a talk and when each was shown          laptop time
+    scribe page CONV       the transcript or notes as markdown, or the page      nothing
 
-ElevenLabs Scribe v2 transcribes and separates the voices in one request, which
-needs ELEVENLABS_API_KEY (`with-secrets elevenlabs scribe run ...`). The
-response is kept in cache/, and no recording is sent twice: every later run,
-in any folder, reuses it. Claude Code (`claude -p`) names the speakers and
-writes the notes. `usage` shows what the ElevenLabs plan has left.
+AUDIO is an audio file or a recording's folder, as `rec path ID` prints it. WORDS and CONV are
+a file, or - for stdin; CONV is conversation.json's shape (`scribe/conversation.py` in dotfiles).
+
+`scribe make PROJECT` runs the steps a project needs, and only those whose input changed: a
+project is a folder whose project.toml lists recordings, or names a talk's url (`scribe make
+--help` says what it holds). Transcriptions paid for are kept in $XDG_DATA_HOME/scribe/,
+whatever runs them, and no second of audio is sent twice. The people known by voice are kept
+there too (`scribe people`). Claude Code (`claude -p`, through mx's model-runs) does the
+Claude steps. The transcription needs ELEVENLABS_API_KEY; `make` fetches it with
+`with-secrets elevenlabs`, a step run by hand reads it from the environment.
 
 Examples:
 
-    with-secrets elevenlabs scribe run talk.m4a --names Max Levi --me Max
-    scribe run talk.m4a --out ~/talks/2026-09-20-meetup
-    scribe rename ~/Documents/scribe/2026-09-20-agent-swarms Parzival=Levi "Audience member 2=Yann LeCun"
-    scribe label ~/Documents/scribe/2026-09-20-agent-swarms --context "Recorded at the Vienna agents meetup"
-    scribe regen ~/Documents/scribe/2026-09-20-agent-swarms
-    scribe share ~/Documents/scribe/2026-09-20-agent-swarms
-    scribe share ~/Documents/scribe/2026-09-20-agent-swarms --password
+    r=$(rec path 2026-12-18-120659-zephylux); scribe words "$r" | scribe voices - "$r" | scribe clean -
+    scribe make ~/Documents/scribe/2026-12-18-hackathon
+    scribe make ~/Documents/library/agent-swarms --audio talk.m4a --video talk.mp4
+    scribe make ~/Documents/scribe/2026-12-18-hackathon --again notes
+    scribe rename ~/Documents/scribe/2026-12-18-hackathon "Guest 1=Felix"
+    scribe people alex-ortner --name Alex
+    scribe share ~/Documents/scribe/2026-12-18-hackathon
     with-secrets elevenlabs scribe usage
 """
 
-import atexit
-import base64
-import calendar
 import datetime as dt
-import difflib
-import functools
-import hashlib
-import html
-import io
-import json
-import math
 import os
 import re
-import secrets
 import shlex
-import shutil
-import statistics
-import subprocess
 import sys
-import tempfile
-import threading
-import time
 import traceback
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
-import httpx
-import tyro
-from tyro.extras import SubcommandApp
+sys.dont_write_bytecode = True  # the package beside bin/ is read from the checkout, which keeps no __pycache__
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import tyro  # noqa: E402
+from tyro.extras import SubcommandApp  # noqa: E402
+
+from scribe.common import LOG, Failed, Progress, print_json, read_input, read_json  # noqa: E402
 
 app = SubcommandApp()
-
-SCRIBE_URL = os.environ.get("SCRIBE_API_URL") or "https://api.elevenlabs.io/v1/speech-to-text"
-"""Where the transcription request goes; $SCRIBE_API_URL points it, and the account queries beside it, at a test server."""
-API = SCRIBE_URL.split("/v1/")[0]
-MODEL = "ElevenLabs Scribe v2"
-STAGES = ["preparing audio", "transcribing", "naming speakers", "writing notes", "rendering"]
-
-
-def base_dir() -> Path:
-    return Path(os.environ.get("SCRIBE_DIR") or Path.home() / "Documents" / "scribe").expanduser()
-
-
-def index_path() -> Path:
-    """Every folder a recording has, by the recording's sha256, so no recording is transcribed twice."""
-    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
-    return state / "scribe" / "recordings.json"
-
-
-# ---------------------------------------------------------------- commands
+HERE = Path(__file__).resolve().parents[1] / "scribe"
 
 
 @dataclass
-class RunArgs:
-    audio: Annotated[Path, tyro.conf.Positional]
-    """The recording; anything ffmpeg reads."""
-    out: str = ""
-    """The conversation's folder, kept under this name. Default: the folder under $SCRIBE_DIR described above."""
-    transcription: str = ""
-    """An ElevenLabs Scribe response saved earlier, such as another folder's cache/scribe.json, to use instead of transcribing."""
-    names: list[str] = field(default_factory=list)
-    """People likely present, spelled right. Claude uses them to name the voices and to spell the names in the notes."""
-    keyterms: list[str] = field(default_factory=list)
-    """Words the transcription model should expect, for a word the transcript itself must spell right: a rare name, a product, jargon. ElevenLabs charges 20% more for a request with keyterms, and a misspelt one bends the transcript."""
-    me: str = os.environ.get("SCRIBE_ME", "")
-    """Your name as it will appear among the speakers; the notes are written for you. Default: $SCRIBE_ME."""
+class WordsArgs:
+    audio: Annotated[list[Path], tyro.conf.Positional]
+    """Audio files, or recordings' folders, in the order they were recorded."""
+    between: tuple[str, str] | None = None
+    """Only what was recorded between two clock times, ISO 8601 (2026-12-19T23:35 2026-12-20T00:25); needs a recording's folder."""
     language: str = "auto"
-    """Language code (en, de, ...) for a recording in one language. auto lets the transcription model detect it."""
-    date: str = ""
-    """Recording date, YYYY-MM-DD. Default: the file's creation tag, else its modification time."""
-    url: str = ""
-    """Where the recording came from, such as a video's page; shown in the transcript's frontmatter and the report."""
-    copy_recording: bool = True
-    """Copy the recording into the folder. --no-copy-recording leaves it where it is; the folder keeps audio.opus, made from it."""
+    """Language code (en, de, ...) for audio in one language. auto lets the transcription model detect it."""
+    keyterms: list[str] = field(default_factory=list)
+    """Words the transcription should expect: a rare name, a product, jargon. ElevenLabs charges 20% more for them."""
+    again: bool = False
+    """Pay for the transcription again, though it was transcribed before."""
+
+
+@app.command(name="words")
+def words(args: WordsArgs) -> None:
+    """Transcribe audio; print its words with times. A second run on the same audio pays nothing.
+
+    Prints {"audio": [{"file", "sha256", "seconds", "clock"}], "from", "to", "language", "transcription",
+    "words": [{"text", "start", "end", "type", "speaker_id"}]}, times in seconds of the audio given."""
+    from scribe import words as w
+
+    audio, running = w.inputs(args.audio)
+    span = w.span_between(audio, *(dt.datetime.fromisoformat(x).astimezone() for x in args.between)) if args.between else None
+    progress = Progress([])
+    print_json(w.transcribe(audio, running, span, args.language, args.keyterms, fresh=args.again, progress=progress))
+    progress.summary()
+
+
+@dataclass
+class VoicesArgs:
+    words: Annotated[str, tyro.conf.Positional]
+    """The output of `scribe words`, or - for stdin."""
+    audio: Annotated[list[Path], tyro.conf.Positional]
+    """The audio the words were transcribed from, as `scribe words` was given it."""
+    people: list[str] = field(default_factory=list)
+    """Who is expected, by the id of someone known by voice (`scribe people` lists them); Claude reads their names."""
+    names: list[str] = field(default_factory=list)
+    """Names of other people likely speaking, spelled right; Claude uses them to name the voices."""
     context: str = ""
-    """What is known about the recording, such as a video's title, channel and description. Claude reads it to name the speakers and write the notes."""
+    """What is known about the recording; Claude reads it to name the voices nobody knows."""
+    me: str = ""
+    """Your person id or name; the notes are written for you."""
+    before: str = ""
+    """This conversation as heard before, its recording shorter: its voices keep their names, and Claude is asked only about new ones."""
     model: str = "opus"
-    """Claude model for naming the speakers and writing the notes."""
 
 
-@app.command(name="run")
-def run(args: RunArgs) -> None:
-    """Transcribe a recording into its conversation's folder, or rebuild the folder from its cache."""
-    recording = args.audio.expanduser().resolve()
-    if not recording.is_file():
-        raise Failed(f"no such file: {recording}")
-    folder, src = settle_folder(recording, args)
-    LOG.move(folder)
-    register(src.sha256, folder)
-    progress = Progress(STAGES)
-    progress.say(f"{recording.name} ({hms(src.duration)}) -> {folder}")
+@app.command(name="voices")
+def voices(args: VoicesArgs) -> None:
+    """Tell who said each word by voice fingerprint; print the conversation, as conversation.json.
 
-    progress.start("preparing audio")
-    if args.copy_recording:
-        copy_recording(recording, folder)
-    encoding = Encoding(recording, folder)
-    progress.done((f"{recording.name} is in the folder" if args.copy_recording else f"{recording.name} stays where it is")
-                  + (", audio.opus encoding alongside" if encoding.proc else ""))
+    Every voice is compared with everyone known by voice; Claude names the voices nobody knows."""
+    from scribe import people
+    from scribe import voices as v
+    from scribe import words as w
 
-    progress.start("transcribing")
-    cached = folder / "cache" / "scribe.json"
-    if cached.exists():
-        progress.done("cached in cache/scribe.json, not sent again")
-        progress.paid(None, "nothing, the transcription was cached")
-    elif reused := earlier_response(src.sha256, args.transcription, folder):
-        shutil.copyfile(reused, cached)
-        LOG.write(f"transcription reused from {reused}")
-        progress.done(f"reused from {reused}, not sent again")
-        progress.paid(None, "nothing, an earlier transcription was reused")
-    else:
-        transcribe(recording, folder, src, progress)
-        n = sum(1 for x in read_json(cached)["words"] if x["type"] == "word")
-        progress.done(f"{n:,} words")
+    got = read_input(args.words)
+    audio, _ = w.inputs(args.audio)
+    expected = []
+    for pid in args.people:
+        person = people.known(pid)
+        if not person:
+            raise Failed(f"nobody has the id {pid}; `scribe people` lists everyone, and --names takes a plain name")
+        expected.append(person["name"])
+    progress = Progress([])
+    before = read_json(Path(args.before).expanduser()) if args.before else None
+    print_json(v.hear(got, lambda a, b, to: w.pcm(audio, a, b, to, fmt="wav"), people.every(), args.names + expected, args.context, args.me,
+                      args.model, progress, before))
+    progress.summary()
 
-    progress.start("naming speakers")
-    if (folder / "cache" / "names.json").exists():
-        progress.done("decided before, in cache/names.json")
-    else:
-        progress.done(name_speakers(folder, src, args.model, progress))
-    write_json(folder / "conversation.json", build_conversation(folder))
 
-    progress.start("writing notes")
-    if (folder / "analysis.json").exists():
-        progress.done("written before, in analysis.json; `scribe regen` writes them again")
-    else:
-        an = write_notes(folder, args.model, progress)
-        progress.done(f"{an['title']!r}: {len(an['chapters'])} chapters, {len(an['quotes'])} quotes")
+@dataclass
+class CleanArgs:
+    conversation: Annotated[str, tyro.conf.Positional]
+    """A conversation.json, or - for stdin."""
+    after: str = ""
+    """An earlier `--json` clean-up of this conversation, grown since; it is cleaned again from the first turn that changed."""
+    going_on: bool = False
+    """The recording still runs: its last turn, which may go on, is left for the next clean-up."""
+    json: bool = False
+    """Print the clean-up as {"turns", "raw"}, for a later --after, instead of markdown."""
+    context: str = ""
+    """What is known about the recording."""
+    model: str = "opus"
+    effort: str = "low"
+    """Claude's effort; low ran the hackathon's."""
 
-    progress.start("rendering")
-    progress.update("waiting for audio.opus")
-    encoding.wait()
-    folder = title_folder(folder, src, recording)
-    register(src.sha256, folder)
-    render_folder(folder)
-    progress.done(f"{folder.name}.md, analysis.md, report.html")
+
+@app.command(name="clean")
+def clean(args: CleanArgs) -> None:
+    """Print the conversation made easy to read: filler dropped, misheard words corrected. The raw transcript stays as it is."""
+    from scribe import clean as c
+
+    conv = read_input(args.conversation)
+    before = read_json(Path(args.after).expanduser()) if args.after else None
+    progress = Progress([])
+    got = c.clean(conv, before, args.context, args.model, args.effort, progress, args.going_on)
+    print_json(got) if args.json else sys.stdout.write(c.markdown(conv, got, conv["meta"].get("source") or "Transcript"))
+    progress.summary()
+
+
+@dataclass
+class NotesArgs:
+    conversation: Annotated[str, tyro.conf.Positional]
+    """A conversation.json, or - for stdin."""
+    context: str = ""
+    """What is known about the recording."""
+    model: str = "opus"
+
+
+@app.command(name="notes")
+def notes(args: NotesArgs) -> None:
+    """Print Claude's notes on a conversation, as analysis.json: title, summary, people, chapters, follow-ups, open threads, mentions, quotes."""
+    from scribe import notes as n
+
+    progress = Progress([])
+    print_json(n.notes(read_input(args.conversation), args.context, args.model, progress))
+    progress.summary()
+
+
+@dataclass
+class SlidesArgs:
+    video: Annotated[Path, tyro.conf.Positional]
+    """The talk's video."""
+    out: Path = Path("slides")
+    """The folder the slides are written to."""
+    name: str = "slide"
+    """What each slide's file name starts with."""
+
+
+@app.command(name="slides")
+def slides(args: SlidesArgs) -> None:
+    """Write a talk's slides as JPEGs into --out; print every time one was shown, as figures.json. `scribe/slides.py --help` says how they are found."""
+    os.execv(str(HERE / "slides.py"), [str(HERE / "slides.py"), str(args.video), "--out", str(args.out), "--name", args.name])
+
+
+@dataclass
+class PageArgs:
+    conversation: Annotated[str, tyro.conf.Positional]
+    """A conversation.json, or - for stdin."""
+    form: Annotated[Literal["transcript", "analysis", "html"], tyro.conf.arg(name="as")] = "transcript"
+    """transcript: the transcript as markdown; analysis: the notes and statistics as markdown; html: the report page."""
+    notes: str = ""
+    """The conversation's notes, as `scribe notes` prints them."""
+    figures: str = ""
+    """Images to show in the transcript, each at the time it was shown: [{"s": seconds, "file": path}], as `scribe slides` prints them."""
+    audio: str = ""
+    """The audio file the page plays, beside the page; without it the page shows no player."""
+    name: str = "transcript"
+    """What the transcript's file is called, without .md, for the notes' link to it."""
+
+
+@app.command(name="page")
+def page(args: PageArgs) -> None:
+    """Print a conversation as markdown or as the report page. Calls no model and no network."""
+    from scribe import page as p
+
+    conv = read_input(args.conversation)
+    an = read_json(Path(args.notes).expanduser()) if args.notes else None
+    figs = read_json(Path(args.figures).expanduser()) if args.figures else []
+    sys.stdout.write(p.page(conv, an, figs, args.form, args.name, args.audio or None))
+
+
+@dataclass
+class MakeArgs:
+    project: Annotated[Path, tyro.conf.Positional]
+    """The project's folder, which holds its project.toml."""
+    again: list[Literal["words", "voices", "clean", "notes", "slides", "page"]] = field(default_factory=list)
+    """Make these steps again, and what is made from them, though nothing they read changed; words pays again."""
+    audio: Path | None = None
+    """A talk's audio, for a project with a url. It can go afterwards: the project remembers its content."""
+    video: Path | None = None
+    """A talk's video, for its slides."""
+    model: str = "opus"
+    """Claude model for naming voices, the notes and the clean-up."""
+
+
+@app.command(name="make")
+def make(args: MakeArgs) -> None:
+    """Make what a project needs: transcript, notes, clean-up, slides and page, running only the steps whose input changed."""
+    from scribe import project
+
+    progress = Progress([])
+    folder = project.make(args.project, args.again, args.audio, args.video, args.model, progress)
     progress.summary()
     print(folder)
 
 
-@dataclass
-class RegenArgs:
-    folder: Annotated[Path, tyro.conf.Positional]
-    """A conversation's folder."""
-    model: str = "opus"
-    """Claude model for the notes."""
-
-
-@app.command(name="regen")
-def regen(args: RegenArgs) -> None:
-    """Write the notes again from conversation.json, then rebuild the transcript, analysis.md and report.html. Transcribes nothing."""
-    folder = open_folder(args.folder)
-    progress = Progress(["writing notes", "rendering"])
-    progress.start("writing notes")
-    an = write_notes(folder, args.model, progress)
-    progress.done(f"{an['title']!r}: {len(an['chapters'])} chapters, {len(an['quotes'])} quotes")
-    progress.start("rendering")
-    render_folder(folder)
-    progress.done(f"{folder.name}.md, analysis.md, report.html")
-    progress.summary()
-    print(folder)
-
-
-@dataclass
-class RenderArgs:
-    folder: Annotated[Path, tyro.conf.Positional]
-    """A conversation's folder."""
-
-
-@app.command(name="render")
-def render(args: RenderArgs) -> None:
-    """Rebuild the transcript, analysis.md and report.html from conversation.json, analysis.json and figures.json, without any network request."""
-    folder = open_folder(args.folder)
-    render_folder(folder)
-    print(folder)
+make.__doc__ = make.__doc__ + "\n\n" + __import__("scribe.project", fromlist=["x"]).__doc__
 
 
 @dataclass
@@ -227,55 +256,47 @@ class RenameArgs:
     folder: Annotated[Path, tyro.conf.Positional]
     """A conversation's folder."""
     pairs: Annotated[list[str], tyro.conf.Positional]
-    """OLD=NEW pairs, e.g. Parzival=Levi "Speaker C=Andres". Two speakers given one name become one speaker."""
+    """OLD=NEW pairs, e.g. "Guest 1=Felix" "Speaker C=alex-ortner". NEW is a name, or the id of someone known by voice.
+    A name alone, "Felix", confirms a name Claude gave, so the voice is kept."""
 
 
 @app.command(name="rename")
 def rename(args: RenameArgs) -> None:
     """Rename speakers in a conversation's folder and rebuild it. Calls no model and no network.
 
-    The spoken words and the quotes stay as said; the speaker labels, the notes' prose and the outputs change."""
+    The spoken words and the quotes stay as said. Two speakers given one name become one, unless
+    both are people known apart by voice. In a project, a renamed or confirmed voice is kept by its
+    fingerprint and recognised in every later make; a name only Claude gave never is."""
+    from scribe.rename import rename as do
+
     folder = open_folder(args.folder)
-    bad = [p for p in args.pairs if not re.fullmatch(r"[^=]+=[^=]+", p)]
+    bad = [p for p in args.pairs if not re.fullmatch(r"[^=]+(=[^=]+)?", p)]
     if bad or not args.pairs:
-        raise Failed(f"expected OLD=NEW pairs, got {bad or 'none'}")
-    relabel(folder, dict(p.split("=", 1) for p in args.pairs))
+        raise Failed(f"expected OLD=NEW pairs or names to confirm, got {bad or 'none'}")
+    for line in do(folder, dict(p.split("=", 1) if "=" in p else (p, p) for p in args.pairs)):
+        print(line, file=sys.stderr)
     print(folder)
 
 
 @dataclass
-class LabelArgs:
-    folder: Annotated[Path, tyro.conf.Positional]
-    """A conversation's folder."""
-    context: str = ""
-    """What is known about the recording, replacing what the folder has on record."""
-    model: str = "opus"
-    """Claude model for labelling the speakers."""
+class PeopleArgs:
+    person: Annotated[str, tyro.conf.Positional] = ""
+    """A person's id; without one, everyone is listed."""
+    name: str = ""
+    """The person's new name, which every page shows from the next make on."""
 
 
-@app.command(name="label")
-def label(args: LabelArgs) -> None:
-    """Have Claude label the speakers again, and rebuild the folder. A label given with `rename` stays.
+@app.command(name="people")
+def people(args: PeopleArgs) -> None:
+    """List the people known by voice, or change one's name. A project lists them by id in people."""
+    from scribe import people as p
 
-    The notes are not written again: the names in them follow the new labels. Transcribes nothing."""
-    folder = open_folder(args.folder)
-    src = load_source(folder)
-    if not src:
-        raise Failed(f"{folder} has no cache/source.json, so nothing says what recording it holds. `scribe run` on its recording makes one.")
-    src.context = args.context or src.context
-    save_source(folder, src)
-    names_path = folder / "cache" / "names.json"
-    yours = {d["voice"]: d for d in read_json(names_path) if d["method"] == "you"} if names_path.exists() else {}
-    before = read_json(folder / "conversation.json")
-    progress = Progress(["naming speakers", "rendering"])
-    progress.start("naming speakers")
-    progress.done(name_speakers(folder, src, args.model, progress))
-    write_json(names_path, [yours.get(d["voice"], d) for d in read_json(names_path)])
-    progress.start("rendering")
-    follow_names(folder, before)
-    progress.done(f"{folder.name}.md, analysis.md, report.html")
-    progress.summary()
-    print(folder)
+    if args.person and args.name:
+        p.rename(args.person, args.name)
+    for x in p.every() if not args.person else [p.known(args.person) or {}]:
+        if not x:
+            raise Failed(f"nobody has the id {args.person}")
+        print(f"{x['id']}\t{x['name']}\t{'fingerprint' if x.get('fingerprint') else 'no fingerprint'}\t{x.get('from', '')}")
 
 
 @dataclass
@@ -294,1713 +315,26 @@ def share(args: ShareArgs) -> None:
     The shared page carries its figures inside it, scaled down, and plays the audio beside it.
     A second share puts the report up again behind the same link, while that share still
     exists. Anyone holding the link can open the page; `share rm` takes it down."""
-    folder = open_folder(args.folder)
-    print(put_online(folder, args.password))
+    from scribe.share import put_online
+
+    print(put_online(open_folder(args.folder), args.password))
 
 
 @app.command(name="usage")
 def usage() -> None:
     """Show the ElevenLabs plan: credits left and the hours of Scribe they buy, the reset date, the next bill,
-    and this billing period's use, by model and by the recordings this machine sent."""
-    plan = account("GET", "/v1/user/subscription")
-    months, billed = PERIODS.get(plan.get("character_refresh_period"), (1, ""))
-    reset = dt.datetime.fromtimestamp(plan["next_character_count_reset_unix"])
-    start = months_before(reset, months)
-    used, limit = plan["character_count"], plan["character_limit"]
-    left = max(limit - used, 0)
-    bill = plan.get("next_invoice") or {}
-    currency = plan["currency"].upper()
-    paint = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+    and this billing period's use, by model and by the requests this machine sent."""
+    from scribe.account import usage as show
 
-    def sgr(code: str, text: str) -> str:
-        return f"\033[{code}m{text}\033[0m" if paint else text
-
-    filled = round(USAGE_BAR * min(used / limit, 1)) if limit else USAGE_BAR
-    lines = [
-        sgr("1", f"{plan['tier'].capitalize()} plan, {plan['status']}"
-            + (f", billed {PERIODS.get(plan.get('billing_period'), (0, ''))[1]}" if plan.get("billing_period") else "")),
-        *([f"{sgr('2', 'next bill')}  {bill['amount_due_cents'] / 100:.2f} {currency} on "
-           f"{dt.datetime.fromtimestamp(bill['next_payment_attempt_unix']):%Y-%m-%d}"]
-          if bill.get("next_payment_attempt_unix") else []),
-        "",
-        f"{sgr('2', 'credits  ')}  {sgr('36', '█' * filled)}{sgr('2', '░' * (USAGE_BAR - filled))}  {used:,} of {limit:,} used",
-        f"           {sgr('1', f'{left:,} left')} until {reset:%Y-%m-%d} ({(reset - dt.datetime.now()).days} days)",
-        f"           about {left / SCRIBE_CREDITS_PER_HOUR:.1f} h of Scribe without keyterms; "
-        + ("past them, ElevenLabs refuses requests" if not plan.get("max_credit_limit_extension")
-           else f"past them, usage-based billing, {plan['current_overage']['amount']} {currency} so far"),
-        "",
-    ]
-    try:
-        models = account_usage(start)
-    except Failed as exc:
-        models = {}
-        lines.append(f"{sgr('1', f'used since {start:%Y-%m-%d}')}: unknown, {exc}")
-    if models:
-        lines.append(sgr("1", f"used since {start:%Y-%m-%d}"))
-        width = max(map(len, models))
-        for model, u in models.items():
-            lines.append(f"  {model:<{width}}  {u['requests']:>3} requests  {hms(u['minutes'] * 60):>8} of audio  "
-                         f"{u['credits']:>6,} credits  {u['usd']:.2f} USD")
-    if sent := sent_since(start):
-        lines += ["", sgr("1", f"sent from this machine since {start:%Y-%m-%d}")]
-        for at, folder, src, req in sent:
-            credits = int(req["headers"].get("character-cost", 0))
-            lines.append(f"  {sgr('2', f'{at:%Y-%m-%d}')}  {hms(src.duration):>8}  {credits:>6,} credits  {folder.name}"
-                         + (", with keyterms" if req.get("keyterms") else ""))
-    print("\n".join(lines))
+    show()
 
 
 def open_folder(folder: Path) -> Path:
     folder = folder.expanduser().resolve()
     if not (folder / "conversation.json").exists():
-        raise Failed(f"{folder} is not a conversation's folder, since it has no conversation.json. `scribe run` makes one.")
+        raise Failed(f"{folder} is not a conversation's folder, since it has no conversation.json. `scribe make` makes one.")
     LOG.move(folder)
     return folder
-
-
-# ---------------------------------------------------------------- the folder
-
-
-class Failed(Exception):
-    """A failure the user can act on; its message says what failed and what to do."""
-
-
-@dataclass
-class Source:
-    """cache/source.json: the recording a folder belongs to, and how its runs were asked for."""
-
-    name: str
-    sha256: str
-    duration: float
-    date: str
-    names: list[str] = field(default_factory=list)
-    keyterms: list[str] = field(default_factory=list)
-    language: str = "auto"
-    me: str = ""
-    url: str = ""
-    context: str = ""
-    titled: bool = False
-    """The folder carries the conversation's title in its name, and keeps it from then on."""
-    placed: bool = False
-    """The folder was placed by --out, and keeps the name it was given."""
-
-
-def load_source(folder: Path) -> Source | None:
-    p = folder / "cache" / "source.json"
-    if not p.exists():
-        return None
-    try:
-        data = read_json(p)
-        data.setdefault("keyterms", data.pop("hotwords", []))  # the field's earlier name
-        return Source(**data)
-    except (ValueError, TypeError) as exc:
-        raise Failed(f"{p} is damaged ({exc}). Fix or delete it; deleting it makes the next run treat the folder as new.")
-
-
-def save_source(folder: Path, src: Source) -> None:
-    write_json(folder / "cache" / "source.json", src.__dict__)
-
-
-def settle_folder(recording: Path, args: RunArgs) -> tuple[Path, Source]:
-    """The conversation's folder and its source record: --out, else the folder an earlier run
-    made for this recording, else a new one under the default place."""
-    with recording.open("rb") as f:
-        digest = hashlib.file_digest(f, "sha256").hexdigest()
-    if args.out:
-        folder = Path(args.out).expanduser().resolve()
-        src = load_source(folder)
-        if src and src.sha256 != digest:
-            raise Failed(f"{folder} belongs to another recording, {src.name}. Pick another --out.")
-    else:
-        folder = next((f for f in known_folders(digest) if f.is_relative_to(base_dir())), None) or find_folder(digest)
-        src = load_source(folder) if folder else None
-    if not src:
-        date = args.date or recording_date(recording)
-        folder = folder or free_name(base_dir(), f"{date}-{slug(recording.stem)}")
-        src = Source(name=recording.name, sha256=digest, duration=duration_of(recording), date=date,
-                     names=args.names, keyterms=args.keyterms, language=args.language, me=args.me, url=args.url, context=args.context, placed=bool(args.out))
-    else:
-        # options given again replace the ones recorded; the defaults leave them as they were
-        src.names, src.keyterms = args.names or src.names, args.keyterms or src.keyterms
-        src.me, src.date, src.url, src.context = args.me or src.me, args.date or src.date, args.url or src.url, args.context or src.context
-        src.language = src.language if args.language == "auto" else args.language
-    folder.mkdir(parents=True, exist_ok=True)
-    save_source(folder, src)
-    return folder, src
-
-
-def find_folder(digest: str) -> Path | None:
-    """The folder under the default place whose source record names this recording."""
-    base = base_dir()
-    for p in sorted(base.glob("*/cache/source.json")) if base.is_dir() else []:
-        if (load_source(p.parent.parent) or Source("", "", 0, "")).sha256 == digest:
-            return p.parent.parent
-    return None
-
-
-def known_folders(digest: str) -> list[Path]:
-    """The folders the index lists for this recording that still hold its source record."""
-    index = read_json(index_path()) if index_path().exists() else {}
-    return [Path(f) for f in index.get(digest, []) if (src := load_source(Path(f))) and src.sha256 == digest]
-
-
-def register(digest: str, folder: Path) -> None:
-    index = read_json(index_path()) if index_path().exists() else {}
-    folders = [str(f) for f in known_folders(digest) if f != folder]
-    index[digest] = [str(folder), *folders]
-    write_json(index_path(), index)
-
-
-def earlier_response(digest: str, given: str, folder: Path) -> Path | None:
-    """A transcription response to use instead of paying for one: the file given, or another folder's."""
-    if given:
-        path = Path(given).expanduser()
-        if not path.is_file():
-            raise Failed(f"no such file: {path}")
-        return path
-    return next((f / "cache" / "scribe.json" for f in known_folders(digest) + [find_folder(digest)]
-                 if f and f != folder and (f / "cache" / "scribe.json").exists()), None)
-
-
-def free_name(parent: Path, name: str, keep: Path | None = None) -> Path:
-    """parent/name, or parent/name-2, -3 ... when the name is taken by another folder."""
-    candidate, n = parent / name, 1
-    while candidate.exists() and candidate != keep:
-        n += 1
-        candidate = parent / f"{name}-{n}"
-    return candidate
-
-
-def title_folder(folder: Path, src: Source, recording: Path) -> Path:
-    """The first run with notes names the folder after the date and the title; later runs keep it.
-    A folder that holds the very recording `run` was given keeps its name, so the recording stays put."""
-    an_path = folder / "analysis.json"
-    if src.placed or src.titled or not an_path.exists() or not read_json(an_path)["title"]:
-        return folder
-    if recording.parent == folder:
-        LOG.write("kept the folder's name: the recording run was given lives inside it")
-        return folder
-    new = free_name(folder.parent, f"{src.date}-{slug(read_json(an_path)['title'])}", keep=folder)
-    src.titled = True
-    save_source(folder, src)
-    if new != folder:
-        folder.rename(new)
-        LOG.move(new)
-        LOG.write(f"folder named after the title: {new.name}")
-    return new
-
-
-def recording_date(audio: Path) -> str:
-    tag = run_cmd(
-        ["ffprobe", "-v", "error", "-show_entries", "format_tags=creation_time", "-of", "csv=p=0", str(audio)],
-        "reading the recording's date",
-    ).strip()
-    if re.match(r"\d{4}-\d{2}-\d{2}", tag):
-        return tag[:10]
-    return dt.date.fromtimestamp(audio.stat().st_mtime).isoformat()
-
-
-def duration_of(audio: Path) -> float:
-    out = run_cmd(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(audio)],
-        f"reading the length of {audio.name}",
-    ).strip()
-    try:
-        return float(out)
-    except ValueError:
-        raise Failed(f"ffprobe gives no length for {audio}. Check that it is an audio file ffmpeg can read.")
-
-
-# ---------------------------------------------------------------- audio and transcription
-
-
-def copy_recording(recording: Path, folder: Path) -> None:
-    """The recording, copied into the folder unchanged; the original is only read."""
-    copy = folder / recording.name
-    if copy.resolve() != recording.resolve() and not copy.exists():
-        part = folder / "cache" / (recording.name + ".part")
-        shutil.copyfile(recording, part)
-        part.replace(copy)
-
-
-class Encoding:
-    """audio.opus, the compressed audio the page plays, encoded in the background while the run goes on."""
-
-    def __init__(self, recording: Path, folder: Path):
-        self.opus = folder / "audio.opus"
-        self.part = folder / "cache" / "audio.opus.part"
-        self.proc = None
-        if not self.opus.exists():
-            try:
-                self.proc = subprocess.Popen(
-                    ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(recording), "-map", "0:a:0", "-vn", "-ac", "1",
-                     "-c:a", "libopus", "-b:a", "24k", "-application", "voip", "-f", "opus", str(self.part)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                )
-            except FileNotFoundError:
-                raise Failed("ffmpeg is not on PATH; scribe needs it to read the recording.")
-            atexit.register(self.stop)
-
-    def stop(self) -> None:
-        """A run that fails before rendering leaves no encoder behind."""
-        if self.proc and self.proc.poll() is None:
-            self.proc.terminate()
-
-    def wait(self) -> None:
-        if not self.proc:
-            return
-        _, err = self.proc.communicate()
-        if self.proc.returncode:
-            raise Failed(f"making audio.opus failed (ffmpeg exited {self.proc.returncode}): {err.strip()[-800:]}")
-        self.part.replace(self.opus)
-        self.proc = None
-
-
-class Counting(io.FileIO):
-    """A file that reports how many bytes have been read from it."""
-
-    sent = 0
-
-    def read(self, size: int = -1) -> bytes:
-        chunk = super().read(size)
-        self.sent += len(chunk)
-        return chunk
-
-
-def transcribe(recording: Path, folder: Path, src: Source, progress: "Progress") -> None:
-    """One ElevenLabs Scribe v2 request; the raw response goes to cache/scribe.json."""
-    key = api_key()
-    flac = folder / "cache" / "audio.flac"
-    run_cmd(
-        ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(recording), "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000",
-         "-sample_fmt", "s16", "-c:a", "flac", str(flac)],
-        "making the audio to upload",
-    )
-    terms = [t for t in src.keyterms if t]
-    data = {"model_id": "scribe_v2", "diarize": "true", "timestamps_granularity": "word", "tag_audio_events": "true"}
-    if src.language != "auto":
-        data["language_code"] = src.language
-    fields = {**data, **({"keyterms": terms} if terms else {})}  # httpx repeats a field given a list
-    total = flac.stat().st_size
-    LOG.write(f"request: POST {SCRIBE_URL}, {total} bytes, fields {json.dumps(fields)}")
-    started = time.monotonic()
-    upload: dict = {}
-
-    def send() -> httpx.Response:
-        with Counting(flac) as f, httpx.Client(timeout=httpx.Timeout(60, read=3 * 3600, write=600)) as c:
-            upload["file"] = f
-            return c.post(SCRIBE_URL, headers={"xi-api-key": key}, data=fields, files={"file": (flac.name, f, "audio/flac")})
-
-    def tick() -> None:
-        sent = getattr(upload.get("file"), "sent", 0)
-        if sent < total:
-            progress.update(f"uploading {sent / 1e6:.1f} of {total / 1e6:.1f} MB, {hms(time.monotonic() - started)}")
-        else:
-            upload.setdefault("done", time.monotonic())
-            progress.update(f"uploaded {total / 1e6:.1f} MB, waiting for the transcription {hms(time.monotonic() - upload['done'])}")
-
-    try:
-        r = in_background(send, tick)
-    except httpx.HTTPError as exc:
-        raise Failed(f"the request to ElevenLabs failed ({exc!r}). Check the network and run again; nothing was cached or charged.")
-    headers = {k: v for k, v in r.headers.items()
-               if k in ("x-trace-id", "request-id", "character-cost", "fiat-cost-before-overages", "fiat-currency")}
-    LOG.write(f"response: {r.status_code} after {time.monotonic() - started:.1f} s, headers {json.dumps(headers)}")
-    if r.status_code == 401 and "quota_exceeded" in r.text:
-        raise Failed(f"ElevenLabs refused the request for lack of credits: {r.text[:400]}. "
-                     "Nothing was cached or charged. The plan's credits and their reset date: https://elevenlabs.io/app/subscription")
-    if r.status_code == 401:
-        raise Failed(f"ElevenLabs rejected the key (401): {r.text[:300]}. Check the key in `with-secrets elevenlabs`.")
-    if r.status_code != 200:
-        raise Failed(f"ElevenLabs answered {r.status_code}: {r.text[:800]}. Nothing was cached; the answer above says "
-                     "what to change, and https://status.elevenlabs.io whether the service is down.")
-    body = r.json()
-    write_json(folder / "cache" / "scribe.json", body)
-    write_json(folder / "cache" / "scribe-request.json", {
-        "transcription_id": body.get("transcription_id"), "bytes": total, "seconds": round(time.monotonic() - started, 1),
-        "keyterms": terms, "headers": headers,
-    })
-    LOG.write(f"transcription {body.get('transcription_id')}, request {headers.get('x-trace-id') or headers.get('request-id')}")
-    flac.unlink()
-    if "fiat-cost-before-overages" in headers:
-        progress.paid(float(headers["fiat-cost-before-overages"]),
-                      f"{int(headers.get('character-cost', 0)):,} credits, as ElevenLabs reports it")
-    else:
-        progress.paid(None, "unknown, ElevenLabs reported no cost for this request")
-
-
-# ---------------------------------------------------------------- the account
-
-
-SCRIBE_CREDITS_PER_HOUR = 1100
-"""What a Scribe v2 request without keyterms has cost: 1,203 credits for 3,936 s of audio on the Starter plan."""
-USAGE_BAR = 30
-"""Cells in `usage`'s credits bar."""
-PERIODS = {"monthly_period": (1, "monthly"), "3_month_period": (3, "quarterly"),
-           "6_month_period": (6, "half-yearly"), "annual_period": (12, "yearly")}
-"""ElevenLabs' billing and refresh periods: their length in months, and how a bill for them reads."""
-
-
-def api_key() -> str:
-    key = os.environ.get("ELEVENLABS_API_KEY")
-    if not key:
-        raise Failed("ELEVENLABS_API_KEY is not set. Run scribe as `with-secrets elevenlabs scribe ...`.")
-    return key
-
-
-def account(method: str, path: str, **kwargs) -> dict:
-    """One request to the ElevenLabs API about the account; its JSON answer."""
-    try:
-        r = httpx.request(method, API + path, headers={"xi-api-key": api_key()}, timeout=60, **kwargs)
-    except httpx.HTTPError as exc:
-        raise Failed(f"the request to ElevenLabs failed ({exc!r}). Check the network and run again.")
-    if r.status_code != 200:
-        raise Failed(f"ElevenLabs answered {r.status_code} to {method} {path}: {r.text[:400]}")
-    return r.json()
-
-
-def account_usage(start: dt.datetime) -> dict[str, dict]:
-    """The account's use since start, by model name: requests, minutes of audio, credits and USD.
-
-    The endpoint is the one ElevenLabs names as the successor of /v1/usage/character-stats; its
-    reference page is missing, so the request's shape is what its validation errors asked for."""
-    now = dt.datetime.now()
-    span = int((now - start).total_seconds())
-    body = account("POST", "/v1/workspace/analytics/query/usage-by-product-over-time", json={
-        "start_time": int(start.timestamp() * 1000), "end_time": int(now.timestamp() * 1000),
-        "interval_seconds": span, "group_by": ["model"],
-    })
-    models: dict[str, dict] = {}
-    for row in (dict(zip(body["columns"], row)) for row in body["rows"]):
-        if row["usage_count"]:
-            u = models.setdefault(row.get("model_name") or row["model"], {"requests": 0, "minutes": 0.0, "credits": 0, "usd": 0.0})
-            u["requests"] += row["usage_count"]
-            u["minutes"] += row["total_minutes"]
-            u["credits"] += row["total_usage"]
-            u["usd"] += row["total_cost"]
-    return models
-
-
-def months_before(t: dt.datetime, n: int) -> dt.datetime:
-    """The same day n months earlier, or that month's last day where it is shorter."""
-    y, m = divmod(t.year * 12 + t.month - 1 - n, 12)
-    return t.replace(year=y, month=m + 1, day=min(t.day, calendar.monthrange(y, m + 1)[1]))
-
-
-def sent_since(start: dt.datetime) -> list[tuple[dt.datetime, Path, Source, dict]]:
-    """The transcription requests this machine's recordings made since start, oldest first: when,
-    the folder that holds the request's record, its source record and the request record."""
-    index = read_json(index_path()) if index_path().exists() else {}
-    sent = []
-    for folders in index.values():
-        for folder in map(Path, folders):
-            req = folder / "cache" / "scribe-request.json"
-            if req.exists() and (src := load_source(folder)):
-                if (at := dt.datetime.fromtimestamp(req.stat().st_mtime)) >= start:
-                    sent.append((at, folder, src, read_json(req)))
-                break
-    return sorted(sent, key=lambda s: s[0])
-
-
-# ---------------------------------------------------------------- conversation.json
-
-
-def words_of(response: dict) -> list[dict]:
-    """Words in the order spoken, each with its voice, times and a leading space where one was heard.
-    A word's index in this list is its identity: turn ids name the turn's first word."""
-    words, gap = [], ""
-    for x in response["words"]:
-        if x["type"] == "spacing":
-            gap = " "
-            continue
-        words.append({
-            "w": (gap if words else "") + x["text"],
-            "s": round(x["start"], 3),
-            "e": round(x["end"], 3),
-            "voice": x.get("speaker_id") or "unknown",
-            **({"event": True} if x["type"] == "audio_event" else {}),
-        })
-        gap = ""
-    return words
-
-
-def stretches(words: list[dict], by: str = "spk", max_gap: float = 1.0) -> list[dict]:
-    """Stretches of speech: runs of words with the same `by` label, less than max_gap apart.
-    Tagged sounds such as laughter are left out."""
-    out: list[dict] = []
-    for i, w in enumerate(words):
-        if w.get("event"):
-            continue
-        if out and out[-1]["who"] == w[by] and w["s"] - out[-1]["e"] <= max_gap:
-            out[-1]["e"] = max(out[-1]["e"], w["e"])
-            out[-1]["words"].append(i)
-        else:
-            out.append({"s": w["s"], "e": w["e"], "who": w[by], "words": [i]})
-    return out
-
-
-def talking_time(runs: list[dict]) -> dict[str, float]:
-    total: dict[str, float] = {}
-    for st in runs:
-        total[st["who"]] = total.get(st["who"], 0.0) + st["e"] - st["s"]
-    return total
-
-
-STRAY_LONGEST = 5.0
-"""Seconds: a stretch at most this long can be a stray."""
-STRAY_WINDOW = 90.0
-"""Seconds either side in which the stray's speaker says nothing else."""
-STRAY_TALKER = 120.0
-"""Seconds: only a speaker who talks longer than this in all can have strays."""
-
-
-def fix_strays(words: list[dict], keep: set[int] = frozenset()) -> int:
-    """A stretch no longer than STRAY_LONGEST from a speaker who says nothing else within
-    STRAY_WINDOW either side, but talks more than STRAY_TALKER in all, goes to the nearest other
-    speaker, and so do its words. Someone who only ever speaks briefly, a waiter say, keeps their
-    own label. A stretch holding a word in keep stays where it is. Returns the number of words moved."""
-    runs = stretches(words)
-    total = talking_time(runs)
-    moved = 0
-    for i, st in enumerate(runs):
-        who, s, e = st["who"], st["s"], st["e"]
-        if e - s > STRAY_LONGEST or total[who] <= STRAY_TALKER or keep.intersection(st["words"]):
-            continue
-        if any(o["who"] == who and o["e"] > s - STRAY_WINDOW and o["s"] < e + STRAY_WINDOW for j, o in enumerate(runs) if j != i):
-            continue
-        others = [o for o in runs if o["who"] != who]
-        if not others:
-            continue
-        to = min(others, key=lambda o: max(0.0, o["s"] - e, s - o["e"]))["who"]
-        for k in st["words"]:
-            words[k]["spk"] = to
-            moved += 1
-        for w in words:  # the sounds inside the stretch go with it
-            if w.get("event") and w["spk"] == who and s <= w["s"] <= e:
-                w["spk"] = to
-        st["who"] = to
-    return moved
-
-
-TURN_LONGEST = 45.0
-"""Seconds: a turn this long ends at its next sentence end, so that the notes can cite, and a
-chapter start, inside a monologue such as a talk."""
-SENTENCE_END = re.compile(r"[.?!][\"')\]]*$")
-
-
-def build_turns(words: list[dict]) -> list[dict]:
-    turns: list[dict] = []
-    for i, w in enumerate(words):
-        long = turns and w["s"] - turns[-1]["s"] >= TURN_LONGEST and SENTENCE_END.search(words[i - 1]["w"])
-        if turns and turns[-1]["spk"] == w["spk"] and not long:
-            turns[-1]["e"] = max(turns[-1]["e"], w["e"])
-            turns[-1]["w1"] = i + 1
-        else:
-            turns.append({"id": f"t{i}", "spk": w["spk"], "s": w["s"], "e": w["e"], "w0": i, "w1": i + 1})
-    for t in turns:
-        t["text"] = "".join(w["w"] for w in words[t["w0"] : t["w1"]]).strip()
-    return turns
-
-
-NOT_A_PERSON = "Not a person"
-"""The label of a voice that is no person and has no description of its own; such voices stay apart."""
-
-
-def speakers_of(words: list[dict], names: dict[str, dict]) -> tuple[list[dict], dict[str, str]]:
-    """The people and other sources in the recording, and each voice's speaker id.
-
-    A speaker's id is its first voice's label, so it survives renames. Voices given one label
-    become one speaker. Unlabelled people are Speaker A, B, ... by their voices' talking time, and a
-    voice keeps its letter once cache/names.json records it."""
-    air = talking_time(stretches(words, by="voice"))
-    voices = sorted({w["voice"] for w in words}, key=lambda v: -air.get(v, 0.0))
-    by_name: dict[str, dict] = {}
-    speakers: list[dict] = []
-    voice_to: dict[str, str] = {}
-    for v in voices:
-        d = names.get(v, {"kind": "person", "name": ""})
-        name = d["name"] or ("" if d["kind"] == "person" else NOT_A_PERSON)
-        if name and name != NOT_A_PERSON and name in by_name:
-            sp = by_name[name]
-        else:
-            sp = {"id": v, "name": name, "kind": d["kind"], "voices": []}
-            speakers.append(sp)
-            if name:
-                by_name[name] = sp
-        sp["voices"].append(v)
-        voice_to[v] = sp["id"]
-    taken = {sp["name"] for sp in speakers}
-    letters = (f"Speaker {chr(65 + n)}" for n in range(26 * 26))
-    for sp in speakers:
-        if not sp["name"]:
-            sp["name"] = next(x for x in letters if x not in taken)
-    return speakers, voice_to
-
-
-def said_by(words: list[dict], moves: list[dict], voices: dict[str, str]) -> dict[int, str]:
-    """The voice that really said each word of a turn Claude moved, by the word's index. A move names
-    a turn as Claude read it, with the transcription model's voices, so the turns are built from those."""
-    for w in words:
-        w["spk"] = w["voice"]
-    turns = {t["id"]: t for t in build_turns(words)}
-    return {i: m["voice"] for m in moves if m["turn"] in turns and m["voice"] in voices
-            for i in range(turns[m["turn"]]["w0"], turns[m["turn"]]["w1"])}
-
-
-def build_conversation(folder: Path) -> dict:
-    """conversation.json, rebuilt from the cached response, which is never changed, and the speaker decisions."""
-    src = load_source(folder)
-    response = read_json(folder / "cache" / "scribe.json")
-    names_path = folder / "cache" / "names.json"
-    names = {d["voice"]: d for d in read_json(names_path)} if names_path.exists() else {}
-    words = words_of(response)
-    speakers, voice_to = speakers_of(words, names)
-    moves_path = folder / "cache" / "moves.json"
-    said = said_by(words, read_json(moves_path), voice_to) if moves_path.exists() else {}
-    for i, w in enumerate(words):
-        w["spk"] = voice_to[said.get(i, w["voice"])]
-    LOG.write(f"{len(said)} words moved to the voice Claude found said them")
-    moved = fix_strays(words, set(said))
-    LOG.write(f"{moved} words moved off a speaker silent for {STRAY_WINDOW:.0f} s either side")
-    heard = {w["spk"] for w in words}
-    speakers = [sp for sp in speakers if sp["id"] in heard]
-    # talking time orders the people again: strays and merged voices changed it
-    air = talking_time(stretches(words))
-    speakers.sort(key=lambda sp: (sp["kind"] != "person", -air.get(sp["id"], 0.0)))
-    return {
-        "meta": {
-            "source": src.name,
-            "sha256": src.sha256,
-            "date": src.date,
-            "duration": round(src.duration, 2),
-            "language": response.get("language_code"),
-            "me": src.me,
-            **({"url": src.url} if src.url else {}),
-            "transcription": MODEL,
-            "built": dt.datetime.now().isoformat(timespec="seconds"),
-        },
-        "speakers": speakers,
-        "words": words,
-        "turns": build_turns(words),
-    }
-
-
-def people(conv: dict) -> list[dict]:
-    return [sp for sp in conv["speakers"] if sp["kind"] == "person"]
-
-
-def relabel(folder: Path, to: dict[str, str]) -> None:
-    """Rename speakers: the decisions in cache/names.json change, conversation.json is rebuilt from
-    them, and the notes follow every speaker whose name changed, the renamed ones and any unnamed
-    speaker whose letter moved."""
-    before = read_json(folder / "conversation.json")
-    known = {sp["name"] for sp in before["speakers"]}
-    missing = [old for old in to if old not in known]
-    if missing:
-        raise Failed(f"no speaker called {', '.join(missing)} in {folder.name}. The speakers are {', '.join(sorted(known))}.")
-    names_path = folder / "cache" / "names.json"
-    decisions = {d["voice"]: d for d in read_json(names_path)} if names_path.exists() else {}
-    for sp in before["speakers"]:
-        if sp["name"] in to:
-            for v in sp["voices"]:
-                decisions.setdefault(v, {"voice": v, "confidence": "", "evidence": []})
-                decisions[v].update(name=to[sp["name"]], kind="person" if sp["name"] == NOT_A_PERSON else sp["kind"], method="you")
-    # every voice with a letter keeps it from now on
-    for sp in before["speakers"]:
-        for v in sp["voices"]:
-            decisions.setdefault(v, {"voice": v, "name": sp["name"], "kind": sp["kind"], "method": "letter",
-                                     "confidence": "", "evidence": []})
-    write_json(names_path, list(decisions.values()))
-    follow_names(folder, before)
-
-
-def follow_names(folder: Path, before: dict) -> None:
-    """conversation.json rebuilt from the speaker decisions; the notes follow every speaker whose
-    name changed since `before`, and the folder is rendered."""
-    after = build_conversation(folder)
-    write_json(folder / "conversation.json", after)
-    old_name = {v: sp["name"] for sp in before["speakers"] for v in sp["voices"]}
-    new_name = {v: sp["name"] for sp in after["speakers"] for v in sp["voices"]}
-    changed = {old_name[v]: new_name[v] for v in old_name if old_name[v] != new_name.get(v, old_name[v])}
-    an_path = folder / "analysis.json"
-    if an_path.exists():
-        write_json(an_path, fit_notes(rename_in_notes(read_json(an_path), with_surnames(changed)), after))
-    render_folder(folder)
-    LOG.write("renamed " + ", ".join(f"{o} to {n}" for o, n in changed.items()))
-
-
-def with_surnames(to: dict[str, str]) -> dict[str, str]:
-    """The renames, and for a person whose first name stayed, their surname alone: notes say both."""
-    surnames = {}
-    for old, new in to.items():
-        o, n = old.split(), new.split()
-        if len(o) == len(n) > 1 and o[:-1] == n[:-1]:
-            surnames[o[-1]] = n[-1]
-    return {**surnames, **to}
-
-
-# ---------------------------------------------------------------- Claude
-
-
-def claude(system: str, prompt: str, schema: dict, model: str, progress: "Progress", what: str) -> dict:
-    """One bare `claude -p` call (mx's `model-runs run --bare`) returning structured output."""
-    cmd = [
-        "model-runs", "run", "--site", "scribe", "--json", "--bare", "--",
-        "claude", "-p", "--model", model, "--json-schema", json.dumps(schema), "--system-prompt", system,
-    ]
-    LOG.write(f"claude: {what}, model {model}, prompt {len(prompt)} characters")
-    started = time.monotonic()
-    try:
-        r = in_background(lambda: subprocess.run(cmd, input=prompt, capture_output=True, text=True),
-                          lambda: progress.update(f"{what}, {hms(time.monotonic() - started)}"))
-    except FileNotFoundError:
-        raise Failed("`model-runs` is not on PATH. Claude Code names the speakers and writes the notes through it; put the mx plugin's bin/ on PATH.")
-    again = "The transcription stays cached, so running again costs only the Claude calls; scribe.log has the details."
-    if r.returncode:
-        raise Failed(f"claude -p ({what}) exited {r.returncode}: {(r.stderr or r.stdout).strip()[-1500:]}. {again}")
-    try:
-        res = json.loads(r.stdout)
-    except ValueError:
-        raise Failed(f"claude -p ({what}) answered with something other than JSON: {r.stdout[-800:]}. {again}")
-    if res.get("is_error") or "structured_output" not in res:
-        raise Failed(f"claude -p ({what}) returned no structured output: {json.dumps(res)[:1500]}. {again}")
-    LOG.write(f"claude: {what} done in {time.monotonic() - started:.1f} s, session {res.get('session_id', '?')}")
-    progress.used(res)
-    return res["structured_output"]
-
-
-def transcript_lines(turns: list[dict], label: Callable[[dict], str]) -> str:
-    """The transcript as Claude reads it: "<turn id> [<time>] <speaker>: <text>" per turn."""
-    return "\n".join(f"{t['id']} [{hms(t['s'])}] {label(t)}: {t['text']}" for t in turns)
-
-
-# ---------------------------------------------------------------- speaker names
-
-NAMES_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "voices": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "voice": {"type": "string"},
-                    "kind": {"type": "string", "enum": ["person", "not-a-person"]},
-                    "name": {"type": "string", "description": "The label a reader sees: a name, a role, or what the voice is"},
-                    "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
-                    "evidence": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {"turn": {"type": "string"}, "why": {"type": "string"}},
-                            "required": ["turn", "why"],
-                        },
-                    },
-                },
-                "required": ["voice", "kind", "name", "confidence", "evidence"],
-            },
-        },
-        "moves": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "turn": {"type": "string"},
-                    "voice": {"type": "string", "description": "The voice that really said this turn"},
-                    "why": {"type": "string"},
-                },
-                "required": ["turn", "voice", "why"],
-            },
-        },
-    },
-    "required": ["voices", "moves"],
-}
-
-NAMES_SYSTEM = """You label the speakers in an automatic transcript of a recording. The
-transcription model told the voices apart and labelled each turn with a voice label such as
-speaker_0. Your labels are used as they are, and can be corrected later.
-
-Work out who each voice is from what is said: self-introductions, being addressed by name (the
-person addressed usually speaks next), others talking about them, what they say about themselves.
-The transcription may misspell names; take the spelling from what is known about the recording or
-from the list of expected people when one of them is meant.
-
-For a person, name is who they are when the recording or what is known about it establishes that;
-otherwise their role, such as "Host", "Moderator" or "Audience member 1", numbering the people of
-one role in the order they first speak. Never invent a name: an unknown person keeps a role, with
-low confidence.
-
-The transcription model sometimes splits one person into two voices, and sometimes makes a voice of
-a few words out of the end of someone's sentence. Give voices that are one person the exact same
-name, and they are shown as one speaker.
-
-Kind "not-a-person" is a voice that is no single person: audience laughter or applause, a video or
-ad playing aloud, fragments of crosstalk. Its name says in a few words what it is, such as "Audience
-laughter", "Video clip" or "Crosstalk", and voices of the same sort get the same name.
-
-Cite the turn ids your answer rests on, and say why.
-
-moves lists single turns the transcription model gave to the wrong voice, while that voice is
-otherwise right: the turn id, and the voice that really said it. List one only when what is said
-makes it plain. Most recordings have none."""
-
-
-def name_speakers(folder: Path, src: Source, model: str, progress: "Progress") -> str:
-    """cache/names.json: per voice, its label, whether it is a person, and how sure Claude is.
-    cache/moves.json: the turns Claude gave to another voice. `scribe rename` corrects a label."""
-    words = words_of(read_json(folder / "cache" / "scribe.json"))
-    for w in words:
-        w["spk"] = w["voice"]
-    turns = build_turns(words)
-    runs = stretches(words, by="voice")
-    talk = talking_time(runs)
-    counts = {v: sum(len(st["words"]) for st in runs if st["who"] == v) for v in talk}
-    voices = sorted({w["voice"] for w in words}, key=lambda v: -talk.get(v, 0.0))  # a voice can be tagged sounds alone
-    info = "\n".join(f"- {v}: {talk.get(v, 0.0) / 60:.1f} min of speech, {counts.get(v, 0)} words" for v in voices)
-    prompt = (
-        known_about(src)
-        + (f"People expected in this conversation (may be incomplete): {', '.join(src.names)}\n\n" if src.names else "")
-        + f"Voices:\n{info}\n\nTranscript:\n{transcript_lines(turns, lambda t: t['spk'])}"
-    )
-    answer = claude(NAMES_SYSTEM, prompt, NAMES_SCHEMA, model, progress, "naming the voices")
-    proposals = {p["voice"]: p for p in answer["voices"]}
-    decisions = []
-    for v in voices:
-        p = proposals.get(v, {"kind": "person", "name": "", "confidence": "low", "evidence": []})
-        decisions.append({
-            "voice": v, "name": p["name"], "kind": p["kind"], "method": "claude",
-            "confidence": p["confidence"], "evidence": p["evidence"], "sec": round(talk.get(v, 0.0), 1), "words": counts.get(v, 0),
-        })
-    write_json(folder / "cache" / "moves.json", answer["moves"])
-    write_json(folder / "cache" / "names.json", decisions)  # written last: its existence means the naming is done
-    voices_of: dict[str, int] = {}
-    for d in decisions:
-        label = d["name"] or (NOT_A_PERSON.lower() if d["kind"] != "person" else "no name")
-        voices_of[label] = voices_of.get(label, 0) + 1
-    named = ", ".join(f"{n} ({k} voices)" if k > 1 else n for n, k in voices_of.items())
-    unsure = sum(d["confidence"] != "high" for d in decisions)
-    return named + (f"; {len(answer['moves'])} turns moved" if answer["moves"] else "") + (
-        f"; {unsure} below high confidence, which `scribe rename` fixes" if unsure else "")
-
-
-def known_about(src: Source) -> str:
-    """The context the recording came with, as the opening of a prompt to Claude."""
-    return f"What is known about this recording:\n{src.context}\n\n" if src.context else ""
-
-
-# ---------------------------------------------------------------- notes
-
-REFS = {"type": "array", "items": {"type": "string"}, "description": "turn ids, e.g. t12"}
-ITEMS = {"type": "array", "items": {"type": "object", "properties": {"text": {"type": "string"}, "turns": REFS}, "required": ["text", "turns"]}}
-ANALYSIS_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "title": {"type": "string"},
-        "summary": {"type": "string"},
-        "people": {
-            "type": "array",
-            "items": {"type": "object", "properties": {"speaker": {"type": "string"}, "sketch": {"type": "string"}}, "required": ["speaker", "sketch"]},
-        },
-        "chapters": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {"title": {"type": "string"}, "start_turn": {"type": "string"}, "summary": {"type": "string"}},
-                "required": ["title", "start_turn", "summary"],
-            },
-        },
-        "follow_ups": ITEMS,
-        "open_threads": ITEMS,
-        "mentions": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string"},
-                    "kind": {"type": "string", "enum": ["person", "work", "tool", "organisation", "place", "date", "other"]},
-                    "note": {"type": "string"},
-                    "turns": REFS,
-                },
-                "required": ["name", "kind", "note", "turns"],
-            },
-        },
-        "quotes": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {"turn": {"type": "string"}, "text": {"type": "string"}, "note": {"type": "string"}},
-                "required": ["turn", "text", "note"],
-            },
-        },
-    },
-    "required": ["title", "summary", "people", "chapters", "follow_ups", "open_threads", "mentions", "quotes"],
-}
-
-PROSE = ["title", "summary", "people[].sketch", "chapters[].title", "chapters[].summary", "follow_ups[].text",
-         "open_threads[].text", "mentions[].note", "quotes[].note"]
-"""The fields of the notes that are prose. quotes[].text is a quote, not prose."""
-TITLES = {"title", "chapters[].title"}
-"""Prose fields shown without references, so they carry none."""
-
-NOTES_SYSTEM = """You write the notes for a recorded conversation, from its automatic transcript.
-The notes are read later, a day or a year after, by {reader} and by agents looking for context.
-They must let a reader find what was discussed, who argued what, what was agreed or left open,
-and what was promised, without reading the transcript.
-
-The transcript: one turn per line, "<turn id> [<time>] <speaker>: <text>". Turn ids are t and a
-number; the numbers are not consecutive. The transcript comes from speech recognition, so names
-and jargon may be misspelled and crosstalk garbled; write the correct spelling where context makes
-it clear. Speaker labels are usually right, but a short turn inside someone else's speech can be
-misattributed; weigh content over labels there. Sounds such as [laughs] are tagged in brackets.
-
-Write the notes in English, whatever language is spoken. Quotes stay in the language spoken.
-
-Every claim about who said or did what cites the turns it rests on, inline, as [t12] or [t12, t40].
-A turn id appears nowhere else in the prose: never write "at t12" or "t12-t40", and never in a
-title; the citation in brackets is the only form. Use the speakers' names exactly as the transcript
-labels them. Write no statistics: no counts of words, turns or minutes of speech. Those are
-measured elsewhere.
-
-- title: what the conversation was about, a few words, no clickbait.
-- summary: one paragraph of three to six sentences, under 130 words: what the conversation was about
-  and where it ended up. Cite the one or two turns that best support each sentence, not every turn.
-- people: one entry per speaker, two to four sentences: their role in this conversation and the
-  positions they took; a character sketch is welcome when the transcript supports it. Cite sparingly.
-- chapters: consecutive topic segments covering the whole conversation in order, each starting at
-  the turn where the topic begins. A chapter is usually 3 to 10 minutes. Summary: two to four
-  sentences, with citations.
-- follow_ups: commitments, invitations, plans, dates, things someone will send or do.
-- open_threads: questions argued and not settled, disagreements left standing.
-- mentions: people, works, tools, organisations, places and dates referred to, spelled correctly,
-  with a note on why each came up.
-- quotes: 5 to 12 short verbatim excerpts worth keeping. "text" is copied exactly, character for
-  character, from the one turn it comes from; "note" says why it matters.
-Write plainly: short sentences, concrete facts, no filler, no superlatives, straight quotes, no em dashes."""
-
-EDIT_SYSTEM = f"""You are the copy editor for conversation notes stored as JSON. Return the same JSON
-with every prose field edited: {", ".join(PROSE)}.
-
-Two jobs:
-1. Check every attribution against the cited turns, which you are given with their speakers. Where a
-   sentence says a person said, asked, claimed or did something that the cited turns do not show that
-   person doing, rewrite it to match the turns or remove it. Keep the [t12] citations. A turn id
-   written anywhere but in a bracketed citation becomes a citation or goes; titles carry none.
-2. Edit the prose to the writing standard below: cut what the reader would not miss, plain words,
-   active voice, no em dashes, straight quotes. The notes stay in English, and they carry no
-   statistics of their own: no counts of words, turns or minutes.
-
-Never change quotes[].text, any turn id, start_turn, speaker, name or kind. Keep every item unless
-its only content was a wrong attribution.
-
-The writing standard:
-
-"""
-
-CITATION = re.compile(r"\[(t\d+(?:\s*,\s*t\d+)*)\]")
-IDS_IN_BRACKETS = re.compile(r"\[\s*t\d+(?:\s*(?:,|;|-|–|to|and)\s*t\d+)*\s*\]")
-BARE_ID = re.compile(r"\bt(\d+)(?:\s*(?:-|–|to)\s*t(\d+))?\b")
-
-
-def write_notes(folder: Path, model: str, progress: "Progress") -> dict:
-    """Two Claude calls, the draft and the edit, then the checks code enforces in fit_notes."""
-    conv = read_json(folder / "conversation.json")
-    me = conv["meta"]["me"]
-    reader = f"{me}, one of the speakers," if me else "the person who recorded it"
-    names = {sp["id"]: sp["name"] for sp in conv["speakers"]}
-    draft = claude(NOTES_SYSTEM.replace("{reader}", reader),
-                   known_about(load_source(folder) or Source("", "", 0, "")) + transcript_lines(conv["turns"], lambda t: names[t["spk"]]),
-                   ANALYSIS_SCHEMA, model, progress, "drafting the notes")
-    write_json(folder / "cache" / "notes-draft.json", draft)
-    by_id = {t["id"]: t for t in conv["turns"]}
-    cited = sorted({i for i in re.findall(r"\bt\d+\b", json.dumps(draft)) if i in by_id}, key=lambda i: int(i[1:]))
-    edited = claude(EDIT_SYSTEM + style_guide(progress),
-                    f"Notes:\n{json.dumps(draft, ensure_ascii=False, indent=1)}\n\n"
-                    f"Cited turns:\n{transcript_lines([by_id[i] for i in cited], lambda t: names[t['spk']])}",
-                    ANALYSIS_SCHEMA, model, progress, "editing the notes")
-    # the model claude -p resolved the alias to, as its two results report it
-    ids = sorted({u.get("canonicalModel", m) for r in progress.calls[-2:] for m, u in r.get("modelUsage", {}).items()})
-    analysis = {**fit_notes(edited, conv), "generated": {
-        "model": model, **({"model_id": ", ".join(ids)} if ids else {}), "at": dt.datetime.now().isoformat(timespec="seconds")}}
-    write_json(folder / "analysis.json", analysis)
-    return analysis
-
-
-def style_guide(progress: "Progress") -> str:
-    """The writing-for-humans skill's SKILL.md and CATALOGUE.md, from its newest installed version."""
-    roots = sorted(
-        Path.home().glob(".claude/plugins/cache/*/mx/*/skills/writing-for-humans"),
-        key=lambda p: [int(x) if x.isdigit() else 0 for x in p.parent.parent.name.split(".")],
-    )
-    if not roots:
-        progress.say("note: the writing-for-humans skill is not installed here, so the edit pass runs without its catalogue")
-        LOG.write("writing-for-humans skill not found; the edit pass ran without it")
-        return "(not available on this machine; edit to the two jobs above)"
-    LOG.write(f"style guide: {roots[-1]}")
-    return "\n\n".join((roots[-1] / f).read_text() for f in ("SKILL.md", "CATALOGUE.md") if (roots[-1] / f).exists())
-
-
-def prose_fields(an: dict):
-    """(container, key, path) for every prose field of the notes, as PROSE lists them."""
-    for path in PROSE:
-        if "[]." in path:
-            group, key = path.split("[].")
-            for item in an[group]:
-                yield item, key, path
-        else:
-            yield an, path, path
-
-
-def fit_notes(an: dict, conv: dict) -> dict:
-    """The notes fitted to the conversation's current turns, every fix logged:
-    - an id whose turn no longer starts there, after speakers merged, points at the turn now holding its word
-    - a quote is a verbatim substring of its turn: repaired to the turn's own words when nearly identical, else dropped
-    - a citation to a missing turn is removed, never shown
-    - a bare turn id in prose becomes a citation, and titles carry none
-    Runs after every notes call and before every render, so the outputs always fit."""
-    by_id = {t["id"]: t for t in conv["turns"]}
-
-    def fit(tid: str) -> str:
-        if tid in by_id or not re.fullmatch(r"t\d+", tid):
-            return tid
-        k = int(tid[1:])
-        return next((t["id"] for t in conv["turns"] if t["w0"] <= k < t["w1"]), tid)
-
-    def cite(ids: list[str], where: str) -> str:
-        ids = list(dict.fromkeys(fit(x) for x in ids))
-        gone = [x for x in ids if x not in by_id]
-        if gone:
-            LOG.write(f"notes: dropped citation of missing {', '.join(gone)} in {where}")
-        kept = [x for x in ids if x in by_id]
-        return f"[{', '.join(kept)}]" if kept else ""
-
-    def prose(text: str, where: str, title: bool) -> str:
-        parts = re.split(r"(\[[^\]]*\])", text)
-        for k, part in enumerate(parts):
-            if IDS_IN_BRACKETS.fullmatch(part):
-                parts[k] = "" if title else cite(re.findall(r"t\d+", part), where)
-            elif BARE_ID.search(part):
-                LOG.write(f"notes: turn id outside a citation in {where}: {BARE_ID.search(part).group()}")
-                parts[k] = BARE_ID.sub(lambda m: "" if title else cite([f"t{g}" for g in m.groups() if g], where), part)
-        out = re.sub(r"\s+([.,;:)])", r"\1", "".join(parts))
-        return re.sub(r"\s{2,}", " ", out).strip()
-
-    an = json.loads(json.dumps(an))
-    for q in an["quotes"]:
-        q["turn"] = fit(q["turn"])
-    quotes = []
-    for q in an["quotes"]:
-        t = by_id.get(q["turn"])
-        fixed = repair_quote(q["text"], t["text"]) if t else None
-        if fixed is None:
-            LOG.write(f"notes: dropped quote not in {q['turn']}: {q['text']!r}")
-            continue
-        if fixed != q["text"]:
-            LOG.write(f"notes: quote {q['text']!r} repaired to the words of {q['turn']}: {fixed!r}")
-        quotes.append({**q, "text": fixed})
-    an["quotes"] = quotes
-    for item, key, path in prose_fields(an):
-        item[key] = prose(item[key], path, path in TITLES)
-    for group in ("follow_ups", "open_threads", "mentions"):
-        for item in an[group]:
-            item["turns"] = [x for x in re.findall(r"t\d+", cite(item["turns"], group))]
-    chapters = []
-    for c in an["chapters"]:
-        c["start_turn"] = fit(c["start_turn"])
-        if c["start_turn"] not in by_id:
-            LOG.write(f"notes: dropped chapter {c['title']!r}, which starts at missing {c['start_turn']}")
-        elif any(o["start_turn"] == c["start_turn"] for o in chapters):
-            LOG.write(f"notes: dropped chapter {c['title']!r}, which starts where another does")
-        else:
-            chapters.append(c)
-    chapters.sort(key=lambda c: by_id[c["start_turn"]]["s"])
-    if chapters:
-        chapters[0]["start_turn"] = conv["turns"][0]["id"]
-    an["chapters"] = chapters
-    sketches: dict[str, list[str]] = {}
-    for p in an["people"]:
-        sketches.setdefault(p["speaker"], []).append(p["sketch"])
-    an["people"] = [{"speaker": s, "sketch": " ".join(v)} for s, v in sketches.items()]
-    return an
-
-
-def norm_tokens(text: str) -> list[tuple[int, int, str]]:
-    """Words with their span in text, lowercased and stripped of punctuation; empty ones left out."""
-    out = []
-    for m in re.finditer(r"\S+", text):
-        n = re.sub(r"[^\w]+", "", m.group().lower())
-        if n:
-            out.append((m.start(), m.end(), n))
-    return out
-
-
-QUOTE_ALIKE = 0.9
-"""How alike, word by word, a quote and a stretch of its turn must be for the quote to be repaired to it."""
-
-
-def repair_quote(quote: str, turn: str) -> str | None:
-    """The quote as the turn has it: itself when verbatim, the turn's own words when nearly identical, else None."""
-    if quote and quote in turn:
-        return quote
-    q = [n for *_, n in norm_tokens(quote)]
-    t = norm_tokens(turn)
-    if not q or not t:
-        return None
-    best, span = 0.0, None
-    for size in range(max(1, len(q) - 3), len(q) + 4):
-        for i in range(0, len(t) - size + 1):
-            r = difflib.SequenceMatcher(None, q, [n for *_, n in t[i : i + size]], autojunk=False).ratio()
-            if r > best:
-                best, span = r, (t[i][0], t[i + size - 1][1])
-    return turn[span[0] : span[1]] if span and best >= QUOTE_ALIKE else None
-
-
-def rename_in_notes(an: dict, to: dict[str, str]) -> dict:
-    """Names swapped in the notes' prose and speakers, whole words only; quotes stay as spoken."""
-    if not to:
-        return an
-    pattern = re.compile(r"(?<!\w)(" + "|".join(re.escape(o) for o in sorted(to, key=len, reverse=True)) + r")(?!\w)")
-    swap = lambda text: pattern.sub(lambda m: to[m.group(1)], text)  # noqa: E731
-    an = json.loads(json.dumps(an))
-    for item, key, _ in prose_fields(an):
-        item[key] = swap(item[key])
-    for p in an["people"]:
-        p["speaker"] = to.get(p["speaker"], p["speaker"])
-    return an
-
-
-def no_notes() -> dict:
-    return {"title": "", "summary": "", "people": [], "chapters": [], "follow_ups": [], "open_threads": [],
-            "mentions": [], "quotes": []}
-
-
-# ---------------------------------------------------------------- statistics, all computed here
-
-
-def union_len(iv: list[tuple[float, float]]) -> float:
-    total, end = 0.0, -1.0
-    for s, e in sorted(iv):
-        if e <= end:
-            continue
-        total += e - max(s, end)
-        end = e
-    return total
-
-
-STAT_ROWS = [
-    ("Talking time", "airtime", "hms"),
-    ("Share of talking time", "share", "%"),
-    ("Words", "words", ""),
-    ("Words per minute", "wpm", ""),
-    ("Turns", "turns", ""),
-    ("Median turn", "median_turn", "s"),
-    ("Longest turn", "longest_turn", "s"),
-    ("Backchannels", "backchannels", ""),
-    ("Median pause before speaking", "median_gap", "s"),
-]
-"""The per-person table, for the markdown and the page: label, key in per_person, unit."""
-
-BACKCHANNEL_WORDS = 3
-BACKCHANNEL_LONGEST = 1.5
-"""A backchannel: a reply of at most BACKCHANNEL_WORDS words and BACKCHANNEL_LONGEST seconds,
-such as "yeah" or "mm-hmm", after which the speaker before it carries on."""
-
-
-def floor_turns(conv: dict, ids: list[str]) -> tuple[list[dict], dict[str, int]]:
-    """The people's turns as the statistics count them, and each person's backchannels.
-    A turn runs until someone else takes the floor; a backchannel does not take it, and a turn
-    of tagged sounds alone, such as [laughs], is no turn."""
-    words = conv["words"]
-    said = [t for t in conv["turns"]
-            if t["spk"] in ids and any(not w.get("event") for w in words[t["w0"] : t["w1"]])]
-    floor: list[dict] = []
-    backchannels = {p: 0 for p in ids}
-    for i, t in enumerate(said):
-        holder = floor[-1]["spk"] if floor else None
-        n = sum(1 for w in words[t["w0"] : t["w1"]] if not w.get("event"))
-        resumes = i + 1 < len(said) and said[i + 1]["spk"] == holder
-        if t["spk"] != holder and resumes and n <= BACKCHANNEL_WORDS and t["e"] - t["s"] <= BACKCHANNEL_LONGEST:
-            backchannels[t["spk"]] += 1
-        elif t["spk"] == holder:
-            floor[-1]["e"] = max(floor[-1]["e"], t["e"])
-        else:
-            floor.append({"id": t["id"], "spk": t["spk"], "s": t["s"], "e": t["e"]})
-    return floor, backchannels
-
-
-def compute_stats(conv: dict, bin_s: int = 10) -> dict:
-    """Every number the markdown and the page show; none comes from a language model."""
-    ids = [sp["id"] for sp in people(conv)]
-    dur = conv["meta"]["duration"]
-    runs = [s for s in stretches(conv["words"]) if s["who"] in ids]
-    turns, backchannels = floor_turns(conv, ids)
-    by = {p: [(s["s"], s["e"]) for s in runs if s["who"] == p] for p in ids}
-    air = {p: union_len(by[p]) for p in ids}
-    air_sum = sum(air.values()) or 1.0
-    words_n = {p: 0 for p in ids}
-    for w in conv["words"]:
-        if w["spk"] in words_n and not w.get("event"):
-            words_n[w["spk"]] += 1
-
-    gaps: dict[str, list[float]] = {p: [] for p in ids}
-    nmin = max(1, math.ceil(dur / 60))
-    per_minute = [0] * nmin
-    for prev, cur in zip(turns, turns[1:]):
-        if prev["spk"] != cur["spk"]:
-            gaps[cur["spk"]].append(cur["s"] - prev["e"])
-            per_minute[min(nmin - 1, int(cur["s"] // 60))] += 1
-
-    per = {}
-    for p in ids:
-        own = [t for t in turns if t["spk"] == p]
-        longest = max(own, key=lambda t: t["e"] - t["s"], default=None)
-        per[p] = {
-            "airtime": round(air[p], 1),
-            "share": round(100 * air[p] / air_sum, 1),
-            "words": words_n[p],
-            "wpm": round(words_n[p] / (air[p] / 60)) if air[p] else 0,
-            "turns": len(own),
-            "median_turn": round(statistics.median(t["e"] - t["s"] for t in own), 1) if own else 0,
-            "longest_turn": round(longest["e"] - longest["s"], 1) if longest else 0,
-            "longest_turn_id": longest["id"] if longest else None,
-            "backchannels": backchannels[p],
-            "median_gap": round(statistics.median(gaps[p]), 2) if gaps[p] else None,
-        }
-
-    nbins = max(1, math.ceil(dur / bin_s))
-    lanes = {}
-    for p in ids:
-        lane = [0.0] * nbins
-        for s, e in by[p]:
-            b = int(s // bin_s)
-            while b < nbins and b * bin_s < e:
-                lane[b] += max(0.0, min(e, (b + 1) * bin_s) - max(s, b * bin_s)) / bin_s
-                b += 1
-        lanes[p] = [round(min(1.0, x), 2) for x in lane]
-    silences, end = [], 0.0
-    for s, e in sorted(iv for p in ids for iv in by[p]):
-        if s - end >= 2.0:
-            silences.append((round(end, 1), round(s - end, 1)))
-        end = max(end, e)
-    longest_silence = max(silences, key=lambda x: x[1], default=(0.0, 0.0))
-    busiest = max(range(nmin), key=lambda m: per_minute[m])
-    changes = sum(per_minute)
-    return {
-        "speech": round(union_len([iv for p in ids for iv in by[p]]), 1),
-        "words": sum(words_n.values()),
-        "turn_changes": changes,
-        "changes_per_minute": round(changes / (dur / 60), 1) if dur else 0,
-        "per_person": per,
-        "bin": bin_s,
-        "lanes": lanes,
-        "longest_silence": {"at": longest_silence[0], "sec": longest_silence[1]},
-        "busiest_minute": {"minute": busiest, "changes": per_minute[busiest]},
-    }
-
-
-def stats_text(st: dict) -> dict[str, str]:
-    """The sentences around the statistics, for the markdown and the page alike."""
-    return {
-        "method": "Computed from the times of the transcript's words. A turn runs until someone else takes the floor. "
-                  f"A backchannel, a reply of at most {BACKCHANNEL_WORDS} words and {BACKCHANNEL_LONGEST} s such as "
-                  '"yeah" or "mm-hmm" after which the speaker before it carries on, does not take the floor.',
-        "pause": "The pause before speaking runs from the previous speaker's last word to this speaker's first.",
-        "floor": f"The floor changed hands {st['turn_changes']:,} times, {st['changes_per_minute']} times a minute on average, "
-                 f"and most often at {hms(st['busiest_minute']['minute'] * 60)}, {st['busiest_minute']['changes']} times in that minute. "
-                 f"The longest silence is {st['longest_silence']['sec']} s, at {hms(st['longest_silence']['at'])}.",
-    }
-
-
-def stat_cell(value, unit: str) -> str:
-    if value is None:
-        return ""
-    return {"hms": hms, "%": lambda v: f"{v}%", "s": lambda v: f"{v} s"}.get(unit, lambda v: f"{v:,}")(value)
-
-
-# ---------------------------------------------------------------- the transcript, analysis.md and report.html
-
-
-def render_folder(folder: Path, embed_figures: bool = False, audio: str = "audio.opus") -> None:
-    """<folder>.md, analysis.md and report.html from conversation.json, analysis.json and
-    figures.json alone; no network. embed_figures puts the figures into the report itself,
-    smaller, for a copy that travels without the folder. audio is the name the page plays
-    audio.opus under, when the folder has it."""
-    conv = read_json(folder / "conversation.json")
-    an_path = folder / "analysis.json"
-    an = fit_notes(read_json(an_path), conv) if an_path.exists() else no_notes()
-    an = {**an, "mentions": most_discussed_first(an["mentions"], conv)}
-    st = compute_stats(conv)
-    figs_path = folder / "figures.json"
-    figs = place_figures(conv, read_json(figs_path) if figs_path.exists() else [])
-    transcript, notes = transcript_markdown(conv, an, figs), analysis_markdown(conv, an, st, folder.name)
-    (folder / "analysis.md").write_text(notes)
-    shown = [{**f, "file": embedded(folder / f["file"])} for f in figs] if embed_figures else figs
-    (folder / "report.html").write_text(to_html(conv, an, st, shown, notes + "\n" + transcript, audio if (folder / "audio.opus").exists() else None))
-    (folder / f"{folder.name}.md").write_text(transcript)  # last: yoink-playlist counts a talk as finished once this exists
-    LOG.write(f"wrote {folder.name}.md, analysis.md and report.html, with {len(figs)} figures")
-
-
-def most_discussed_first(mentions: list[dict], conv: dict) -> list[dict]:
-    """The mentions ordered by how many turns discuss each: the turns that say its name (a
-    person's surname alone included) and the turns its note cites, counted from the transcript."""
-    words = conv["words"]
-    turns = [(t["id"], "".join(w["w"] for w in words[t["w0"] : t["w1"]]).lower()) for t in conv["turns"]]
-
-    def turns_on(m: dict) -> int:
-        names = {m["name"].lower(), *([m["name"].split()[-1].lower()] if m["kind"] == "person" else [])}
-        said = re.compile(r"\b(?:" + "|".join(map(re.escape, names)) + r")\b")
-        return len({i for i, text in turns if said.search(text)} | set(m["turns"]))
-
-    return sorted(mentions, key=turns_on, reverse=True)
-
-
-EMBED_WIDTH = 1280
-"""Pixels: an embedded figure is scaled down to this width, enough for a slide's text."""
-
-
-@functools.cache
-def embedded(image: Path) -> str:
-    """The image as a data URL, a JPEG at most EMBED_WIDTH wide."""
-    jpeg = subprocess.run(
-        ["ffmpeg", "-nostdin", "-v", "error", "-i", str(image), "-vf", f"scale='min({EMBED_WIDTH},iw)':-2", "-q:v", "4",
-         "-f", "image2pipe", "-c:v", "mjpeg", "-"], capture_output=True)
-    if jpeg.returncode:
-        raise Failed(f"embedding {image} failed (ffmpeg exited {jpeg.returncode}): {jpeg.stderr.decode()[-400:]}")
-    return "data:image/jpeg;base64," + base64.b64encode(jpeg.stdout).decode()
-
-
-FIGURE_LATE = 15.0
-"""Seconds a figure waits for a sentence to end before it cuts into one."""
-
-
-def place_figures(conv: dict, figures: list[dict]) -> list[dict]:
-    """Each figure with the word it goes before (w; len(words) for after the last): the first word
-    at or after its time that starts a turn or a sentence, or the first word FIGURE_LATE seconds
-    after its time when no sentence ends before then."""
-    words = conv["words"]
-    starts = {t["w0"] for t in conv["turns"]}
-    placed = []
-    for f in sorted(figures, key=lambda f: f["s"]):
-        w = next((i for i, x in enumerate(words) if x["s"] >= f["s"] and (
-            i in starts or SENTENCE_END.search(words[i - 1]["w"]) or x["s"] - f["s"] > FIGURE_LATE)), len(words))
-        placed.append({"s": f["s"], "file": f["file"], "w": w})
-    return placed
-
-
-def ref(t: dict, names: dict) -> str:
-    """A reference to a turn as the reader sees it: its speaker and time, never its id."""
-    return f"{names[t['spk']]} {hms(t['s'])}"
-
-
-def refs_md(text: str, conv: dict) -> str:
-    """Citations in prose, [t12, t40], as (Andre 2:58; Leah 3:10). Unknown ids are left out."""
-    by_id = {t["id"]: t for t in conv["turns"]}
-    names = {sp["id"]: sp["name"] for sp in conv["speakers"]}
-
-    def one(m):
-        shown = [ref(by_id[x.strip()], names) for x in m.group(1).split(",") if x.strip() in by_id]
-        return f"({'; '.join(shown)})" if shown else ""
-
-    return re.sub(r"\s+([.,;:])", r"\1", CITATION.sub(one, text))
-
-
-def title_of(conv: dict, an: dict) -> str:
-    return an["title"] or Path(conv["meta"]["source"]).stem
-
-
-def transcript_markdown(conv: dict, an: dict, figs: list[dict]) -> str:
-    """<folder>.md: the transcript, a heading where each chapter starts, each figure where it was shown."""
-    meta = conv["meta"]
-    names = {sp["id"]: sp["name"] for sp in conv["speakers"]}
-    L = [
-        "---",
-        f"title: {json.dumps(title_of(conv, an), ensure_ascii=False)}",
-        f"date: {meta['date']}",
-        f'duration: "{hms(meta["duration"])}"',
-        f"speakers: [{', '.join(sp['name'] for sp in people(conv))}]",
-        f"url: {meta['url']}" if meta.get("url") else f"source: {json.dumps(meta['source'], ensure_ascii=False)}",
-        f"transcription: {meta['transcription']}",
-        "---",
-        "",
-        f"# {title_of(conv, an)}",
-        "",
-        "[Analysis](analysis.md) [Report with the audio](report.html)",
-        "",
-    ]
-    starts = {c["start_turn"]: c["title"] for c in an["chapters"]}
-    words = conv["words"]
-    at_word: dict[int, list[dict]] = {}
-    for f in figs:
-        at_word.setdefault(f["w"], []).append(f)
-
-    def figure(f: dict) -> list[str]:
-        return [f"![{hms(f['s'])}]({f['file']})", ""]
-
-    for t in conv["turns"]:
-        if t["id"] in starts:
-            L += [f"## {starts[t['id']]} [{hms(t['s'])}]", ""]
-        cuts = [i for i in range(t["w0"], t["w1"]) if i in at_word]
-        bounds = [t["w0"], *[i for i in cuts if i > t["w0"]], t["w1"]]
-        for f in at_word.get(t["w0"], []):
-            L += figure(f)
-        for k, (a, b) in enumerate(zip(bounds, bounds[1:])):
-            if k:
-                for f in at_word[a]:
-                    L += figure(f)
-            text = "".join(w["w"] for w in words[a:b]).strip()
-            L += [f"[{hms(words[a]['s'])}] " + (f"**{names[t['spk']]}:** " if k == 0 else "") + text, ""]
-    for f in at_word.get(len(words), []):
-        L += figure(f)
-    return "\n".join(L).rstrip() + "\n"
-
-
-def analysis_markdown(conv: dict, an: dict, st: dict, name: str) -> str:
-    """analysis.md: Claude's notes on the conversation, and its statistics, with what made them."""
-    by_id = {t["id"]: t for t in conv["turns"]}
-    names = {sp["id"]: sp["name"] for sp in conv["speakers"]}
-    persons = people(conv)
-
-    def at(item: dict, text: str) -> str:
-        """The item's turns, less those its text already cites."""
-        inline = set(re.findall(r"\bt\d+\b", text))
-        shown = ", ".join(ref(by_id[i], names) for i in item["turns"] if i not in inline)
-        return f" ({shown})" if shown else ""
-
-    gen = an.get("generated")
-    L = [
-        "---",
-        f"title: {json.dumps(title_of(conv, an) + ': analysis', ensure_ascii=False)}",
-        f'transcript: "[[{name}]]"',
-        *([f"notes_by: {gen.get('model_id') or 'Claude ' + gen['model']}", f"notes_at: {gen['at']}"] if gen else []),
-        "statistics: computed from the times of the transcript's words",
-        "---",
-        "",
-        f"# {title_of(conv, an)}: analysis",
-        "",
-        f"[Transcript]({name}.md) [Report with the audio](report.html)",
-        "",
-    ]
-    if an["summary"]:
-        L += [refs_md(an["summary"], conv), ""]
-    if an.get("generated"):
-        sketches = {p["speaker"]: p["sketch"] for p in an["people"]}
-        L += ["## People", ""]
-        for sp in persons:
-            pp = st["per_person"][sp["id"]]
-            sketch = refs_md(sketches.get(sp["name"], ""), conv)
-            L.append(f"- **{sp['name']}** ({pp['share']}% of talking time, {pp['words']:,} words)" + (f": {sketch}" if sketch else ""))
-        L += ["", "## Chapters", ""]
-        for i, c in enumerate(an["chapters"], 1):
-            L.append(f"{i}. **{c['title']}** [{hms(by_id[c['start_turn']]['s'])}]. {refs_md(c['summary'], conv)}")
-        for key, heading in (("follow_ups", "Planned"), ("open_threads", "Unresolved")):
-            L += ["", f"## {heading}", ""]
-            L += [f"- {refs_md(x['text'], conv)}{at(x, x['text'])}" for x in an[key]] or ["None found."]
-        L += ["", "## Mentions", ""]
-        L += [f"- **{m['name']}** ({m['kind']}): {refs_md(m['note'], conv)}{at(m, m['note'])}" for m in an["mentions"]] or ["None found."]
-        L += ["", "## Quotes", ""]
-        for q in an["quotes"]:
-            L += [f"> {q['text']}", ">", f"> {ref(by_id[q['turn']], names)}. {refs_md(q['note'], conv)}", ""]
-        if not an["quotes"]:
-            L += ["None found.", ""]
-    L += statistics_md(persons, st)
-    return "\n".join(L).rstrip() + "\n"
-
-
-def statistics_md(persons: list[dict], st: dict) -> list[str]:
-    text = stats_text(st)
-    header = ["| | " + " | ".join(sp["name"] for sp in persons) + " |", "|---|" + "---|" * len(persons)]
-    L = ["## Statistics", "", f"{text['method']} {text['pause']}", "", *header]
-    for label, key, unit in STAT_ROWS:
-        L.append(f"| {label} | " + " | ".join(stat_cell(st["per_person"][sp["id"]][key], unit) for sp in persons) + " |")
-    return L + ["", text["floor"], ""]
-
-
-PAGE_ROWS = {"airtime": "Talking time", "share": "Share", "words": "Words", "longest_turn": "Longest turn"}
-"""The rows of STAT_ROWS the page shows, under shorter labels."""
-PAGE = Path(__file__).resolve().parent / "scribe.html"
-
-
-PREVIEW_LONGEST = 300
-"""Characters of the summary a link preview shows; chat apps cut a description near here."""
-
-
-def preview(conv: dict, an: dict) -> str:
-    """What a link preview says under the title: length and date as a person writes them
-    (66 min, 1 Oct 2026), then the summary's opening without its citations, cut after the
-    last whole sentence that fits. The summary names whoever matters, so no speaker list."""
-    minutes = max(1, round(conv["meta"]["duration"] / 60))
-    length = f"{minutes // 60} h {minutes % 60:02} min" if minutes >= 90 else f"{minutes} min"
-    try:
-        day = dt.date.fromisoformat(conv["meta"]["date"])
-        date = f"{day.day} {day:%b %Y}"
-    except (ValueError, TypeError):
-        date = conv["meta"]["date"]
-    head = ", ".join(x for x in (length, date) if x)
-    summary = re.sub(r"\s*\[t\d+(?:\s*,\s*t\d+)*\]", "", an["summary"])
-    fits = ""
-    for sentence in re.split(r"(?<=[.?!])\s+", summary):
-        if len(fits) + len(sentence) + 1 > PREVIEW_LONGEST:
-            break
-        fits = f"{fits} {sentence}".strip()
-    return f"{head}. {fits}" if fits else head
-
-
-def model_name(generated: dict | None) -> str:
-    """The models that wrote the notes as people write them: claude-opus-5-5 as Claude Opus 5.5, and
-    Claude Opus where only the alias is on record. Empty where no model wrote them."""
-    if not generated:
-        return ""
-    ids = [i.strip() for i in (generated.get("model_id") or "").split(",") if i.strip()]
-    if not ids:
-        return f"Claude {generated['model'].title()}"
-
-    def named(model_id: str) -> str:
-        words = [w for w in model_id.split("-") if not re.fullmatch(r"\d{8}", w)]
-        version = ".".join(w for w in words if w.isdigit())
-        return " ".join([*(w.title() for w in words if not w.isdigit()), *([version] if version else [])])
-    return ", ".join(named(i) for i in ids)
-
-
-def to_html(conv: dict, an: dict, st: dict, figs: list[dict], md: str, audio: str | None) -> str:
-    """report.html: the template with the data embedded. The audio is optional: the page plays
-    the file named audio beside it, else shows no player. Figures are linked, not embedded, so they show
-    where the page sits in its folder."""
-    colours = {sp["id"]: i for i, sp in enumerate(people(conv))}
-    meta = conv["meta"]
-    data = {
-        "meta": {k: meta.get(k, "") for k in ("source", "url", "date", "duration", "transcription")},
-        "speakers": [{"id": sp["id"], "name": sp["name"], "kind": sp["kind"], "c": colours.get(sp["id"], -1)} for sp in conv["speakers"]],
-        "turns": [
-            {"id": t["id"], "spk": t["spk"], "s": t["s"], "e": t["e"],
-             "w": [[w["w"], round(w["s"], 2)] for w in conv["words"][t["w0"] : t["w1"]]],
-             "f": [[f["w"] - t["w0"], f["file"], f["s"]] for f in figs
-                   if t["w0"] <= f["w"] < t["w1"] or (f["w"] == len(conv["words"]) and t is conv["turns"][-1])]}
-            for t in conv["turns"]
-        ],
-        "analysis": an,
-        "stats": st,
-        "rows": [[PAGE_ROWS[key], key, {sp["id"]: stat_cell(st["per_person"][sp["id"]][key], unit) for sp in people(conv)}]
-                 for _, key, unit in STAT_ROWS if key in PAGE_ROWS],
-        "floor": stats_text(st)["floor"],
-        "notes_by": model_name(an.get("generated")),
-        "md": md,
-        "audio": audio,
-        "built": dt.datetime.now().isoformat(timespec="seconds"),
-    }
-    blob = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
-    return (
-        PAGE.read_text()
-        .replace("__TITLE__", html.escape(title_of(conv, an)))
-        .replace("__DESCRIPTION__", html.escape(preview(conv, an)))
-        .replace("__DATA__", blob)
-    )
-
-
-# ---------------------------------------------------------------- sharing
-
-def put_online(folder: Path, password: bool = False) -> str:
-    """report.html with its figures embedded, as index.html, and audio.opus beside it, put online by
-    `share`, behind the link an earlier share made while that share still exists. The only place
-    anything is uploaded. Returns the link.
-
-    With a password, share encrypts the page but not the audio, so the audio's name is random:
-    who has the link but not the password cannot guess where it is."""
-    if not (folder / "audio.opus").exists():
-        raise Failed(f"{folder} has no audio.opus to share. `scribe run` on its recording makes it.")
-    record_path = folder / "cache" / "share.json"
-    old = read_json(record_path).get("id") if record_path.exists() else None
-    live = {s["id"] for s in json.loads(run_share(["list", "--json"], "listing the shares"))}
-    with tempfile.TemporaryDirectory(prefix="scribe-share-") as tmp:
-        audio = f"audio-{secrets.token_hex(16)}.opus" if password else "audio.opus"
-        render_folder(folder, embed_figures=True, audio=audio)
-        shutil.copyfile(folder / "report.html", Path(tmp) / "index.html")
-        render_folder(folder)
-        fit_audio(folder / "audio.opus", Path(tmp) / audio)
-        url = run_share([tmp, *(["--replace", old] if old in live else []), *(["--password"] if password else [])],
-                        "putting the report online").strip()
-    share_id = url.rstrip("/").rsplit("/", 1)[-1]
-    write_json(record_path, {"id": share_id, "url": url})
-    LOG.write(f"share: {url}")
-    return url
-
-
-SHARE_LARGEST = 25 * 1024 * 1024
-"""The largest file `share` puts online."""
-
-
-def fit_audio(opus: Path, to: Path) -> None:
-    """The audio copied to `to`; audio over SHARE_LARGEST, a recording past about three hours, is
-    encoded again at the bitrate that fits, which speech survives down to some 12 kbit/s."""
-    if opus.stat().st_size <= SHARE_LARGEST:
-        shutil.copyfile(opus, to)
-        return
-    kbit = int(SHARE_LARGEST * 8 * 0.85 / duration_of(opus) / 1000)  # opus runs a few percent over what it is asked
-    run_cmd(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(opus), "-ac", "1", "-c:a", "libopus",
-             "-b:a", f"{kbit}k", "-application", "voip", "-f", "opus", str(to)], f"encoding the audio at {kbit} kbit/s to share it")
-
-
-def run_share(args: list[str], what: str) -> str:
-    try:
-        return run_cmd(["share", *args], what)
-    except Failed as exc:
-        raise Failed(f"{exc}. `share --help` says what share needs.")
-
-
-# ---------------------------------------------------------------- the terminal, the log, small helpers
-
-
-class Log:
-    """scribe.log in the conversation's folder, appended by every command. Lines written before
-    the folder is known wait until it is."""
-
-    def __init__(self):
-        self.path: Path | None = None
-        self.pending: list[str] = []
-
-    def move(self, folder: Path) -> None:
-        self.path = folder / "scribe.log"
-        for line in self.pending:
-            self.write(line)
-        self.pending = []
-
-    def write(self, line: str) -> None:
-        if not self.path:
-            self.pending.append(line)
-            return
-        with self.path.open("a") as f:
-            f.write(f"{dt.datetime.now().isoformat(timespec='seconds')}  {line}\n")
-
-
-LOG = Log()
-
-
-class Progress:
-    """One line per stage on stderr, with the stages listed first. A running stage rewrites its
-    line in place on a terminal. Shows only what is measured: bytes, elapsed time, reported costs."""
-
-    def __init__(self, stages: list[str]):
-        self.stages = stages
-        self.tty = sys.stderr.isatty()
-        self.live = False
-        self.charge: tuple[float | None, str] | None = None
-        self.calls: list[dict] = []
-        self.say(f"stages: {', '.join(stages)}")
-
-    def say(self, text: str) -> None:
-        if self.live:
-            print(file=sys.stderr)
-            self.live = False
-        print(text, file=sys.stderr, flush=True)
-
-    def start(self, stage: str) -> None:
-        self.n, self.stage, self.started = self.stages.index(stage) + 1, stage, time.monotonic()
-        LOG.write(f"stage {stage}: start")
-        self.update("")
-
-    def prefix(self) -> str:
-        return f"[{self.n}/{len(self.stages)}] {self.stage}"
-
-    def update(self, detail: str) -> None:
-        """Rewrite the running stage's line; only on a terminal, where it costs no lines."""
-        if not self.tty:
-            return
-        print(f"\r\033[K{self.prefix()}{': ' + detail if detail else ' ...'}", end="", file=sys.stderr, flush=True)
-        self.live = True
-
-    def done(self, outcome: str) -> None:
-        took = time.monotonic() - self.started
-        LOG.write(f"stage {self.stage}: done in {took:.1f} s, {outcome}")
-        if self.live:
-            print("\r\033[K", end="", file=sys.stderr)
-            self.live = False
-        print(f"{self.prefix()}: {outcome} ({took:.1f} s)", file=sys.stderr, flush=True)
-
-    def paid(self, usd: float | None, how: str) -> None:
-        """What the transcription cost; the one charge a run makes."""
-        self.charge = (usd, how)
-        LOG.write(f"paid for the transcription: {'' if usd is None else f'${usd:.4f}, '}{how}")
-
-    def used(self, result: dict) -> None:
-        """A Claude call's models and tokens, from the result claude -p reports."""
-        self.calls.append(result)
-        LOG.write(f"claude used {json.dumps(result.get('modelUsage', {}))}, list price ${result.get('total_cost_usd', 0):.4f}")
-
-    def summary(self) -> None:
-        lines = []
-        if self.charge:
-            usd, how = self.charge
-            lines.append(f"paid:   {'' if usd is None else f'${usd:.2f} to ElevenLabs, '}{how}")
-        if self.calls:
-            models: dict[str, list[int]] = {}
-            for r in self.calls:
-                for model, u in r.get("modelUsage", {}).items():
-                    t = models.setdefault(u.get("canonicalModel", model), [0, 0])
-                    t[0] += u["inputTokens"] + u["cacheReadInputTokens"] + u["cacheCreationInputTokens"]
-                    t[1] += u["outputTokens"]
-            used = "; ".join(f"{m}, {i:,} tokens in, {o:,} out" for m, (i, o) in models.items())
-            listed = sum(r.get("total_cost_usd") or 0 for r in self.calls)
-            lines.append(f"claude: {len(self.calls)} calls" + (f", {used}" if used else ""))
-            lines.append(f"        ${listed:.2f} at API list price, which a subscription does not pay")
-        if lines:
-            self.say("\n".join(lines))
-
-
-def in_background[T](work: Callable[[], T], tick: Callable[[], None]) -> T:
-    """work() in a thread, with tick() twice a second until it ends; its result, or its exception."""
-    out: dict = {}
-
-    def target():
-        try:
-            out["value"] = work()
-        except BaseException as exc:  # handed to the caller's thread
-            out["error"] = exc
-
-    worker = threading.Thread(target=target, daemon=True)
-    worker.start()
-    while worker.is_alive():
-        tick()
-        worker.join(0.5)
-    if "error" in out:
-        raise out["error"]
-    return out["value"]
-
-
-def run_cmd(cmd: list[str], what: str) -> str:
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True)
-    except FileNotFoundError:
-        raise Failed(f"{what} failed: {cmd[0]} is not on PATH.")
-    if r.returncode:
-        raise Failed(f"{what} failed ({cmd[0]} exited {r.returncode}): {r.stderr.strip()[-800:]}")
-    return r.stdout
-
-
-def hms(t: float) -> str:
-    """Seconds as m:ss or h:mm:ss, rounded down as a player's clock is."""
-    t = int(t)
-    h, m, s = t // 3600, t % 3600 // 60, t % 60
-    return f"{h}:{m:02}:{s:02}" if h else f"{m}:{s:02}"
-
-
-def slug(text: str, most: int = 60) -> str:
-    """text as lowercase words joined by hyphens, cut after the last whole word that fits in most characters."""
-    words = re.sub(r"[^a-z0-9]+", " ", text.lower()).split()
-    out = ""
-    for w in words:
-        if out and len(out) + 1 + len(w) > most:
-            break
-        out = f"{out}-{w}" if out else w[:most]
-    return out or "conversation"
-
-
-def read_json(p: Path):
-    return json.loads(p.read_text())
-
-
-def write_json(p: Path, data) -> None:
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")  # the index is shared by every scribe running on this machine
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1))
-    tmp.replace(p)
 
 
 def main() -> None:
