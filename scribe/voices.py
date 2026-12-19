@@ -76,7 +76,7 @@ def hear(words_out: dict, audio: list[Audio], people: list[dict], names: list[st
                          "name": person["name"] if person else ""})
     for p in known:  # someone known whose voice formed no group of its own can still say a few clear words
         if not any(sp["person"] == p["id"] for sp in speakers):
-            speakers.append({"pieces": [], "centre": unit(np.array(p["fingerprint"])), "fingerprint": None, "person": p["id"], "name": p["name"], "quiet": True})
+            speakers.append({"pieces": [], "centre": unit(np.array(p["fingerprint"])), "fingerprint": None, "person": p["id"], "name": p["name"]})
     owner = assign(pieces, vectors, speakers)
     for v in sorted({p["voice"] for i, p in enumerate(pieces) if owner[i] is None}):  # heard too little to tell: a voice of its own
         speakers.append({"pieces": [], "centre": None, "fingerprint": None, "person": None, "name": ""})

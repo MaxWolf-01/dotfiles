@@ -165,6 +165,7 @@ class Make:
         self.step("voices", key, [conv_path], lambda: self.voices(words, audio()))
         self.keep_people(conv_path, key)
         self.follow_names(conv_path)
+        self.follow_project(conv_path)
         conv = read_json(conv_path)
         shape = shape_of(conv)
         if "notes" in self.want:
@@ -186,8 +187,7 @@ class Make:
         self.progress.say("made " + ", ".join(self.ran) if self.ran else "nothing to make: everything is up to date")
 
     def voices_key(self) -> str:
-        return digest(read_json(self.folder / "cache" / "words.json"), self.p.get("people", []), self.p.get("context", ""), self.p.get("me", ""),
-                      self.p.get("title", ""), self.p.get("date", ""), self.p.get("url", ""), self.known())
+        return digest(read_json(self.folder / "cache" / "words.json"), self.p.get("people", []), self.p.get("context", ""), self.known())
 
     def reckon(self) -> None:
         """After a rename: the conversation as it is now is what its list and the notes are made from."""
@@ -319,7 +319,7 @@ class Make:
         lang = next((w["language"] for w in got if w.get("language")), None)
         return {"audio": [{"file": None, "sha256": digest(*(a.sha256 for e in entries for a in e.audio)), "seconds": round(at, 3), "clock": None}],
                 "from": 0.0, "to": round(at, 3), "language": lang, "transcription": got[0]["transcription"] if got else "",
-                "words": words, "stretches": stretches, "_entries": [[e.id, [c.isoformat() for c in e.clock] if e.clock else None] for e in entries]}
+                "words": words, "stretches": stretches}
 
     # ------------------------------------------------------------ the audio
 
@@ -393,6 +393,15 @@ class Make:
         if self.records.get("voices") == voices_key:
             self.record("voices", self.voices_key())
         self.progress.say(f"kept the voices of {', '.join(new)}, who are now on the project's list")
+
+    def follow_project(self, conv_path: Path) -> None:
+        """The date, url and reader project.toml gives, in the conversation, without hearing it again."""
+        conv = read_json(conv_path)
+        me = self.p.get("me", "")
+        want = {"date": str(self.p.get("date") or ""), "url": self.p.get("url", ""), "me": (people_store.known(me) or {}).get("name", me) if me else ""}
+        meta = {**conv["meta"], **{k: v for k, v in want.items() if v}}
+        if meta != conv["meta"]:
+            write_json(conv_path, {**conv, "meta": meta})
 
     def follow_names(self, conv_path: Path) -> None:
         """A known person's name, changed with `scribe people`, shows here too; the notes follow it."""
