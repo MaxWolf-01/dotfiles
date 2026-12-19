@@ -13,6 +13,9 @@ yoink looks at what it is given and picks who handles it:
 - any other link, a PDF's included, and a local file go through yapit as an article, into
   <output-dir>/<slug>/ beside its media.
 
+A page behind a login, such as an article of a subscription, is fetched here with --login, with the cookies
+max's Firefox holds for its site; no password is typed or stored.
+
 A link that could be either, such as another video site or a media file, is not guessed at: yoink says
 so and stops, and --as talk or --as article settles it. A link already in the library is not fetched
 again unless --again asks for it. A talk that broke off goes on where it stopped when typed again: the
@@ -29,12 +32,14 @@ Examples:
     yoink https://arxiv.org/pdf/2401.00001 --pages 1-12
     yoink ~/Downloads/paper.pdf --name attention-paper
     yoink https://vimeo.com/123456 --as talk
+    yoink https://www.economist.com/by-invitation/2026/08/20/humanity-has --login
 """
 
 import json
 import re
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Literal
@@ -61,6 +66,8 @@ MAYBE_TALK_HOSTS = {"vimeo.com", "player.vimeo.com", "media.ccc.de", "www.twitch
                     "www.dailymotion.com", "soundcloud.com", "open.spotify.com", "podcasts.apple.com"}
 """Sites whose links are most often a recording, and sometimes a page about one."""
 MEDIA_SUFFIXES = {".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac", ".mp4", ".mkv", ".webm", ".mov"}
+SHORT_EXTRACTION = 250
+"""Words; an article shorter than this behind a login suggests the login did not take."""
 HEAD_BYTES = 2048
 """How much of a markdown file to read for its frontmatter."""
 
@@ -82,6 +89,12 @@ class Args:
     """Article: yapit's AI extraction, which applies to PDFs only and spends yapit quota."""
     pages: str = ""
     """Article: only these pages of a PDF, such as 1-30."""
+    login: bool = False
+    """Article: fetch the page here with the cookies max's Firefox holds for its site, for a page behind a login, and save its audio beside it."""
+    profile: str | None = None
+    """Article, with --login: the Firefox profile, by name or path. Default: whichever has the newest cookies."""
+    audio: bool = True
+    """Article, with --login: save the page's audio file and embed it in the markdown."""
     # talks
     names: list[str] = field(default_factory=list)
     """Talk: people likely speaking, spelled right, or the ids of people scribe knows by voice; the project's people."""
@@ -154,6 +167,8 @@ def article(args: Args) -> None:
         say(f"{args.link} is in the library already; --again fetches it once more")
         print(there)
         return
+    if args.login:
+        return logged_in(args)
     source = str(Path(args.link).expanduser()) if Path(args.link).expanduser().is_file() else args.link
     r = subprocess.run(yapit(source, args))
     if r.returncode:
@@ -178,11 +193,83 @@ def in_library(library: Path, link: str) -> Path | None:
     return None
 
 
+def logged_in(args: Args) -> None:
+    """The page fetched here with Firefox's cookies for its site, since yapit's server carries none of max's
+    sessions, then handed to yapit as a file; the page's audio is saved beside the markdown."""
+    host = urlparse(args.link).hostname
+    if not host:
+        raise Failed(f"--login fetches a link, and {args.link} is none")
+    profile = download.firefox_profile(args.profile)
+    rows = download.cookie_rows(profile)
+    jar = download.jar_for(rows, host)
+    if not len(jar):
+        say(f"warning: no cookies for {host} in {profile.name} — fetching logged out")
+    say(f"Fetching {args.link} with {len(jar)} cookies from {profile.name}...")
+    body, content_type = download.fetch(args.link, jar)
+    with tempfile.TemporaryDirectory() as tmp:
+        page = Path(tmp) / ((Path(urlparse(args.link).path).name or "page") + suffix_for(content_type, args.link))
+        page.write_bytes(body)
+        r = subprocess.run(yapit(str(page), args, "--source-url", args.link), stdout=subprocess.PIPE, text=True)
+    if r.returncode:
+        sys.exit(r.returncode)
+    doc = Path(r.stdout.strip().splitlines()[-1])
+    audio_url = download.page_audio(body, args.link) if args.audio else None
+    audio = None
+    if audio_url:
+        try:  # the audio often lives on a CDN, which gets its own cookies, or none
+            sound, _ = download.fetch(audio_url, download.jar_for(rows, urlparse(audio_url).hostname or host))
+            audio = doc.name + (Path(urlparse(audio_url).path).suffix or ".mp3")
+            (doc / audio).write_bytes(sound)
+            say(f"Audio: {audio} ({len(sound) / 1e6:.1f} MB) <- {audio_url}")
+        except Failed as e:
+            say(f"warning: audio not saved: {e}")
+    elif args.audio:
+        say("No audio found on the page.")
+    words = embed_audio(doc, audio)
+    say(f"{words} words extracted.")
+    if words < SHORT_EXTRACTION:
+        say("warning: that is short for an article — check whether you are still logged in")
+    print(doc)
+
+
+def suffix_for(content_type: str, url: str) -> str:
+    """The file extension yapit routes an upload to its extractor by."""
+    if "pdf" in content_type:
+        return ".pdf"
+    if "html" in content_type or "xml" in content_type:
+        return ".html"
+    url_suffix = Path(urlparse(url).path).suffix.lower()
+    if url_suffix in (".pdf", ".html", ".htm"):
+        return url_suffix
+    raise Failed(f"don't know what to do with content type {content_type!r}")
+
+
+def embed_audio(doc: Path, audio: str | None) -> int:
+    """The audio embedded above the article in its markdown; the article's word count."""
+    path = doc / f"{doc.name}.md"
+    frontmatter, body = split_frontmatter(path.read_text(encoding="utf-8"))
+    words = len(body.split())
+    if audio:
+        body = f"![[{audio}]]\n\n{body}"
+    path.write_text("---\n" + "\n".join(frontmatter) + "\n---\n\n" + body if frontmatter else body, encoding="utf-8")
+    return words
+
+
+def split_frontmatter(text: str) -> tuple[list[str], str]:
+    lines = text.splitlines()
+    if not lines or lines[0] != "---" or "---" not in lines[1:]:
+        return [], text.lstrip("\n")
+    close = lines.index("---", 1)
+    return lines[1:close], "\n".join(lines[close + 1:]).lstrip("\n")
+
+
 # ---------------------------------------------------------------- talks
 
 
 def talk(args: Args) -> None:
     """The video as a scribe project: its streams downloaded, handed to `scribe make`, and deleted after."""
+    if args.login:
+        raise Failed("--login fetches a page behind a login, and a talk is downloaded without one")
     meta, where = download.video_meta(args.link, args.via)
     folder = args.output_dir.expanduser() / (args.name or slug(meta["title"]))
     claim(folder, meta)
