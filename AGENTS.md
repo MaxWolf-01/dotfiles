@@ -209,6 +209,10 @@ reads from the copy `jarvis-sync` ships. The backup key stays on the laptop.
 
 `phone-usage-collect` (hourly, zephylux) records the phone's app usage for lifelog; its `--help` says how.
 
+## Recordings
+
+`rec` records the best microphone plugged in, and `rec path` is the one place that knows where a recording's audio is; `rec --help` says how.
+
 ## Knowledge Base Publishing
 
 The Obsidian knowledge vault (`~/repos/obsidian/knowledge-base/`, separate repo with its own CLAUDE.md) publishes selectively to a Quartz site via:
