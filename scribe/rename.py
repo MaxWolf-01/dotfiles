@@ -24,32 +24,38 @@ def rename(folder: Path, to: dict[str, str]) -> list[str]:
     if missing:
         raise Failed(f"no speaker called {', '.join(missing)} in {folder.name}. The speakers are {', '.join(sorted(before.values()))}.")
     project = (folder / "project.toml").exists()
-    from scribe.project import Make, read_project
+    from scribe.project import Make, read_project, was_heard
 
     # The speakers of a talk from the web are never kept by voice.
     recorded = project and bool(read_project(folder).get("recordings"))
-    asked, said = {i for i, label in before.items() if label in to}, []
-    given = set()
-    for sp in conv["speakers"]:
+    asked = {i for i, label in before.items() if label in to}
+    said, given = [], {}
+    for sp in conv["speakers"]:  # every pair is settled before any is done, so one that cannot be leaves everything as it was
         if sp["id"] not in asked:
             continue
         new = to[before[sp["id"]]]
-        if new == before[sp["id"]]:  # a name alone, confirmed
-            new = sp["name"]
-            if sp.get("person"):
-                said.append(f"{new} is known by voice as {sp['person']}")
-                continue
-        given.add(sp["id"])
-        person = people_store.known(new)
+        if new == before[sp["id"]] and sp.get("person"):
+            said.append(f"{sp['name']} is known by voice as {sp['person']}")
+            continue
+        known = [o for o in conv["speakers"] if o.get("person") and o["name"] == sp["name"]]
+        if new == before[sp["id"]] and known:
+            raise Failed(f"{new} sounds unlike {' and '.join(before[o['id']] for o in known)}, so a name alone does not say who it is: "
+                         f"\"{new}={known[0]['person']}\" if it is them all the same, else \"{new}=NAME\" with a name that tells them apart")
         rest = [o for o in conv["speakers"] if o["id"] not in asked]
-        others = [o for o in rest if before[o["id"]] == new] or [o for o in rest if o["name"] == new]
-        if len(others) > 1 and not person:
+        person = people_store.known(new)
+        others = [] if person else [o for o in rest if before[o["id"]] == new] or [o for o in rest if o["name"] == new]
+        if len(others) > 1:
             raise Failed(f"{len(others)} speakers are called {new}; say which: {', '.join(before[o['id']] for o in others)}")
-        if others and not person:  # given another speaker's name: the two are one
-            name = others[0]["name"]
+        given[sp["id"]] = (new, person, others[0] if others else None)
+    for sp in conv["speakers"]:
+        if sp["id"] not in given:
+            continue
+        new, person, other = given[sp["id"]]
+        if other:  # given another speaker's name: the two are one
+            name = other["name"]
             sp.pop("person", None)
-            if others[0].get("person"):
-                sp["person"] = others[0]["person"]
+            if other.get("person"):
+                sp["person"] = other["person"]
         elif person:
             sp["person"], name = person["id"], person["name"]
         else:
@@ -63,12 +69,14 @@ def rename(folder: Path, to: dict[str, str]) -> list[str]:
                 sp["person"] = person["id"]
             else:
                 sp.pop("person", None)
-        if sp.get("person") and (person or not others):
+        if sp.get("person") and not other:
             said.append(f"{name} is known by voice as {sp['person']}")
-        elif recorded and not others and sp["kind"] == "person":
-            said.append(f"{name}: too little of the voice was heard to know it again")
+        elif recorded and not other and sp["kind"] == "person":
+            said.append(f"{name}: " + ("too little of the voice was heard to know it again" if was_heard(folder)
+                                       else "the voices were never compared here; `scribe make --again voices` does it"))
         if sp["name"] == NOT_A_PERSON:
             sp["kind"] = "person"
+        sp.pop("role", None)
         sp["name"] = name
     into = merge_same_names(conv, given)
     write_json(folder / "conversation.json", conv)
@@ -85,13 +93,13 @@ def rename(folder: Path, to: dict[str, str]) -> list[str]:
     return said
 
 
-def merge_same_names(conv: dict, given: set[str]) -> dict[str, str]:
+def merge_same_names(conv: dict, given: dict) -> dict[str, str]:
     """A speaker just given a name becomes one with the speaker who has it, unless the two are people known apart by
     voice; who went into whom, by id. Two who shared a name before stay as they were."""
     kept: list[dict] = []
     to: dict[str, str] = {}
     for sp in conv["speakers"]:
-        same = [k for k in kept if k["name"] == sp["name"] and given & {k["id"], sp["id"]}
+        same = [k for k in kept if k["name"] == sp["name"] and (k["id"] in given or sp["id"] in given)
                 and not (k.get("person") and sp.get("person") and k["person"] != sp["person"])]
         into = next((k for k in same if k.get("person") == sp.get("person")), same[0] if same else None)
         if into is None:

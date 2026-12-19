@@ -139,7 +139,7 @@ def transcribe(audio: list[Audio], running: bool, span: tuple[float, float] | No
         lo, hi = max(a, p["s"]), after["s"] if after else end
         for w in p["response"]["words"]:
             s = p["offset"] + w["start"]
-            if lo <= s < hi or (s >= hi and not after and hi == total):
+            if lo <= s < hi or (s >= hi and hi == p["files_end"]):
                 words.append({**w, "start": round(min(s, hi), 3), "end": round(min(p["offset"] + w["end"], hi), 3),
                               **({"speaker_id": f"{k + 1}/{w.get('speaker_id')}"} if voices else {})})
     lang = next((p["response"].get("language_code") for p in done if p["response"].get("language_code")), None)
@@ -149,7 +149,7 @@ def transcribe(audio: list[Audio], running: bool, span: tuple[float, float] | No
 
 
 def placed(audio: list[Audio]) -> list[dict]:
-    """The kept pieces that fit the input, each with the seconds of the input it covers."""
+    """The kept pieces that fit the input, each with the seconds of the input it covers and where the files it was cut from end."""
     out = []
     for i, x in enumerate(audio):
         for f in store().glob(f"{x.sha256}-*.json") if store().is_dir() else []:
@@ -157,7 +157,9 @@ def placed(audio: list[Audio]) -> list[dict]:
             run = [y["sha256"] for y in r["files"]]
             if [y.sha256 for y in audio[i : i + len(run)]] != run:
                 continue
+            last = audio[i + len(run) - 1]
             out.append({"s": x.at + r["start"], "e": x.at + r["end"], "offset": x.at + r["start"], "response": r["response"],
+                        "files_end": last.at + last.seconds,
                         "model": r["request"].get("model", "ElevenLabs Scribe v2"),
                         "at_ts": dt.datetime.fromisoformat(r["at"]).timestamp()})
     return out
@@ -271,4 +273,4 @@ def request(audio: list[Audio], a: float, b: float, language: str, keyterms: lis
         progress.paid(float(headers["fiat-cost-before-overages"]), f"{int(headers.get('character-cost', 0)):,} credits, as ElevenLabs reports it")
     else:
         progress.paid(None, "unknown, ElevenLabs reported no cost for this request")
-    return {"s": a, "e": b, "offset": a, "response": body, "at_ts": time.time(), "model": MODEL}
+    return {"s": a, "e": b, "offset": a, "files_end": audio[last].at + audio[last].seconds, "response": body, "at_ts": time.time(), "model": MODEL}
