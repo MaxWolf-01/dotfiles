@@ -1,0 +1,255 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["tyro>=1.0.14"]
+# ///
+"""Yoink a talk, an article or a paper into the library, whatever the link is.
+
+yoink looks at what it is given and picks who handles it:
+
+- a YouTube video is a talk: yoink downloads its audio, and its video for the slides, hands them to
+  `scribe make` and deletes them after. It lands in <output-dir>/<slug>/ as a scribe project whose
+  project.toml names the link, and costs about $0.22 an hour of audio (`scribe --help`).
+- any other link, a PDF's included, and a local file go through yapit as an article, into
+  <output-dir>/<slug>/ beside its media.
+
+A link that could be either, such as another video site or a media file, is not guessed at: yoink says
+so and stops, and --as talk or --as article settles it. A link already in the library is not fetched
+again unless --again asks for it. A talk that broke off goes on where it stopped when typed again: the
+downloads are kept until scribe is done, and a transcription paid for is never paid again.
+
+YouTube refuses some VPN addresses. A download refused here is tried on pc, and copied back.
+
+Examples:
+
+    yoink https://www.youtube.com/watch?v=-9IUXzQN_Sc
+    yoink https://youtu.be/-9IUXzQN_Sc --names "Jeff Clune" --keyterms MAP-Elites POET
+    yoink https://youtu.be/ZAzWPE9CItg --no-slides --via pc
+    yoink https://example.com/essay
+    yoink https://arxiv.org/pdf/2401.00001 --pages 1-12
+    yoink ~/Downloads/paper.pdf --name attention-paper
+    yoink https://vimeo.com/123456 --as talk
+"""
+
+import json
+import re
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Annotated, Literal
+from urllib.parse import parse_qs, urlparse
+
+sys.dont_write_bytecode = True  # the package beside bin/ is read from the checkout, which keeps no __pycache__
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import tyro  # noqa: E402
+
+from yoink import download  # noqa: E402
+from yoink.download import Failed, say  # noqa: E402
+
+LIBRARY = Path.home() / "Documents" / "library"
+SCRIBE = Path(__file__).resolve().parent / "scribe"
+VIDEO_FORMAT = "bv*[height<=1080][vcodec^=avc1]/bv*[height<=1080]"
+"""H.264 first: it decodes several times faster than AV1 or VP9 at the same size."""
+AUDIO_FORMAT = "ba[ext=m4a]/ba"
+DESCRIPTION_LONGEST = 4000
+"""Characters of the video's description scribe is given; the guests come first, the sponsors and links last."""
+YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
+VIDEO_ID = re.compile(r"[\w-]{11}")
+MAYBE_TALK_HOSTS = {"vimeo.com", "player.vimeo.com", "media.ccc.de", "www.twitch.tv", "twitch.tv",
+                    "www.dailymotion.com", "soundcloud.com", "open.spotify.com", "podcasts.apple.com"}
+"""Sites whose links are most often a recording, and sometimes a page about one."""
+MEDIA_SUFFIXES = {".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac", ".mp4", ".mkv", ".webm", ".mov"}
+HEAD_BYTES = 2048
+"""How much of a markdown file to read for its frontmatter."""
+
+
+@dataclass
+class Args:
+    link: Annotated[str, tyro.conf.Positional, tyro.conf.arg(metavar="LINK")]
+    """A link, or a local file."""
+    as_: Annotated[Literal["auto", "talk", "article"], tyro.conf.arg(name="as")] = "auto"
+    """What the link is. auto places a YouTube video as a talk and any other page as an article, and refuses to guess between them."""
+    output_dir: Path = LIBRARY
+    """Parent directory. What is yoinked lands in <output-dir>/<slug>/."""
+    name: str = ""
+    """Directory and file name to use instead of the slug of the title."""
+    again: bool = False
+    """Fetch an article the library already holds once more."""
+    # articles
+    ai: bool = True
+    """Article: yapit's AI extraction, which applies to PDFs only and spends yapit quota."""
+    pages: str = ""
+    """Article: only these pages of a PDF, such as 1-30."""
+    # talks
+    names: list[str] = field(default_factory=list)
+    """Talk: people likely speaking, spelled right, or the ids of people scribe knows by voice; the project's people."""
+    keyterms: list[str] = field(default_factory=list)
+    """Talk: words the transcription should expect; the project's keyterms, which then cost 20% more."""
+    via: Literal["auto", "here", "pc"] = "auto"
+    """Talk: where to download from. auto tries here, then pc."""
+    keep_video: bool = False
+    """Talk: keep the downloaded video in cache/ once the slides are out of it."""
+    slides: bool = True
+    """Talk: find the slides in the video. --no-slides downloads the audio alone."""
+
+
+def main() -> None:
+    args = tyro.cli(Args, description=__doc__)
+    try:
+        yoink(args)
+    except Failed as e:
+        die(str(e))
+    except KeyboardInterrupt:
+        die("interrupted; a second run picks up where this one stopped")
+
+
+def yoink(args: Args) -> None:
+    kind = args.as_ if args.as_ != "auto" else place(args.link)
+    if kind == "talk":
+        talk(args)
+    elif kind == "article":
+        article(args)
+    else:
+        raise Failed(f"{args.link} is {kind}, which yoink does not guess at. "
+                     "--as talk transcribes its audio (about $0.22 an hour); --as article sends it to yapit.")
+
+
+def place(link: str) -> str:
+    """talk or article, or what the link is when it could be either, as part of a sentence."""
+    if Path(link).expanduser().is_file():
+        return "article"
+    url = urlparse(link)
+    if url.scheme not in ("http", "https") or not url.hostname:
+        return "neither a link nor a file here"
+    host = url.hostname.lower()
+    if host in YOUTUBE_HOSTS:
+        return "talk" if youtube_video(link) else "a YouTube link to no one video (yoink playlist takes a playlist)"
+    if host in MAYBE_TALK_HOSTS or Path(url.path).suffix.lower() in MEDIA_SUFFIXES:
+        return "a recording or a page about one"
+    return "article"
+
+
+def youtube_video(link: str) -> str | None:
+    """The id of the one video a YouTube link shows."""
+    url = urlparse(link)
+    if url.hostname == "youtu.be":
+        candidate = url.path.strip("/")
+    elif url.path in ("/watch", "/watch/"):
+        candidate = parse_qs(url.query).get("v", [""])[0]
+    elif m := re.match(r"/(?:live|shorts|embed)/([^/]+)", url.path):
+        candidate = m.group(1)
+    else:
+        return None
+    return candidate if VIDEO_ID.fullmatch(candidate) else None
+
+
+# ---------------------------------------------------------------- articles
+
+
+def article(args: Args) -> None:
+    """The link or file through yapit, as `yapit fetch -o <output-dir> --ai` does."""
+    if not args.again and (there := in_library(args.output_dir, args.link)):
+        say(f"{args.link} is in the library already; --again fetches it once more")
+        print(there)
+        return
+    source = str(Path(args.link).expanduser()) if Path(args.link).expanduser().is_file() else args.link
+    r = subprocess.run(yapit(source, args))
+    if r.returncode:
+        sys.exit(r.returncode)
+
+
+def yapit(source: str, args: Args, *more: str) -> list[str]:
+    """The command that has yapit fetch source into the output directory, with its credentials."""
+    return ["with-secrets", "yapit", "yapit", "fetch", source, "-o", str(args.output_dir.expanduser()),
+            *(["--name", args.name] if args.name else []), *(["--pages", args.pages] if args.pages else []),
+            *(["--ai"] if args.ai else []), *more]
+
+
+def in_library(library: Path, link: str) -> Path | None:
+    """The folder in the library whose markdown names link as its url or source in the frontmatter."""
+    line = re.compile(rf"^(?:url|source):\s*[\"']?{re.escape(link)}[\"']?\s*$", re.M)
+    for md in sorted(library.expanduser().glob("*/*.md")):
+        if md.is_file():
+            with md.open("rb") as f:
+                if line.search(f.read(HEAD_BYTES).decode(errors="replace")):
+                    return md.parent
+    return None
+
+
+# ---------------------------------------------------------------- talks
+
+
+def talk(args: Args) -> None:
+    """The video as a scribe project: its streams downloaded, handed to `scribe make`, and deleted after."""
+    meta, where = download.video_meta(args.link, args.via)
+    folder = args.output_dir.expanduser() / (args.name or slug(meta["title"]))
+    claim(folder, meta)
+    say(f"{meta['title']} ({hms(meta['duration'])}) -> {folder}")
+    up = meta["upload_date"]
+    project = {"title": meta["title"], "url": meta["webpage_url"], "date": f"{up[:4]}-{up[4:6]}-{up[6:]}",
+               "context": f"YouTube title: {meta['title']}\nChannel: {meta['channel']}\nDescription:\n{meta['description'][:DESCRIPTION_LONGEST]}",
+               **({"people": args.names} if args.names else {}), **({"keyterms": args.keyterms} if args.keyterms else {}),
+               "want": ["transcript", "notes", "page", *(["slides"] if args.slides else [])]}
+    toml = folder / "project.toml"
+    if not toml.exists():
+        toml.write_text("".join(f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in project.items()))
+    if (folder / f"{folder.name}.md").exists():
+        download.run([str(SCRIBE), "make", str(folder)], "making the folder again")
+        print(folder)
+        return
+    cache = folder / "cache"
+    files = []
+    if args.slides and not (folder / "figures.json").exists():
+        video = download.cached(cache, "video")
+        if not video:
+            say("downloading the video")
+            video = download.stream(meta, VIDEO_FORMAT, cache, "video", where, args.via)
+        files += ["--video", str(video)]
+    audio = download.cached(cache, "audio")
+    if not audio:
+        say("downloading the audio")
+        audio = download.stream(meta, AUDIO_FORMAT, cache, "audio", where, args.via)
+    if subprocess.run([str(SCRIBE), "make", str(folder), "--audio", str(audio), *files], stdout=subprocess.DEVNULL).returncode:
+        raise Failed(f"scribe make failed; its message is above, and {folder / 'scribe.log'} has the details. "
+                     "Run yoink again once it is fixed: the downloads are kept, and a transcription paid for is never paid again.")
+    audio.unlink()
+    if files and not args.keep_video:
+        Path(files[1]).unlink()
+    print(folder)
+
+
+def claim(folder: Path, meta: dict) -> None:
+    """The folder belongs to this video from now on; one holding another video is refused."""
+    record = folder / "cache" / "talk.json"
+    if record.exists():
+        other = json.loads(record.read_text())
+        if other["id"] != meta["id"]:
+            raise Failed(f"{folder} holds another talk, {other['webpage_url']}. Pick another --name.")
+    elif folder.exists() and any(folder.iterdir()):
+        raise Failed(f"{folder} exists and holds no talk of yoink's. Pick another --name.")
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(json.dumps(meta, ensure_ascii=False, indent=1))
+
+
+# ---------------------------------------------------------------- helpers
+
+
+def die(text: str):
+    sys.exit(f"yoink: {text}")
+
+
+def hms(t: float) -> str:
+    """Seconds as m:ss or h:mm:ss, rounded down as a player's clock is."""
+    t = int(t)
+    h, m, s = t // 3600, t % 3600 // 60, t % 60
+    return f"{h}:{m:02}:{s:02}" if h else f"{m}:{s:02}"
+
+
+def slug(text: str) -> str:
+    return "-".join(re.sub(r"[^a-z0-9]+", " ", text.lower()).split()) or "talk"
+
+
+if __name__ == "__main__":
+    main()

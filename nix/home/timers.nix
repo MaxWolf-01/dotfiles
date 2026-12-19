@@ -428,7 +428,7 @@ in
 
   # --- Talks playlist → library ---
 
-  # bin/yoink-playlist hands each new video to yoink-talk, which needs with-secrets, uv,
+  # bin/yoink-playlist hands each new video to yoink, which needs with-secrets, uv,
   # ffmpeg and claude; the wrapper in .nix-profile picks claude's login (see ownLogin).
   # ssh reaches pc, where the download goes when YouTube refuses the VPN's address.
   systemd.user.services.yoink-playlist = {
