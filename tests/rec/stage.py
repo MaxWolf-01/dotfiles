@@ -4,8 +4,10 @@ tests/rec/fake-bin/pw-record is the microphone: it hears the clock, so the audio
 """
 
 import array
+import atexit
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,7 @@ from check import BIN  # noqa: E402
 
 RATE = 48000
 FAKES = Path(__file__).resolve().parent / "fake-bin"
+BLUETOOTH = ("bluez_input.AC_80_0A_12_34_56.1", "Headset Mic")
 RODE = ("alsa_input.usb-R__DE_Wireless_MICRO_201RXB2608705672-01.analog-stereo", "RØDE Wireless MICRO")
 LAPTOP = ("alsa_input.pci-0000_00_1f.3.analog-stereo", "Built-in Audio Analog Stereo")
 
@@ -53,7 +56,9 @@ class Stage:
             "FAKE_NOTIFY_LOG": str(self.notified),
             "FAKE_MIC_GONE": str(self.gone),
             "REC_FILE_SECONDS": str(file_seconds),
+            "TZ": "Europe/Berlin",
         }
+        atexit.register(self.clear)
 
     def plug(self, nodes: list[dict]) -> None:
         (self.root / "nodes.json").write_text(json.dumps(nodes))
@@ -64,20 +69,29 @@ class Stage:
     def recordings(self) -> list[dict]:
         return json.loads(self.rec("ls", "--json").stdout)
 
-    def recorder_pid(self) -> int:
-        """The recorder of this stage, found by its command line and its runtime directory."""
+    def running(self, program: str) -> list[int]:
+        """The processes of this stage whose command is program, found by their runtime directory."""
+        mine = f"XDG_RUNTIME_DIR={self.env['XDG_RUNTIME_DIR']}".encode()
+        found = []
         for proc in Path("/proc").iterdir():
             try:
                 cmdline = (proc / "cmdline").read_bytes().split(b"\0")
                 environ = (proc / "environ").read_bytes().split(b"\0")
             except (OSError, ValueError):
                 continue
-            if b"_record" in cmdline and f"XDG_RUNTIME_DIR={self.env['XDG_RUNTIME_DIR']}".encode() in environ:
-                return int(proc.name)
-        raise RuntimeError("no recorder runs")
+            if any(Path(os.fsdecode(c)).name == program for c in cmdline[:3]) and mine in environ:
+                found.append(int(proc.name))
+        return found
 
-    def stop_all(self) -> None:
+    def clear(self) -> None:
+        """No recorder of this stage outlives the test, however the test ends."""
         self.rec("stop")
+        for pid in self.running("_record") + self.running("pw-record"):
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+        shutil.rmtree(self.root, ignore_errors=True)
 
 
 def samples(path: Path) -> array.array:

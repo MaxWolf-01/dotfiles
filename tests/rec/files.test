@@ -12,17 +12,18 @@ The recording itself, in real time, is tests/rec/recording.test.
 import hashlib
 import json
 import os
+import pty
+import re
 import subprocess
 import sys
-import time
 from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from stage import LAPTOP, LAPTOP_NODES, RODE, Stage, node  # noqa: E402
+from stage import BLUETOOTH, LAPTOP, LAPTOP_NODES, RODE, Stage, node  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from check import check, finish, needs  # noqa: E402
+from check import BIN, check, finish, needs  # noqa: E402
 
 needs("ffmpeg", "ffprobe")
 
@@ -44,13 +45,20 @@ def near(expected: float, actual: float) -> float:
 
 # --- the microphone
 
-for nodes, expected in ((LAPTOP_NODES + [node(*RODE)], RODE[1]), (LAPTOP_NODES, LAPTOP[1])):
+plugged = {
+    "the RØDE after the laptop's own": (LAPTOP_NODES + [node(*RODE)], RODE[1]),
+    "the RØDE before the laptop's own": ([node(*RODE)] + LAPTOP_NODES, RODE[1]),
+    "the RØDE and a Bluetooth headset": ([node(*RODE), node(*BLUETOOTH)] + LAPTOP_NODES, RODE[1]),
+    "a Bluetooth headset and the laptop's own": (LAPTOP_NODES + [node(*BLUETOOTH)], BLUETOOTH[1]),
+    "the laptop's own alone": (LAPTOP_NODES, LAPTOP[1]),
+}
+for plugged_in, (nodes, expected) in plugged.items():
     stage = Stage(nodes)
     started = stage.rec()
-    check(f"with {len(nodes)} nodes, rec says it records {expected}", True, expected in started.stdout)
-    check(f"with {len(nodes)} nodes, rec status names {expected}", expected,
+    check(f"with {plugged_in}, rec says it records {expected}", True, expected in started.stdout)
+    check(f"with {plugged_in}, rec status names {expected}", expected,
           json.loads(stage.rec("status", "--json").stdout)["microphone"])
-    stage.stop_all()
+    stage.rec("stop")
 
 stage = Stage(LAPTOP_NODES[:1])
 refused = stage.rec()
@@ -69,8 +77,11 @@ check("a second rec while one runs fails", 1, second.returncode)
 check("a second rec says which recording runs", True, second.stderr.startswith("rec: recording ") and
       "nothing new was started" in second.stderr)
 check("a second rec makes no second recording", 1, len(stage.recordings()))
+check("a running recording stays open in rec ls", None, stage.recordings()[0]["end"])
 check("rec status exits 0 while one runs", 0, stage.rec("status", "--quiet").returncode)
-check("rec stop ends it", 0, stage.rec("stop").returncode)
+stopped = stage.rec("stop")
+check("rec stop ends it, and says so", (0, True), (stopped.returncode, stopped.stdout.startswith("stopped ")))
+check("a stopped recording has an end", True, stage.recordings()[0]["end"] is not None)
 check("rec status exits 1 once it ended", 1, stage.rec("status", "--quiet").returncode)
 check("rec stop with nothing running exits 1", 1, stage.rec("stop").returncode)
 
@@ -88,26 +99,55 @@ check("adding the same file twice succeeds", (0, 0), (added.returncode, again.re
 check("adding the same file twice makes one recording", 1, len(stage.recordings()))
 check("an added file's start is its creation_time tag", at("2026-12-19T18:04:12Z"), at(recording["start"]))
 check("an added file's machine defaults to the phone", "phone", recording["machine"])
-check("an added file's id is its start and machine", f"{datetime.fromtimestamp(at('2026-12-19T18:04:12Z')):%Y-%m-%d-%H%M%S}-phone",
-      recording["id"])
+check("an added file's id is its start, on the local clock, and machine", "2026-12-19-190412-phone", recording["id"])
 check("an added file's length is the audio's", 2.5, round(recording["files"][0]["seconds"], 2))
 check("an added recording has ended", at("2026-12-19T18:04:14.5Z"), at(recording["end"]))
 check("an added file is copied in unchanged", before[0],
       hashlib.sha256((Path(stage.rec("path", recording["id"]).stdout.strip()) / tagged.name).read_bytes()).hexdigest())
 
 untagged = tone(stage.root / "memo.flac", 1.5)
-written = time.time() - 3600
+written = at("2026-12-19T10:00:00Z")
 os.utime(untagged, (written, written))
 stage.rec("add", str(untagged), "--from", "watch")
 memo = next(r for r in stage.recordings() if r["machine"] == "watch")
 check("an untagged file starts when it was last written, less its length", 0, near(written - 1.5, at(memo["start"])))
+moved = stage.root / "memo (1).flac"
+moved.write_bytes(untagged.read_bytes())
+again = stage.rec("add", str(moved), "--from", "watch")
+check("the same audio added again under another name and time makes no second recording", (0, 2),
+      (again.returncode, len(stage.recordings())))
 
 # --- rec ls and rec path
 
 listing = stage.rec("ls").stdout.splitlines()
 check("rec ls prints one line per recording, oldest first", [memo["id"], recording["id"]],
       [line.split("\t")[0] for line in listing])
+check("rec ls shows when a recording started and ended", "2026-12-19 19:04 to 2026-12-19 19:04", listing[1].split("\t")[1])
 check("rec ls shows a recording's length", "0:00:02", listing[1].split("\t")[2])
+
+
+def on_a_terminal(*args: str) -> list[str]:
+    """What rec prints to a terminal, its colours taken out."""
+    reader, writer = pty.openpty()
+    subprocess.run([str(BIN / "rec"), *args], env=stage.env,
+                   stdout=writer, stderr=subprocess.DEVNULL, timeout=60)
+    os.close(writer)
+    out = b""
+    while True:
+        try:
+            chunk = os.read(reader, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out += chunk
+    os.close(reader)
+    return re.sub(r"\x1b\[[0-9;]*m", "", out.decode()).splitlines()
+
+
+table = on_a_terminal("ls")
+check("on a terminal, rec ls lines its columns up", [memo["id"], recording["id"]], [line.split("  ")[0] for line in table[:2]])
+check("on a terminal, rec ls ends with how many recordings hold how long", "2 recordings, 0:00:04", table[-1].strip())
 check("rec path prints a recording's folder", str(stage.data / memo["id"]), stage.rec("path", memo["id"]).stdout.strip())
 check("rec path of an unknown id exits 1", 1, stage.rec("path", "2020-01-01-000000-nowhere").returncode)
 

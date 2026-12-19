@@ -37,8 +37,6 @@ Needs pw-dump and pw-record (PipeWire), ffmpeg and ffprobe; holding the machine
 awake needs systemd-run and systemd-inhibit. The recorder's own log is
 $XDG_STATE_HOME/rec/recorder.log.
 
-Environment: REC_FILE_SECONDS, the length of each file (default 60).
-
 Examples:
 
     rec
@@ -112,8 +110,6 @@ class Ls:
 
     json: bool = False
     """Print them as a JSON list of their recording.json."""
-    plain: bool = False
-    """Print tab-separated columns with no colour."""
 
 
 @dataclass
@@ -183,6 +179,7 @@ LOG = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
 # An abstract socket: it goes when the recorder does, however it ends, so it is also what says one runs.
 ADDRESS = "\0rec:" + RUNTIME
+# Shorter in the tests, which cannot wait a minute for a file.
 FILE_SECONDS = float(os.environ.get("REC_FILE_SECONDS", "60"))
 RATE = 48000
 FILE_NAME = "%04d.flac"
@@ -248,31 +245,32 @@ def describe(state: dict) -> str:
             return f"recording {state['id']} from {state['microphone']}, {so_far} so far"
         case "paused":
             return f"paused {state['id']} after {so_far}; rec resume goes on"
-        case _:
+        case "stopped":
+            return f"stopped {state['id']} after {so_far}"
+        case "microphone-gone":
             return (f"{state['microphone']} went away from {state['id']} after {so_far}; "
                     "plug it back in and rec resume, or rec stop")
 
 
 def ls(cmd: Ls) -> None:
     settle()
-    recordings = sorted(all_recordings(), key=lambda r: r["start"])
+    recordings = sorted(all_recordings(), key=lambda r: dt.datetime.fromisoformat(r["start"]))
     if cmd.json:
         print(json.dumps(recordings))
         return
     rows = [
-        (r["id"], r["start"][:16].replace("T", " "), clock(sum(f["seconds"] for f in r["files"])),
-         r["microphone"] or f"from {r['machine']}", "" if r["end"] else "open")
+        (r["id"], f"{minute(r['start'])} to {minute(r['end']) if r['end'] else 'now'}",
+         clock(sum(f["seconds"] for f in r["files"])), r["microphone"] or f"from {r['machine']}")
         for r in recordings
     ]
-    if cmd.plain or not sys.stdout.isatty() or os.environ.get("NO_COLOR"):
+    if not sys.stdout.isatty() or os.environ.get("NO_COLOR"):
         for row in rows:
             print("\t".join(row))
         return
     widths = [max((len(row[i]) for row in rows), default=0) for i in range(len(rows[0]) if rows else 0)]
     for row in rows:
         cells = [cell.ljust(w) for cell, w in zip(row, widths)]
-        print(f"\033[1m{cells[0]}\033[0m  \033[2m{cells[1]}\033[0m  {cells[2]}  \033[2m{cells[3]}\033[0m  "
-              f"\033[33m{cells[4]}\033[0m".rstrip())
+        print(f"\033[1m{cells[0]}\033[0m  \033[2m{cells[1]}\033[0m  {cells[2]}  \033[2m{cells[3]}\033[0m".rstrip())
     total = clock(sum(f["seconds"] for r in recordings for f in r["files"]))
     print(f"\033[2m{len(rows)} recordings, {total}\033[0m")
 
@@ -288,6 +286,9 @@ def folder_of(rec_id: str) -> Path:
 def add(file: Path, machine: str) -> None:
     if not file.is_file():
         fail(f"{file} is not a file")
+    if same := added_already(file):
+        print(f"{file} is recording {same} already")
+        return
     seconds = audio_seconds(file)
     if seconds is None:
         fail(f"ffmpeg finds no audio in {file}")
@@ -295,9 +296,6 @@ def add(file: Path, machine: str) -> None:
     rec_id = f"{id_time(begin)}-{machine}"
     folder = DATA / rec_id
     if folder.exists():
-        if filecmp.cmp(file, folder / file.name, shallow=False) if (folder / file.name).is_file() else False:
-            print(f"{file} is recording {rec_id} already")
-            return
         fail(f"a recording {rec_id} exists already, from another file")
     DATA.mkdir(parents=True, exist_ok=True)
     # Built aside and renamed in whole, so the recording appears complete or not at all.
@@ -313,6 +311,17 @@ def add(file: Path, machine: str) -> None:
         shutil.rmtree(building)
         fail(f"a recording {rec_id} appeared while this one was added; run rec add again")
     print(f"added {file} as {rec_id}")
+
+
+def added_already(file: Path) -> str | None:
+    """The id of the recording added from a file with the same bytes, under whatever name or time it came."""
+    size = file.stat().st_size
+    for recording in all_recordings():
+        for f in recording["files"] if recording["microphone"] is None else []:
+            copy = DATA / recording["id"] / f["file"]
+            if copy.stat().st_size == size and filecmp.cmp(file, copy, shallow=False):
+                return recording["id"]
+    return None
 
 
 # --- the recorder: one process per recording, started by `rec`, controlled through ADDRESS
@@ -361,6 +370,9 @@ def record() -> None:
     except FileExistsError:
         announce({"error": f"a recording {rec_id} exists already; try again in a second"})
         return
+    # Held until this process ends, however it ends: what tells settle() the recording is still being made.
+    # Taken before recording.json exists, which is what settle() looks for.
+    fcntl.flock(os.open(folder, os.O_RDONLY), fcntl.LOCK_EX)
     recording = {"id": rec_id, "machine": machine, "microphone": description, "start": stamp(began),
                  "end": None, "files": []}
     write(folder, recording)
@@ -390,7 +402,11 @@ def record() -> None:
         """One request; False once the recording has ended."""
         nonlocal take, state
         with conn:
-            request = conn.makefile().readline().strip()
+            conn.settimeout(5)
+            try:
+                request = conn.makefile().readline().strip()
+            except OSError:
+                return True
             do = {"toggle": "pause" if state == "recording" else "resume"}.get(request, request)
             reply = None
             if do == "pause" and state == "recording":
@@ -407,7 +423,12 @@ def record() -> None:
             elif do == "stop":
                 end_take()
                 withdraw()
-            conn.sendall((json.dumps(reply or reply_for(take)) + "\n").encode())
+                state = "stopped"
+            try:
+                conn.sendall((json.dumps(reply or reply_for(take)) + "\n").encode())
+            except OSError as e:
+                # The client hung up; what it asked for is done all the same.
+                print(f"{stamp(time.time())} {rec_id}: no reply to {request}: {e}", file=sys.stderr, flush=True)
             return do != "stop"
 
     def on_term(*_):
@@ -580,20 +601,24 @@ def write(folder: Path, recording: dict) -> None:
 
 
 def settle() -> None:
-    """Close every recording whose recorder is gone: list the files it left and give it an end."""
-    if not DATA.is_dir():
-        return
-    running = ask("status")
-    live = running["id"] if running else None
-    lock = os.open(DATA, os.O_RDONLY)
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        for path in DATA.glob("*/recording.json"):
+    """Close every recording whose recorder is gone: list the files it left and give it an end.
+
+    A recorder holds a lock on its folder while it lives; one being closed by another rec is left to it."""
+    for path in DATA.glob("*/recording.json"):
+        if json.loads(path.read_text())["end"] is not None:
+            continue
+        lock = os.open(path.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(lock)
+            continue
+        try:
             recording = json.loads(path.read_text())
-            if recording["end"] is None and recording["id"] != live:
+            if recording["end"] is None:
                 close(path.parent, recording)
-    finally:
-        os.close(lock)
+        finally:
+            os.close(lock)
 
 
 def close(folder: Path, recording: dict) -> None:
@@ -639,6 +664,10 @@ def stamp(t: float) -> str:
 
 def id_time(t: float) -> str:
     return dt.datetime.fromtimestamp(t).strftime("%Y-%m-%d-%H%M%S")
+
+
+def minute(iso: str) -> str:
+    return iso[:16].replace("T", " ")
 
 
 def clock(seconds: float) -> str:

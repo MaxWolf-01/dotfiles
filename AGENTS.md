@@ -211,7 +211,7 @@ reads from the copy `jarvis-sync` ships. The backup key stays on the laptop.
 
 ## Recordings
 
-`rec` records the best microphone plugged in, and `rec path` is the one place that knows where a recording's audio is; `rec --help` says how.
+`rec` records the best microphone plugged in; `rec --help` says how.
 
 ## Knowledge Base Publishing
 
