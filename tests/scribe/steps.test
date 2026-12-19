@@ -1,0 +1,369 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: full-path (ffmpeg, a transcription service on localhost)
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["tyro>=1.0.14"]
+# ///
+"""Check scribe's steps alone and `scribe make` over recordings: what is paid for, what runs again,
+and that the transcript keeps the clock. Run it directly; no framework.
+
+Nothing pays, calls a model or needs the network. The transcription service is a server on
+localhost that answers each request with one word a second of the audio it was sent, each
+word named after the request and the second (b3 is the second request's fourth word), and
+two voices taking turns every five words. Claude, `rec` and the fingerprint model are stubs first on PATH:
+the model hears the voices $SCRIBE_TEST_VOICES says, or none, and `rec path ID` prints the
+recording's folder under the work directory. A recording is tone, in files of a few seconds,
+with the recording.json `rec` writes.
+
+Examples:
+
+    tests/scribe/steps.test
+    tests/scribe/steps.test --only clock --keep
+"""
+
+import datetime as dt
+import email.parser
+import hashlib
+import http.server
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import tyro
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from check import expect, finish, prop, run_properties  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIBE = REPO / "bin" / "scribe"
+FIXTURE = REPO / "tests" / "fixtures" / "scribe"
+TZ = dt.timezone(dt.timedelta(hours=1))
+DAY = dt.datetime(2026, 12, 19, tzinfo=TZ)
+
+REC_STUB = r"""#!/usr/bin/env bash
+# Stands in for rec: `rec path ID` prints the recording's folder.
+[ "$1" = path ] && [ -d "$SCRIBE_TEST_RECORDINGS/$2" ] || { echo "stub rec: no recording $2" >&2; exit 1; }
+echo "$SCRIBE_TEST_RECORDINGS/$2"
+"""
+
+MODEL_RUNS_STUB = r"""#!/usr/bin/env bash
+while [ "$1" != -- ]; do shift; done
+shift
+exec "$@"
+"""
+
+CLAUDE_STUB = r"""#!/usr/bin/env python3
+# Stands in for Claude: names each voice it is asked about from $SCRIBE_TEST_NAMES ({voice label: [name, named]}),
+# else leaves it unnamed; cleans by upper-casing each new turn; writes notes from the fixture. Logs each call by kind.
+import json, os, re, sys
+args = sys.argv[1:]
+schema = args[args.index("--json-schema") + 1]
+prompt = sys.stdin.read()
+kind = "notes" if '"quotes"' in schema else "names" if '"voices"' in schema else "clean"
+open(os.environ["SCRIBE_TEST_CALLS"], "a").write(f"claude {kind}\n")
+if kind == "names":
+    names = json.loads(os.environ.get("SCRIBE_TEST_NAMES") or "{}")
+    asked = re.findall(r"^- (\S+):", prompt.split("Transcript:")[0], re.M)
+    out = {"voices": [{"voice": v, "kind": "person", "name": names.get(v, ["", False])[0], "named": names.get(v, ["", False])[1],
+                       "confidence": "high", "evidence": []} for v in asked]}
+elif kind == "clean":
+    new = prompt.split("New raw turns:\n", 1)[1]
+    out = {"turns": [{"turn": m[0], "text": m[1].upper()} for m in re.findall(r"^(t\d+) \[[^\]]+\] [^:]+: (.*)$", new, re.M)]}
+else:
+    out = json.load(open(os.path.join(os.environ["SCRIBE_TEST_FIXTURE"], "analysis.json")))
+    out.update(quotes=[], chapters=[], people=[], summary="Notes.", follow_ups=[], open_threads=[], mentions=[])
+print(json.dumps({"type": "result", "is_error": False, "total_cost_usd": 0, "structured_output": out}))
+"""
+
+
+@dataclass
+class Args:
+    only: list[str] = field(default_factory=list)
+    """Run only the properties whose name holds one of these strings."""
+    keep: bool = False
+    """Keep the work directory and print where it is."""
+
+
+class Service(http.server.ThreadingHTTPServer):
+    """The transcription service: one word a second of the audio sent, named by request and second."""
+
+    def __init__(self):
+        self.requests: list[dict] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(handler) -> None:
+                body = handler.rfile.read(int(handler.headers["Content-Length"]))
+                message = email.parser.BytesParser().parsebytes(f"Content-Type: {handler.headers['Content-Type']}\r\n\r\n".encode() + body)
+                audio = next(p.get_payload(decode=True) for p in message.get_payload() if p.get_filename())
+                with tempfile.NamedTemporaryFile(suffix=".flac") as f:
+                    f.write(audio)
+                    f.flush()
+                    seconds = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f.name],
+                                                   capture_output=True, text=True).stdout)
+                tag = chr(ord("a") + len(self.requests))
+                self.requests.append({"seconds": seconds})
+                words = []
+                for k in range(int(seconds)):
+                    voice = f"speaker_{k // 5 % 2}"
+                    words += [{"text": f"{tag}{k}", "start": k + 0.1, "end": k + 0.6, "type": "word", "speaker_id": voice},
+                              {"text": " ", "start": k + 0.6, "end": k + 1.1, "type": "spacing", "speaker_id": voice}]
+                out = json.dumps({"language_code": "eng", "words": words, "transcription_id": tag}).encode()
+                handler.send_response(200)
+                handler.send_header("Content-Length", str(len(out)))
+                handler.end_headers()
+                handler.wfile.write(out)
+
+            def log_message(handler, *args) -> None:
+                pass
+
+        super().__init__(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server_address[1]}/v1/speech-to-text"
+
+
+class Work:
+    def __init__(self, root: Path):
+        self.root = root
+        stubs = root / "stubs"
+        stubs.mkdir()
+        for name, text in (("rec", REC_STUB), ("model-runs", MODEL_RUNS_STUB), ("claude", CLAUDE_STUB)):
+            (stubs / name).write_text(text)
+            (stubs / name).chmod(0o755)
+        self.stubs = stubs
+        self.calls = root / "calls.log"
+        self.calls.touch()
+        self.recordings = root / "recordings"
+        self.recordings.mkdir()
+        self.service = Service()
+        subprocess.run([str(SCRIBE), "--help"], capture_output=True, timeout=600)  # uv resolves the dependencies once
+
+    def env(self, **extra: str) -> dict[str, str]:
+        return {**os.environ, "PATH": f"{self.stubs}:{os.environ['PATH']}", "XDG_DATA_HOME": str(self.root / "data"),
+                "XDG_STATE_HOME": str(self.root / "state"), "ELEVENLABS_API_KEY": "test", "SCRIBE_API_URL": self.service.url,
+                "SCRIBE_EMBED": str(FIXTURE / "embed-by-label.py"), "SCRIBE_TEST_VOICES": str(self.root / "no-voices.json"),
+                "SCRIBE_TEST_CALLS": str(self.calls), "SCRIBE_TEST_FIXTURE": str(FIXTURE), "SCRIBE_TEST_RECORDINGS": str(self.recordings),
+                "UV_OFFLINE": "1", **extra}
+
+    def scribe(self, *args: str, stdin: str | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
+        (self.root / "no-voices.json").write_text("[]")
+        r = subprocess.run([str(SCRIBE), *args], env=self.env(**(env or {})), input=stdin, capture_output=True, text=True, timeout=600)
+        expect(r.returncode == 0, f"scribe {' '.join(args)} exited {r.returncode}: {(r.stderr or r.stdout)[-1500:]}")
+        return r
+
+    def recording(self, rid: str, start: dt.datetime, lengths: list[float], running: bool = False, gaps: list[float] = ()) -> Path:
+        """A recording of tone in files of these lengths, the nth file starting gaps[n] seconds after the one before ends."""
+        folder = self.recordings / rid
+        folder.mkdir(exist_ok=True)
+        files, at = [], start
+        for n, seconds in enumerate(lengths):
+            name = f"{n + 1:04}.flac"
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"sine=frequency={300 + 40 * n}:duration={seconds}",
+                            "-ac", "1", "-ar", "16000", "-c:a", "flac", "-metadata", f"title={rid}", str(folder / name)], check=True)
+            files.append({"file": name, "start": at.isoformat(timespec="milliseconds"), "seconds": seconds})
+            at += dt.timedelta(seconds=seconds + (gaps[n] if n < len(gaps) else 0))
+        (folder / "recording.json").write_text(json.dumps({
+            "id": rid, "machine": "test", "microphone": None, "start": start.isoformat(timespec="milliseconds"),
+            "end": None if running else at.isoformat(timespec="milliseconds"), "files": files}))
+        return folder
+
+    def project(self, name: str, toml: str) -> Path:
+        out = self.root / name
+        out.mkdir(exist_ok=True)
+        (out / "project.toml").write_text(toml)
+        return out
+
+    def mark(self) -> tuple[int, int]:
+        return len(self.calls.read_text().splitlines()), len(self.service.requests)
+
+    def since(self, mark: tuple[int, int]) -> tuple[list[str], list[dict]]:
+        return self.calls.read_text().splitlines()[mark[0]:], self.service.requests[mark[1]:]
+
+
+def lines(folder: Path) -> list[tuple[str, str]]:
+    """(time, words) of every turn of the project's transcript."""
+    md = (folder / f"{folder.name}.md").read_text()
+    return re.findall(r"^\[([\d:]+)\] \*\*[^*]+:\*\* (.*)$", md, re.M)
+
+
+def stamp(t: dt.datetime) -> str:
+    return t.strftime("%H:%M:%S")
+
+
+def mtimes(folder: Path) -> dict[str, int]:
+    return {str(f.relative_to(folder)): f.stat().st_mtime_ns for f in folder.rglob("*") if f.is_file() and f.name != "scribe.log"}
+
+
+# --- the properties
+
+
+@prop("words, voices and clean compose in a pipe on a recording's folder, with no project")
+def pipe(w: Work) -> None:
+    folder = w.recording("pipe", DAY.replace(hour=9), [6.0, 6.0])
+    words = w.scribe("words", str(folder)).stdout
+    conv = w.scribe("voices", "-", str(folder), stdin=words).stdout
+    clean = w.scribe("clean", "-", stdin=conv).stdout
+    said = [x["text"] for x in json.loads(words)["words"] if x["type"] == "word"]
+    expect([x[1:] for x in said] == [str(k) for k in range(12)] and len({x[0] for x in said}) == 1, f"words heard {said}")
+    expect("**" in clean and re.search(r"\b[A-Z]0\b", clean), f"the clean-up is {clean[:300]!r}")
+    expect(json.loads(conv)["turns"][0]["text"].startswith(said[0]), "the conversation is not made of the words")
+
+
+@prop("two recordings and a stretch of a third make one transcript in the clock's order, each turn at its clock time")
+def clock(w: Work) -> None:
+    a0, b0, c0 = DAY.replace(hour=10), DAY.replace(hour=10, second=6), DAY.replace(hour=10, minute=5, second=30)
+    w.recording("a", a0, [4.0, 4.0])
+    w.recording("b", b0, [5.0])
+    w.recording("c", c0, [60.0, 60.0])
+    out = w.project("clock", 'title = "Clock"\nrecordings = ["a", "b", "c#10:06-10:07"]\nwant = ["transcript"]\n')
+    first = len(w.service.requests)
+    w.scribe("make", str(out))
+    tag = [chr(ord("a") + first + n) for n in range(3)]  # the service names a word after the request it answered
+    said = {}
+    for start, tag, n in ((a0, tag[0], 8), (b0, tag[1], 5), (c0 + dt.timedelta(seconds=30), tag[2], 60)):
+        for k in range(n):
+            said[f"{tag}{k}"] = start + dt.timedelta(seconds=k + 0.1)
+    got = lines(out)
+    every = [x for _, text in got for x in text.split()]
+    expect(sorted(every) == sorted(said), f"the transcript holds {every[:20]}..., not every word once")
+    for time, text in got:
+        first = text.split()[0]
+        expect(time == stamp(said[first]), f"the turn starting {first} is shown at {time}, and was said at {stamp(said[first])}")
+    order = [said[x] for x in every]
+    expect(order == sorted(order), "the transcript is not in the order of the clock")
+    conv = json.loads((out / "conversation.json").read_text())
+    expect(round(conv["meta"]["duration"]) == 71, f"the project's time is {conv['meta']['duration']} s, not the 71 s recorded, gaps cut")
+
+
+@prop("a second make runs no step, a change to the list reruns only what it touches, and --again notes reruns the notes and the page")
+def reruns(w: Work) -> None:
+    w.recording("r1", DAY.replace(hour=11), [5.0])
+    w.recording("r2", DAY.replace(hour=12), [5.0])
+    out = w.project("reruns", 'recordings = ["r1"]\nwant = ["transcript", "notes", "page"]\n')
+    w.scribe("make", str(out))
+    before = mtimes(out)
+    mark = w.mark()
+    r = w.scribe("make", str(out))
+    expect(w.since(mark) == ([], []) and mtimes(out) == before, f"the second make called {w.since(mark)} or wrote a file")
+    expect("nothing to make" in r.stderr, "the second make did not say it had nothing to make")
+
+    (out / "project.toml").write_text('recordings = ["r1", "r2"]\nwant = ["transcript", "notes", "page"]\n')
+    words_r1 = (out / "cache" / "words" / "r1.json").stat().st_mtime_ns
+    mark = w.mark()
+    w.scribe("make", str(out))
+    calls, requests = w.since(mark)
+    expect(len(requests) == 1 and round(requests[0]["seconds"]) == 5, f"adding r2 sent {requests}, not r2's 5 s alone")
+    expect((out / "cache" / "words" / "r1.json").stat().st_mtime_ns == words_r1, "adding r2 made r1's words again")
+
+    mark = w.mark()
+    r = w.scribe("make", str(out), "--again", "notes")
+    calls, requests = w.since(mark)
+    expect(calls == ["claude notes", "claude notes"] and not requests, f"--again notes called {calls} and sent {requests}")
+    expect("made notes, page" in r.stderr, f"--again notes made {r.stderr.strip().splitlines()[-2:]}")
+
+
+@prop("a recording transcribed while it runs and again once it has ended sends no second twice, and no word is lost or doubled")
+def running(w: Work) -> None:
+    folder = w.recording("live", DAY.replace(hour=14), [20.0, 20.0, 20.0], running=True)
+    mark = w.mark()
+    first = json.loads(w.scribe("words", str(folder)).stdout)
+    rec = json.loads((folder / "recording.json").read_text())
+    w.recording("live", DAY.replace(hour=14), [20.0, 20.0, 20.0, 20.0])
+    second = json.loads(w.scribe("words", str(folder)).stdout)
+    third = json.loads(w.scribe("words", str(folder)).stdout)
+    _, requests = w.since(mark)
+    sent = [r["seconds"] for r in requests]
+    expect(len(sent) == 2, f"{len(sent)} requests, not one while it ran and one after")
+    expect(abs(sum(sent) - 80.0) < 0.1, f"{sum(sent):.2f} s of audio sent for a recording of 80 s")
+    expect(50 <= first["to"] <= 60 and abs(sent[0] - first["to"]) < 0.05, f"the running recording's piece ended at {first['to']} s, sent {sent[0]}")
+    starts = [x["start"] for x in second["words"] if x["type"] == "word"]
+    expect(starts == sorted(set(starts)), "words are doubled or out of order across the join")
+    gaps = [b - a for a, b in zip(starts, starts[1:])]
+    expect(max(gaps) < 1.5, f"a word is missing: {max(gaps):.2f} s pass without one")
+    expect([x["text"] for x in first["words"]] == [x["text"] for x in second["words"]][: len(first["words"])], "the words of the running recording changed")
+    expect(third == second and rec["end"] is None, "a third run on the ended recording gave other words")
+
+
+@prop("a person named in one project is recognised by voice in a second without asking Claude, and two people called Alex stay two")
+def voices_carry_over(w: Work) -> None:
+    w.recording("first", DAY.replace(hour=15), [60.0])
+    w.recording("second", DAY.replace(hour=16), [60.0])
+    heard = w.root / "voices-ab.json"
+    heard.write_text(json.dumps([[k, k + 1, "ortner" if k // 5 % 2 else "semf"] for k in range(0, 61)]))
+    env = {"SCRIBE_TEST_VOICES": str(heard)}
+    one = w.project("first", 'recordings = ["first"]\nwant = ["transcript"]\n')
+    w.scribe("make", str(one), env={**env, "SCRIBE_TEST_NAMES": json.dumps({"speaker_0": ["Alex", True], "speaker_1": ["Jason", True]})})
+    kept = tomllib.loads((one / "project.toml").read_text())["people"]
+    expect(sorted(kept) == ["alex", "jason"], f"the first project keeps {kept}")
+    mark = w.mark()
+    two = w.project("second", 'recordings = ["second"]\npeople = ["alex", "jason"]\nwant = ["transcript"]\n')
+    w.scribe("make", str(two), env=env)
+    calls, _ = w.since(mark)
+    expect("claude names" not in calls, f"the second project asked Claude to name voices it knows: {calls}")
+    names = sorted(sp["name"] for sp in json.loads((two / "conversation.json").read_text())["speakers"])
+    expect(names == ["Alex", "Jason"], f"the second project's speakers are {names}")
+
+    w.scribe("people", "jason", "--name", "Alex")
+    w.scribe("make", str(two))
+    conv = json.loads((two / "conversation.json").read_text())
+    expect([sp["name"] for sp in conv["speakers"]] == ["Alex", "Alex"] and len({sp["id"] for sp in conv["speakers"]}) == 2,
+           f"two people called Alex are {conv['speakers']}")
+    md = (two / "second.md").read_text()
+    expect("**Alex:**" in md and "**Jason:**" not in md, "the transcript does not show both as Alex")
+
+
+@prop("the clean-up and the notes leave the raw transcript as it was")
+def raw_stays(w: Work) -> None:
+    w.recording("raw", DAY.replace(hour=17), [8.0])
+    out = w.project("raw", 'recordings = ["raw"]\nwant = ["transcript", "clean", "notes", "page"]\n')
+    w.scribe("make", str(out))
+    conv = (out / "conversation.json").read_bytes()
+    md = (out / "raw.md").read_text().split("(report.html)\n", 1)[1]
+    expect(re.search(r"\b[A-Z]0\b", (out / "clean.md").read_text()), "the clean-up was not written to clean.md")
+    w.scribe("make", str(out), "--again", "clean", "notes")
+    expect((out / "conversation.json").read_bytes() == conv, "the clean-up or the notes changed conversation.json")
+    expect((out / "raw.md").read_text().split("(report.html)\n", 1)[1] == md, "the clean-up or the notes changed the transcript")
+    expect(not re.search(r"\b[A-Z]0\b", (out / "raw.md").read_text()), "the clean-up reached the raw transcript")
+
+
+@prop("a talk given its audio and video gets its transcript, slides, notes and page, and with both files gone make still rebuilds the page")
+def talk(w: Work) -> None:
+    audio, video = w.root / "talk.m4a", w.root / "talk.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=12", "-c:a", "aac", str(audio)], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "smptebars=size=1280x720:rate=10:duration=6", "-f", "lavfi",
+                    "-i", "pal100bars=size=1280x720:rate=10:duration=6", "-filter_complex", "[0][1]concat=n=2:v=1",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(video)], check=True)
+    out = w.project("talk", 'url = "https://example.org/talk"\ntitle = "A talk"\n')
+    w.scribe("make", str(out), "--audio", str(audio), "--video", str(video))
+    figures = json.loads((out / "figures.json").read_text())
+    expect(figures and all((out / f["file"]).exists() for f in figures), f"the talk's slides are {figures}")
+    for made in ("talk.md", "analysis.json", "analysis.md", "report.html", "audio.opus"):
+        expect((out / made).exists(), f"the talk has no {made}")
+    expect("![" in (out / "talk.md").read_text(), "the transcript shows no slide")
+    audio.unlink()
+    video.unlink()
+    page = (out / "report.html").stat().st_mtime_ns
+    mark = w.mark()
+    w.scribe("make", str(out), "--again", "page")
+    expect((out / "report.html").stat().st_mtime_ns != page and w.since(mark) == ([], []), "with its files gone, make did not rebuild the page alone")
+
+
+def main(args: Args) -> None:
+    with tempfile.TemporaryDirectory(prefix="scribe-steps-", delete=not args.keep) as tmp:
+        work = Work(Path(tmp))
+        run_properties(lambda check: check(work), args.only)
+        work.service.shutdown()
+        if args.keep:
+            print(f"\nkept {tmp}")
+    finish()
+
+
+if __name__ == "__main__":
+    main(tyro.cli(Args, description=__doc__))

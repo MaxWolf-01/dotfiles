@@ -1,0 +1,136 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: full-path (ffmpeg)
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""Check scribe/projects-from-folders.py on copies of a conversation's folder and a talk's, as `scribe run`
+left them: each becomes a project whose `scribe make` pays for nothing and changes none of what was made.
+Run it directly; no framework.
+
+The folders are made from the fixture of page.test by `scribe make`, then given the files `scribe run` kept
+(cache/source.json, cache/scribe.json, the recording) and stripped of what make keeps. `rec` is a stub that
+keeps recordings under the work directory; Claude and the fingerprint model are stubs that log being called,
+and make runs without a network.
+"""
+
+import gzip
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from check import check, finish  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIBE = REPO / "bin" / "scribe"
+ONE_OFF = REPO / "scribe" / "projects-from-folders.py"
+FIXTURE = REPO / "tests" / "fixtures" / "scribe"
+
+REC_STUB = r"""#!/usr/bin/env bash
+# Stands in for rec: `add FILE --from M` copies the file into a recording of its own, `path ID` prints its folder.
+case "$1" in
+  add) id="2026-05-05-120000-$4"; d="$SCRIBE_TEST_RECORDINGS/$id"
+       [ -d "$d" ] && { echo "$2 is recording $id already"; exit 0; }
+       mkdir -p "$d" && cp "$2" "$d/" && secs=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$2")
+       printf '{"id":"%s","machine":"%s","microphone":null,"start":"2026-05-05T12:00:00.000+02:00","end":"2026-05-05T12:10:00.000+02:00","files":[{"file":"%s","start":"2026-05-05T12:00:00.000+02:00","seconds":%s}]}' \
+         "$id" "$4" "$(basename "$2")" "$secs" > "$d/recording.json"
+       echo "added $2 as $id" ;;
+  path) echo "$SCRIBE_TEST_RECORDINGS/$2" ;;
+esac
+"""
+LOGGING_STUB = """#!/usr/bin/env bash
+echo "$(basename "$0")" >> "$SCRIBE_TEST_CALLS"
+exit 1
+"""
+
+
+def sha(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+with tempfile.TemporaryDirectory(prefix="scribe-one-off-") as tmp:
+    root = Path(tmp)
+    stubs = root / "stubs"
+    stubs.mkdir()
+    for name, text in (("rec", REC_STUB), ("claude", LOGGING_STUB), ("model-runs", LOGGING_STUB), ("embed", LOGGING_STUB)):
+        (stubs / name).write_text(text)
+        (stubs / name).chmod(0o755)
+    calls = root / "calls.log"
+    calls.touch()
+    env = {**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}", "XDG_DATA_HOME": str(root / "data"), "XDG_STATE_HOME": str(root / "state"),
+           "SCRIBE_TEST_RECORDINGS": str(root / "recordings"), "SCRIBE_TEST_CALLS": str(calls), "SCRIBE_EMBED": str(stubs / "embed"), "UV_OFFLINE": "1"}
+    response = json.loads(gzip.decompress((FIXTURE / "scribe.json.gz").read_bytes()))
+    recording = root / "Artemis II backup crew.flac"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"sine=frequency=220:duration={response['audio_duration_secs']}",
+                    "-ac", "1", "-ar", "16000", "-c:a", "flac", str(recording)], check=True)
+
+    # what `scribe run` left: the outputs, and in cache/ the source record and the response; made here by the page step
+    made = root / "made"
+    made.mkdir()
+    words = {"audio": [{"file": str(recording), "sha256": sha(recording), "seconds": 600.0, "clock": None}], "from": 0.0, "to": 600.0,
+             "language": "eng", "transcription": "ElevenLabs Scribe v2", "words": response["words"]}
+    (made / "words.json").write_text(json.dumps(words))
+    heard = root / "heard.json"
+    heard.write_text(json.dumps([[x["start"], x["end"], x["speaker_id"]] for x in response["words"] if x["type"] == "word"]))
+    names = {"speaker_0": "Leah", "speaker_1": "Andre", "speaker_2": "Jenni"}
+    claude_names = root / "claude-names"
+    claude_names.mkdir()
+    (claude_names / "claude").write_text("#!/usr/bin/env bash\ncat > /dev/null\nprintf '{\"is_error\":false,\"structured_output\":%s}' \"$NAMES\"\n")
+    (claude_names / "model-runs").write_text('#!/usr/bin/env bash\nwhile [ "$1" != -- ]; do shift; done; shift; exec "$@"\n')
+    for f in claude_names.iterdir():
+        f.chmod(0o755)
+    conv = subprocess.run([str(SCRIBE), "voices", str(made / "words.json"), str(recording)], capture_output=True, text=True, check=True, env={
+        **env, "PATH": f"{claude_names}:{env['PATH']}", "SCRIBE_EMBED": str(FIXTURE / "embed-by-label.py"), "SCRIBE_TEST_VOICES": str(heard),
+        "NAMES": json.dumps({"voices": [{"voice": v, "kind": "person", "name": n, "confidence": "high", "evidence": []} for v, n in names.items()]})}).stdout
+    conv = json.loads(conv)
+    conv["meta"].update(source=recording.name, date="2026-05-05")
+    analysis = json.loads((FIXTURE / "analysis.json").read_text())
+
+    def legacy(name: str, url: str = "") -> Path:
+        folder = root / name
+        (folder / "cache").mkdir(parents=True)
+        (folder / "conversation.json").write_text(json.dumps({**conv, "meta": {**conv["meta"], **({"url": url} if url else {})}}))
+        (folder / "analysis.json").write_text(json.dumps(analysis))
+        for form, out in (("transcript", f"{name}.md"), ("analysis", "analysis.md"), ("html", "report.html")):
+            (folder / out).write_text(subprocess.run([str(SCRIBE), "page", str(folder / "conversation.json"), "--notes", str(folder / "analysis.json"),
+                                                      "--as", form, "--name", name], capture_output=True, text=True, check=True, env=env).stdout)
+        subprocess.run(["ffmpeg", "-v", "error", "-i", str(recording), "-c:a", "libopus", "-b:a", "24k", str(folder / "audio.opus")], check=True)
+        (folder / "cache" / "scribe.json").write_text(json.dumps(response))
+        (folder / "cache" / "source.json").write_text(json.dumps({
+            "name": recording.name, "sha256": sha(recording), "duration": 600.0, "date": "2026-05-05", "names": ["Leah"], "keyterms": [],
+            "language": "auto", "me": "", "url": url, "context": "", "titled": True, "placed": False}))
+        if not url:
+            shutil.copy(recording, folder / recording.name)
+        return folder
+
+    folders = [legacy("2026-05-05-a-conversation"), legacy("a-talk", "https://www.nasa.gov/podcasts/houston-we-have-a-podcast/artemis-ii-backup-crew/")]
+    before = {f: {str(p.relative_to(f)): sha(p) for p in f.rglob("*") if p.is_file()} for f in folders}
+    calls.write_text("")
+    r = subprocess.run([sys.executable, str(ONE_OFF), str(root)], capture_output=True, text=True, env=env)
+    check("the one-off converts both folders", (0, ""), (r.returncode, r.stderr))
+    for f in folders:
+        now = {str(p.relative_to(f)): sha(p) for p in f.rglob("*") if p.is_file()}
+        check(f"{f.name}: it adds project.toml and changes nothing else", {**before[f], "project.toml": now.get("project.toml")}, now)
+    conversation, talk = (tomllib.loads((f / "project.toml").read_text()) for f in folders)
+    check("the conversation lists the recording rec add made of its copy", ["2026-05-05-120000-phone"], conversation.get("recordings"))
+    check("the conversation's recording stays in its folder", True, (folders[0] / recording.name).exists())
+    check("the talk names its url", True, talk.get("url", "").startswith("https://www.nasa.gov/"))
+
+    for f in folders:
+        kept = {str(p.relative_to(f)): sha(p) for p in f.rglob("*") if p.is_file() and "cache" not in p.parts and p.name != "scribe.log"}
+        r = subprocess.run(["unshare", "-rn", str(SCRIBE), "make", str(f)], capture_output=True, text=True, env=env)
+        check(f"{f.name}: scribe make runs without a network", (0, ""), (r.returncode, r.stderr.split("scribe:")[1] if "scribe:" in r.stderr else ""))
+        check(f"{f.name}: and calls neither Claude nor the fingerprint model", "", calls.read_text())
+        now = {str(p.relative_to(f)): sha(p) for p in f.rglob("*") if p.is_file() and "cache" not in p.parts and p.name != "scribe.log"}
+        check(f"{f.name}: and changes nothing that was made", kept, now)
+    r = subprocess.run([sys.executable, str(ONE_OFF), str(root)], capture_output=True, text=True, env=env)
+    check("a second run of the one-off leaves the projects as they are", True, "a project already" in r.stdout and r.returncode == 0)
+
+finish()

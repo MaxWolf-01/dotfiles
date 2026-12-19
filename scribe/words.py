@@ -4,7 +4,7 @@ Every response paid for is kept in $XDG_DATA_HOME/scribe/transcriptions/, one fi
 request, named by the audio it covers:
 
     {"files": [{"sha256", "seconds"}], "start": float, "end": float,
-     "at": "ISO 8601", "request": {...}, "response": {...}}
+     "at": "ISO 8601", "request": {"model", ...}, "response": {...}}
 
 `files` is the run of audio files the request's audio was cut from, by their content;
 `start` and `end` are seconds from the start of the first of them. Audio is found again by
@@ -137,8 +137,9 @@ def transcribe(audio: list[Audio], running: bool, span: tuple[float, float] | No
                 words.append({**w, "start": round(s, 3), "end": round(min(p["offset"] + w["end"], p["e"]), 3),
                               **({"speaker_id": f"{k + 1}/{w.get('speaker_id')}"} if voices else {})})
     lang = next((p["response"].get("language_code") for p in done if p["response"].get("language_code")), None)
+    models = ", ".join(dict.fromkeys(p["model"] for p in sorted(done, key=lambda p: p["s"]))) or MODEL
     return {"audio": [{"file": str(x.path) if x.path else None, "sha256": x.sha256, "seconds": x.seconds, "clock": x.clock} for x in audio],
-            "from": round(a, 3), "to": round(end, 3), "language": lang, "transcription": MODEL, "words": words}
+            "from": round(a, 3), "to": round(end, 3), "language": lang, "transcription": models, "words": words}
 
 
 def placed(audio: list[Audio]) -> list[dict]:
@@ -151,6 +152,7 @@ def placed(audio: list[Audio]) -> list[dict]:
             if [y.sha256 for y in audio[i : i + len(run)]] != run:
                 continue
             out.append({"s": x.at + r["start"], "e": x.at + r["end"], "offset": x.at + r["start"], "response": r["response"],
+                        "model": r["request"].get("model", "ElevenLabs Scribe v2"),
                         "at_ts": dt.datetime.fromisoformat(r["at"]).timestamp()})
     return out
 
@@ -255,7 +257,7 @@ def request(audio: list[Audio], a: float, b: float, language: str, keyterms: lis
     run_of = audio[first : last + 1]
     start, now = a - audio[first].at, dt.datetime.now().astimezone().isoformat(timespec="seconds")
     record = {"files": [{"sha256": x.sha256, "seconds": x.seconds} for x in run_of], "start": round(start, 3), "end": round(b - audio[first].at, 3),
-              "at": now, "request": {"transcription_id": body.get("transcription_id"), "bytes": total, "seconds": round(time.monotonic() - started, 1),
+              "at": now, "request": {"model": MODEL, "transcription_id": body.get("transcription_id"), "bytes": total, "seconds": round(time.monotonic() - started, 1),
                                      "audio_seconds": round(b - a, 3), "keyterms": terms, "headers": headers}, "response": body}
     write_json(store() / f"{audio[first].sha256}-{start:.3f}-{int(time.time() * 1000)}.json", record)
     LOG.write(f"transcription {body.get('transcription_id')}, request {headers.get('x-trace-id') or headers.get('request-id')}")
@@ -263,4 +265,4 @@ def request(audio: list[Audio], a: float, b: float, language: str, keyterms: lis
         progress.paid(float(headers["fiat-cost-before-overages"]), f"{int(headers.get('character-cost', 0)):,} credits, as ElevenLabs reports it")
     else:
         progress.paid(None, "unknown, ElevenLabs reported no cost for this request")
-    return {"s": a, "e": b, "offset": a, "response": body, "at_ts": time.time()}
+    return {"s": a, "e": b, "offset": a, "response": body, "at_ts": time.time(), "model": MODEL}

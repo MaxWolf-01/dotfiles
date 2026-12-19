@@ -10,7 +10,7 @@ from pathlib import Path
 
 from scribe import people as people_store
 from scribe.common import LOG, Failed, read_json, write_json
-from scribe.conversation import build_turns, with_surnames
+from scribe.conversation import NOT_A_PERSON, build_turns, with_surnames
 from scribe.notes import fit_notes, rename_in_notes
 from scribe.page import render_folder
 
@@ -28,7 +28,13 @@ def rename(folder: Path, to: dict[str, str]) -> None:
             continue
         new = to[sp["name"]]
         person = people_store.known(new)
-        if person:
+        other = next((o for o in conv["speakers"] if o is not sp and o["name"] == new and o["name"] not in to), None)
+        if other:  # given another speaker's name: the two are one
+            name = new
+            sp.pop("person", None)
+            if other.get("person"):
+                sp["person"] = other["person"]
+        elif person:
             sp["person"], name = person["id"], person["name"]
         else:
             name = new
@@ -37,12 +43,12 @@ def rename(folder: Path, to: dict[str, str]) -> None:
                 sp["person"] = person["id"]
             else:
                 sp.pop("person", None)
-        if sp.get("person"):
+        if sp.get("person") and not other:
             joined.append(sp["person"])
         changed[sp["name"]] = name
-        sp["name"] = name
-        if sp["kind"] != "person":
+        if sp["name"] == NOT_A_PERSON:
             sp["kind"] = "person"
+        sp["name"] = name
     merge_same_names(conv)
     write_json(folder / "conversation.json", conv)
     an_path = folder / "analysis.json"

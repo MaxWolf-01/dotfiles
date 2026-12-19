@@ -46,7 +46,7 @@ from scribe import notes as notes_step
 from scribe import people as people_store
 from scribe import voices as voices_step
 from scribe import words as words_step
-from scribe.common import LOG, Failed, Progress, read_json, run_cmd, sha256_of, slug, write_json
+from scribe.common import LOG, Failed, Progress, read_json, recording_date, run_cmd, sha256_of, slug, write_json
 from scribe.conversation import shape_of, with_surnames
 from scribe.page import render_folder
 
@@ -82,7 +82,7 @@ def make(folder: Path, again: list[str] = (), audio: Path | None = None, video: 
         raise Failed(f"{folder} has no project.toml. `scribe make --help` says what one holds.")
     LOG.move(folder)
     (folder / "cache").mkdir(exist_ok=True)
-    lock = open(folder / "cache" / "make.lock", "w")
+    lock = os.fdopen(os.open(folder / "cache" / "make.lock", os.O_WRONLY | os.O_CREAT), "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -319,7 +319,7 @@ class Make:
         lang = next((w["language"] for w in got if w.get("language")), None)
         return {"audio": [{"file": None, "sha256": digest(*(a.sha256 for e in entries for a in e.audio)), "seconds": round(at, 3), "clock": None}],
                 "from": 0.0, "to": round(at, 3), "language": lang, "transcription": got[0]["transcription"] if got else "",
-                "words": words, "stretches": stretches, "_entries": [(e.id, e.clock and [c.isoformat() for c in e.clock]) for e in entries]}
+                "words": words, "stretches": stretches, "_entries": [[e.id, [c.isoformat() for c in e.clock] if e.clock else None] for e in entries]}
 
     # ------------------------------------------------------------ the audio
 
@@ -365,7 +365,7 @@ class Make:
         meta = conv["meta"]
         meta["source"] = self.p.get("title") or self.folder.name
         meta["sha256"] = w["audio"][0]["sha256"]
-        meta["date"] = str(self.p.get("date") or (w["stretches"][0]["clock"][:10] if w.get("stretches") else ""))
+        meta["date"] = str(self.p.get("date") or (w["stretches"][0]["clock"][:10] if w.get("stretches") else recording_date(audio[0].path)))
         if self.p.get("url"):
             meta["url"] = self.p["url"]
         meta["built"] = dt.datetime.now().isoformat(timespec="seconds")

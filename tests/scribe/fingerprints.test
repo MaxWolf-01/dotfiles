@@ -1,0 +1,149 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: full-path (the voice fingerprint model and its 1.4 GB install, NASA's episode, ffmpeg)
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""Check that `scribe voices` tells people apart by voice, with the real fingerprint model, on the
+first ten minutes of NASA's Houston We Have a Podcast, episode 421, whose three speakers the
+fixture's transcription labels. Run it directly; no framework.
+
+It needs the episode, which `--fetch` downloads from NASA once into ~/.cache/scribe-tests/ (or $SCRIBE_TEST_EPISODE),
+and the model in the Hugging Face cache (scribe/embed.py says how to get it); without either it
+skips. Claude is a stub; nothing pays.
+
+- With no names given, the fingerprints split the words among the three as the fixture does.
+- Where the transcription service took two of them for one voice, they still come apart.
+- A person named in one project is recognised in a second, of another stretch of the episode, without Claude.
+"""
+
+import gzip
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import tomllib
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from check import check, finish, needs, skip  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIBE = REPO / "bin" / "scribe"
+FIXTURE = REPO / "tests" / "fixtures" / "scribe"
+URL = "https://www.nasa.gov/wp-content/uploads/2026/05/ep421-artemis-ii-backup-crew.mp3"
+SHA256 = "8eeb3f31339088f435d23144e91d8b55f2e2bda372d70e4a7ac0392b40cec9eb"
+EPISODE = Path(os.environ.get("SCRIBE_TEST_EPISODE") or Path.home() / ".cache" / "scribe-tests" / "ep421.mp3")
+MODEL = Path.home() / ".cache" / "huggingface" / "hub" / "models--pyannote--speaker-diarization-community-1"
+NAMES = {"speaker_0": "Leah", "speaker_1": "Andre", "speaker_2": "Jenni"}
+AGREE = 0.97
+"""Share of words given to the speaker the fixture's transcription gives them."""
+
+CLAUDE = r"""#!/usr/bin/env python3
+import json, os, re, sys
+prompt = sys.stdin.read()
+open(os.environ["CALLS"], "a").write("claude names\n")
+names = json.loads(os.environ["NAMES"])
+asked = re.findall(r"^- (\S+):", prompt.split("Transcript:")[0], re.M)
+print(json.dumps({"is_error": False, "structured_output": {"voices": [
+    {"voice": v, "kind": "person", "name": names.get(v, ""), "named": v in names, "confidence": "high", "evidence": []} for v in asked]}}))
+"""
+
+needs("ffmpeg", "ffprobe")
+if "--fetch" in sys.argv and not EPISODE.exists():
+    EPISODE.parent.mkdir(parents=True, exist_ok=True)
+    urllib.request.urlretrieve(URL, EPISODE.with_suffix(".part"))
+    EPISODE.with_suffix(".part").replace(EPISODE)
+if not EPISODE.exists() or hashlib.sha256(EPISODE.read_bytes()).hexdigest() != SHA256:
+    skip(f"NASA's episode is not at {EPISODE}; `{sys.argv[0]} --fetch` downloads it")
+if not list(MODEL.glob("snapshots/*/embedding/pytorch_model.bin")):
+    skip("the fingerprint model is not in the Hugging Face cache; scribe/embed.py says how to get it")
+
+response = json.loads(gzip.decompress((FIXTURE / "scribe.json.gz").read_bytes()))
+
+
+def agreement(conv: dict, truth: list[str], by_name: bool = True) -> float:
+    """Share of the words given to the speaker the fixture gives them: by name, or, where the names are
+    not the point, to a speaker who is one of the fixture's speakers, a different one for each."""
+    said = [(w["spk"], t) for w, t in zip(conv["words"], truth) if not w.get("event")]
+    if by_name:
+        names = {sp["id"]: sp["name"] for sp in conv["speakers"]}
+        return sum(names[s] == NAMES[t] for s, t in said) / len(said)
+    count: dict[str, dict[str, int]] = {}
+    for s, t in said:
+        count.setdefault(s, {}).setdefault(t, 0)
+        count[s][t] += 1
+    best = {s: max(c, key=c.get) for s, c in count.items()}
+    if len(set(best.values())) != len(set(t for _, t in said)):
+        return 0.0
+    return sum(best[s] == t for s, t in said) / len(said)
+
+
+with tempfile.TemporaryDirectory(prefix="scribe-fingerprints-") as tmp:
+    root = Path(tmp)
+    stubs = root / "stubs"
+    stubs.mkdir()
+    (stubs / "claude").write_text(CLAUDE)
+    (stubs / "model-runs").write_text('#!/usr/bin/env bash\nwhile [ "$1" != -- ]; do shift; done; shift; exec "$@"\n')
+    for f in stubs.iterdir():
+        f.chmod(0o755)
+    calls = root / "calls.log"
+    calls.touch()
+    env = {**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}", "XDG_DATA_HOME": str(root / "data"), "CALLS": str(calls), "NAMES": json.dumps(NAMES)}
+    env.pop("SCRIBE_EMBED", None)
+
+    def scribe(*args: str) -> str:
+        r = subprocess.run([str(SCRIBE), *args], capture_output=True, text=True, env=env, timeout=1800)
+        if r.returncode:
+            check(f"scribe {args[0]} runs", "", r.stderr[-1500:])
+        return r.stdout
+
+    def cut(name: str, a: float, b: float) -> Path:
+        out = root / name
+        subprocess.run(["ffmpeg", "-v", "error", "-i", str(EPISODE), "-ss", str(a), "-t", str(b - a), "-ac", "1", "-ar", "16000", "-c:a", "flac", str(out)], check=True)
+        return out
+
+    def words_between(a: float, b: float, merge: bool = False) -> dict:
+        kept = [{**x, "start": round(x["start"] - a, 3), "end": round(x["end"] - a, 3),
+                 **({"speaker_id": "speaker_1"} if merge and x.get("speaker_id") == "speaker_2" else {})}
+                for x in response["words"] if a <= x["start"] < b]
+        return {"audio": [], "from": 0.0, "to": b - a, "language": "eng", "transcription": "ElevenLabs Scribe v2", "words": kept}
+
+    def truth(a: float, b: float) -> list[str]:
+        return [x["speaker_id"] for x in response["words"] if a <= x["start"] < b and x["type"] != "spacing"]
+
+    clip = cut("ten.flac", 0, 600)
+    for merge, what in ((False, "with no names given, the fingerprints split the words as the fixture does"),
+                        (True, "where the service took Andre and Jenni for one voice, the fingerprints part them")):
+        words = root / "words.json"
+        words.write_text(json.dumps(words_between(0, 600, merge)))
+        got = agreement(json.loads(scribe("voices", str(words), str(clip))), truth(0, 600), by_name=not merge)
+        check(what, True, got >= AGREE)
+        print(f"     {got:.1%} of the words agree")
+
+    # two projects of the episode's two halves: the first learns the voices, the second knows them
+    store = root / "data" / "scribe" / "transcriptions"
+    store.mkdir(parents=True)
+    for name, a, b in (("first", 0, 300), ("second", 300, 600)):
+        audio = cut(f"{name}.flac", a, b)
+        digest = hashlib.sha256(audio.read_bytes()).hexdigest()
+        (store / f"{digest}-0.000-1.json").write_text(json.dumps({
+            "files": [{"sha256": digest, "seconds": b - a}], "start": 0.0, "end": b - a, "at": "2026-12-19T00:00:00+01:00",
+            "request": {"headers": {}}, "response": {**response, "words": words_between(a, b)["words"]}}))
+        project = root / name
+        project.mkdir()
+        people = tomllib.loads((root / "first" / "project.toml").read_text())["people"] if name == "second" else []
+        (project / "project.toml").write_text(f'url = "https://www.nasa.gov/"\npeople = {json.dumps(people)}\nwant = ["transcript"]\n')
+        mark = len(calls.read_text().splitlines())
+        scribe("make", str(project), "--audio", str(audio))
+        conv = json.loads((project / "conversation.json").read_text())
+        if name == "first":
+            check("the first project keeps the three voices Claude named", ["andre", "jenni", "leah"], sorted(tomllib.loads((project / "project.toml").read_text())["people"]))
+        else:
+            check("the second project knows all three without asking Claude", [], calls.read_text().splitlines()[mark:])
+            check("and gives the words to the right ones", True, agreement(conv, truth(300, 600)) >= AGREE)
+
+finish()

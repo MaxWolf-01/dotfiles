@@ -78,16 +78,30 @@ def hear(words_out: dict, audio: list[Audio], people: list[dict], names: list[st
         if not any(sp["person"] == p["id"] for sp in speakers):
             speakers.append({"pieces": [], "centre": unit(np.array(p["fingerprint"])), "fingerprint": None, "person": p["id"], "name": p["name"], "quiet": True})
     owner = assign(pieces, vectors, speakers)
+    for v in sorted({p["voice"] for i, p in enumerate(pieces) if owner[i] is None}):  # heard too little to tell: a voice of its own
+        speakers.append({"pieces": [], "centre": None, "fingerprint": None, "person": None, "name": ""})
+        for i, p in enumerate(pieces):
+            if owner[i] is None and p["voice"] == v:
+                owner[i] = len(speakers) - 1
     label(speakers, owner, pieces, words)
     for i, p in enumerate(pieces):
         for k in p["words"]:
             words[k]["spk"] = speakers[owner[i]]["id"] if owner[i] is not None else words[k]["voice"]
-    for w in words:  # tagged sounds and words in no piece follow the word before them
-        w.setdefault("spk", None)
-    last = None
+    by_voice: dict[str, dict[str, int]] = {}
     for w in words:
-        w["spk"] = w["spk"] or last or w["voice"]
+        if w.get("spk"):
+            c = by_voice.setdefault(w["voice"], {})
+            c[w["spk"]] = c.get(w["spk"], 0) + 1
+    last = None
+    for w in words:  # a tagged sound goes to whom its service voice mostly went to, else to the word before it
+        if not w.get("spk"):
+            c = by_voice.get(w["voice"])
+            w["spk"] = max(c, key=c.get) if c else (last or w["voice"])
         last = w["spk"]
+    ids, after = {sp["id"] for sp in speakers}, None
+    for w in reversed(words):  # a sound before anyone spoke goes to whoever speaks first
+        w["spk"] = w["spk"] if w["spk"] in ids else after
+        after = w["spk"] or after
     moved = fix_strays(words)
     LOG.write(f"{moved} words moved off a speaker silent for 90 s either side")
     heard = {w["spk"] for w in words}
