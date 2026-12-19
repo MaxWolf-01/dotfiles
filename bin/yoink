@@ -34,11 +34,13 @@ Examples:
     yoink https://vimeo.com/123456 --as talk
     yoink https://www.economist.com/by-invitation/2026/08/20/humanity-has --login
 
-`yoink book` takes several links or page ranges into one book (`yoink book --help`).
+`yoink book` takes several links or page ranges into one book, and `yoink playlist` the new videos of
+YouTube playlists; `yoink book --help` and `yoink playlist --help` say how.
 """
 
 import json
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -142,7 +144,7 @@ def place(link: str) -> str:
         return "neither a link nor a file here"
     host = url.hostname.lower()
     if host in YOUTUBE_HOSTS:
-        return "talk" if youtube_video(link) else "a YouTube link to no one video (yoink playlist takes a playlist)"
+        return "talk" if youtube_video(link) else "a YouTube link to no one video (yoink playlist takes a file of playlists)"
     if host in MAYBE_TALK_HOSTS or Path(url.path).suffix.lower() in MEDIA_SUFFIXES:
         return "a recording or a page about one"
     return "article"
@@ -415,9 +417,121 @@ def prefix_media(entry_dir: Path, book: str) -> None:
         note.write_text(text)
 
 
+# ---------------------------------------------------------------- playlists
+
+PLAYLIST_DOC = """Yoink the new videos of YouTube playlists into the library as talks, one after another.
+
+A video is skipped when a markdown file in the library names it in its frontmatter, which a talk's
+transcript does once it is finished. A talk deleted from the library is yoinked again while its video
+stays in the playlist. A video that fails is tried again by the next run; a transcription paid for is
+not paid for twice.
+
+A playlist YouTube refuses to list here, as it does some VPN addresses, is listed on pc.
+It has to be public or unlisted: no cookies are sent.
+
+Examples:
+
+    yoink playlist ~/.dotfiles/secrets/backup/yoink-playlists.txt
+    yoink playlist playlists.txt --dry-run
+"""
+RUN_LOG = Path(__file__).resolve().parent / "run-log"
+UNIT = "yoink-playlist"
+"""The timer's unit, which the run log and the overdue bound go by."""
+UNAVAILABLE = {"[Private video]", "[Deleted video]"}
+"""The titles a listing gives videos that are gone."""
+VIDEO_URL = re.compile(r"^(?:url|source):.*(?:[?&]v=|youtu\.be/|/(?:live|shorts)/)([\w-]{11})(?![\w-])", re.M)
+
+
+@dataclass
+class PlaylistArgs:
+    playlists: Annotated[Path, tyro.conf.Positional, tyro.conf.arg(metavar="FILE")]
+    """A file with one playlist URL per line; lines starting with # are skipped."""
+    library: Path = LIBRARY
+    """Where the talks land, passed to yoink as --output-dir."""
+    dry_run: bool = False
+    """List the videos a run would yoink and their total length, and yoink nothing."""
+    record: bool = False
+    """Write the run's outcome to the job run log."""
+
+
+def playlist(args: PlaylistArgs) -> None:
+    signal.signal(signal.SIGTERM, stopped)
+    try:
+        yoink_new(args)
+    except Exception as exc:  # whatever ended the run, the run log says so
+        end_run(args, [], [], [f"{type(exc).__name__}: {exc}"])
+
+
+def stopped(*_) -> None:
+    raise RuntimeError("stopped by SIGTERM, such as the unit's time limit")
+
+
+def yoink_new(args: PlaylistArgs) -> None:
+    wanted, unread = listed(args.playlists)
+    have = videos_in(args.library)
+    new = [v for v in wanted if v["id"] not in have]
+    hours = sum(v.get("duration") or 0 for v in new) / 3600
+    say(f"{len(wanted)} videos listed, {len(new)} new, {hours:.1f} h")
+    if args.dry_run:
+        for v in new:
+            print(v["id"], v["title"])
+        return
+    done, failed = [], []
+    for v in new:
+        say(f"yoinking {v['id']}: {v['title']}")
+        r = subprocess.run(["yoink", f"https://www.youtube.com/watch?v={v['id']}", "--output-dir", str(args.library.expanduser())],
+                           stderr=subprocess.PIPE, text=True)
+        sys.stderr.write(r.stderr)
+        if r.returncode:
+            failed.append(f"{v['id']}: {r.stderr.strip().splitlines()[-1][:200] if r.stderr.strip() else f'exited {r.returncode}'}")
+            continue
+        done.append(v["id"])
+    end_run(args, done, failed, unread)
+
+
+def listed(playlists: Path) -> tuple[list[dict], list[str]]:
+    """The available videos of every playlist in the file, each once, in playlist order, and what could not be listed."""
+    videos: dict[str, dict] = {}
+    unread = []
+    for url in playlists.expanduser().read_text().splitlines():
+        url = url.strip()
+        if not url or url.startswith("#"):
+            continue
+        try:
+            for e in download.playlist_entries(url):
+                if e and e.get("title") not in UNAVAILABLE:
+                    videos.setdefault(e["id"], e)
+        except Failed as exc:
+            say(str(exc))
+            unread.append(str(exc))
+    return list(videos.values()), unread
+
+
+def videos_in(library: Path) -> set[str]:
+    """The videos whose finished transcript sits in the library.
+    The transcript is written last, so a talk a run left half done is not among them."""
+    ids: set[str] = set()
+    for md in library.expanduser().glob("*/*.md"):
+        if md.is_file():
+            with md.open("rb") as f:
+                ids.update(VIDEO_URL.findall(f.read(HEAD_BYTES).decode(errors="replace")))
+    return ids
+
+
+def end_run(args: PlaylistArgs, done: list[str], failed: list[str], problems: list[str]):
+    """Says how the run ended and exits; a video or a playlist that failed makes it a failed run."""
+    problems = [*problems, *failed]
+    say(f"{len(done)} yoinked, {len(failed)} failed" + ("; " + "; ".join(problems) if problems else ""))
+    if args.record:
+        stats = json.dumps({"yoinked": len(done), "failed": len(failed)})
+        outcome = ["fail", "--reason", "; ".join(problems)[:400]] if problems else ["ok"]
+        subprocess.run([str(RUN_LOG), UNIT, *outcome, "--stats", stats])
+    sys.exit(1 if problems else 0)
+
+
 # ---------------------------------------------------------------- helpers
 
-COMMANDS = {"": (Args, yoink, __doc__), "book": (BookArgs, book, BOOK_DOC)}
+COMMANDS = {"": (Args, yoink, __doc__), "book": (BookArgs, book, BOOK_DOC), "playlist": (PlaylistArgs, playlist, PLAYLIST_DOC)}
 
 
 def die(text: str):
