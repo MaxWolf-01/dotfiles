@@ -18,22 +18,42 @@ from check import BIN  # noqa: E402
 
 RATE = 48000
 FAKES = Path(__file__).resolve().parent / "fake-bin"
-BLUETOOTH = ("bluez_input.AC_80_0A_12_34_56.1", "Headset Mic")
-RODE = ("alsa_input.usb-R__DE_Wireless_MICRO_201RXB2608705672-01.analog-stereo", "RØDE Wireless MICRO")
-LAPTOP = ("alsa_input.pci-0000_00_1f.3.analog-stereo", "Built-in Audio Analog Stereo")
 
 
-def node(name: str, description: str, media_class: str = "Audio/Source") -> dict:
-    return {"id": 0, "type": "PipeWire:Interface:Node",
-            "info": {"props": {"media.class": media_class, "node.name": name, "node.description": description}}}
+def microphone(device: int, name: str, description: str, priority: int, *inputs: str) -> list[dict]:
+    """A microphone as pw-dump shows it: its device, saying of each input whether something is plugged into it
+    ("yes", "no" or "unknown"), and its node."""
+    routes = [{"index": i, "direction": "Input", "name": f"analog-input-{i}", "available": a} for i, a in enumerate(inputs)]
+    return [
+        {"id": device, "type": "PipeWire:Interface:Device",
+         "info": {"params": {"EnumRoute": routes + [{"index": 9, "direction": "Output", "name": "analog-output",
+                                                     "available": "yes"}]}}},
+        {"id": device + 1000, "type": "PipeWire:Interface:Node",
+         "info": {"props": {"media.class": "Audio/Source", "node.name": name, "node.description": description,
+                            "priority.session": priority, "device.id": device}}},
+    ]
 
 
-# What pw-dump shows on the laptop: its speakers and their monitor, its own microphone, a device that is no node.
-LAPTOP_NODES = [
-    node("alsa_output.pci-0000_00_1f.3.analog-stereo", "Built-in Audio Analog Stereo", "Audio/Sink"),
-    node(*LAPTOP),
-    {"id": 3, "type": "PipeWire:Interface:Device", "info": None},
-]
+def described(mic: list[dict]) -> str:
+    return mic[1]["info"]["props"]["node.description"]
+
+
+# The laptop's pw-dump, as max read it on 2026-12-19: its speakers, its own microphone (whose second input, its
+# jack, is empty), the dock's headset jack, empty or not, and the RØDE's receiver; and a Bluetooth headset.
+SPEAKERS = [{"id": 0, "type": "PipeWire:Interface:Node", "info": {"props": {
+    "media.class": "Audio/Sink", "node.name": "alsa_output.pci-0000_00_1f.3.analog-stereo",
+    "node.description": "Built-in Audio Analog Stereo", "priority.session": 1009}}},
+    {"id": 3, "type": "PipeWire:Interface:Device", "info": None}]
+LAPTOP = microphone(116, "alsa_input.pci-0000_00_1f.3.analog-stereo", "Built-in Audio Analog Stereo", 2009,
+                    "unknown", "no")
+DOCK = "alsa_input.usb-Lenovo_ThinkPad_Thunderbolt_4_Dock_USB_Audio_000000000000-00.mono-fallback"
+EMPTY_DOCK = microphone(105, DOCK, "ThinkPad Thunderbolt 4 Dock USB Audio Mono", 2100, "no")
+DOCK_HEADSET = microphone(105, DOCK, "ThinkPad Thunderbolt 4 Dock USB Audio Mono", 2100, "yes")
+RODE = microphone(113, "alsa_input.usb-R__DE_Wireless_MICRO_201RXB2608705672-01.analog-stereo", "RØDE Wireless MICRO",
+                  2109, "unknown")
+BLUETOOTH = microphone(120, "bluez_input.AC_80_0A_12_34_56.1", "Headset Mic", 2010, "unknown")
+AT_HOME = SPEAKERS + LAPTOP + EMPTY_DOCK
+"""The laptop at its desk with nothing plugged in."""
 
 
 class Stage:
@@ -55,10 +75,15 @@ class Stage:
             "FAKE_NODES": str(self.root / "nodes.json"),
             "FAKE_NOTIFY_LOG": str(self.notified),
             "FAKE_MIC_GONE": str(self.gone),
+            "FAKE_MIC_SENDS": str(self.root / "mic-sends"),
             "REC_FILE_SECONDS": str(file_seconds),
             "TZ": "Europe/Berlin",
         }
         atexit.register(self.clear)
+
+    def sends(self, what: str) -> None:
+        """What the microphone sends from now on: "nothing", "zeros", "hiss" (a quiet room), or "clock"."""
+        (self.root / "mic-sends").write_text(what)
 
     def plug(self, nodes: list[dict]) -> None:
         (self.root / "nodes.json").write_text(json.dumps(nodes))

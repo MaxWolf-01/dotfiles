@@ -8,8 +8,11 @@
 `rec` alone starts a recording, says which microphone it took and returns the prompt.
 The recording runs on, holding the machine awake, until `rec stop`, whichever terminal
 that is typed in. A USB microphone is taken over a Bluetooth one, and either over the
-machine's own. When the microphone goes away mid-recording, the recording pauses, keeps
-what it has, and puts up a desktop notification until `rec resume` or `rec stop`.
+machine's own; one whose device says nothing is plugged into it, as a dock's empty headset
+jack does, is passed over. When the microphone goes away mid-recording, the recording pauses, keeps
+what it has, and puts up a desktop notification until `rec resume` or `rec stop`. When the
+microphone sends no sound at all, as a receiver does once its transmitter is off, the
+recording goes on and a notification says so until sound comes back.
 
 A recording is one folder, $XDG_DATA_HOME/recordings/<id>/, named by its start and the
 machine (2026-12-19-190412-zephylux). It holds 16-bit mono FLAC files of a minute each,
@@ -26,9 +29,10 @@ JSON schema (`rec ls --json`, a list of these; recording.json is one):
 JSON schema (`rec status --json`):
 
     {"id": "str", "state": "recording|paused|microphone-gone", "microphone": "str",
-     "start": "ISO 8601", "seconds": float}
+     "start": "ISO 8601", "seconds": float, "silent": bool}
 
-`seconds` is how much audio the recording holds so far.
+`seconds` is how much audio the microphone has delivered so far; `silent` is true while
+it has delivered nothing, or nothing but exact zeros, for 3 seconds.
 
 Exit codes: 0 done; 1 nothing to act on (no recording runs, no such id, no
 microphone), or the recorder refused; 2 usage.
@@ -124,8 +128,8 @@ class PathOf:
 class Add:
     """Take in a recording made elsewhere, such as on the phone, as a recording of its own.
 
-    The file is copied in unchanged. Its start is the file's own creation_time tag, else
-    when the file was last written less its length. Adding the same file again does nothing."""
+    The file is copied in unchanged. Its start is the file's own creation_time tag, less its
+    length where an Android phone wrote it, else when the file was last written less its length. Adding the same file again does nothing."""
 
     file: Annotated[Path, tyro.conf.Positional]
     """The audio file, in any format ffmpeg reads."""
@@ -241,6 +245,9 @@ def status(cmd: Status) -> None:
 def describe(state: dict) -> str:
     so_far = clock(state["seconds"])
     match state["state"]:
+        case "recording" if state["silent"]:
+            return (f"recording {state['id']} from {state['microphone']}, {so_far} so far, "
+                    "but it sends no sound: is its transmitter on?")
         case "recording":
             return f"recording {state['id']} from {state['microphone']}, {so_far} so far"
         case "paused":
@@ -292,7 +299,7 @@ def add(file: Path, machine: str) -> None:
     seconds = audio_seconds(file)
     if seconds is None:
         fail(f"ffmpeg finds no audio in {file}")
-    begin = tagged_start(file) or file.stat().st_mtime - seconds
+    begin = tagged_start(file, seconds) or file.stat().st_mtime - seconds
     rec_id = f"{id_time(begin)}-{machine}"
     folder = DATA / rec_id
     if folder.exists():
@@ -326,17 +333,24 @@ def added_already(file: Path) -> str | None:
 
 # --- the recorder: one process per recording, started by `rec`, controlled through ADDRESS
 
+# Seconds of nothing but exact zeros, or of nothing at all, after which max is told the microphone hears nothing.
+# A quiet room is never exact zeros; a receiver whose transmitter's battery died can be.
+SILENT_AFTER = 3.0
+
 
 @dataclass
 class Take:
-    """What runs from a start or resume to the next pause: pw-record piped into ffmpeg, which cuts the files."""
+    """What runs from a start or resume to the next pause: pw-record, whose audio the recorder passes on to ffmpeg,
+    which cuts the files."""
 
     began: float
     capture: subprocess.Popen
     cutter: subprocess.Popen
+    heard: float
+    """When a sample other than zero last arrived."""
     pending: bytes = b""
-    listed: float = 0
-    """Seconds of this take in files already listed."""
+    ending: bool = False
+    """The take was asked to end, so its end is no lost microphone."""
 
 
 class Stopped(Exception):
@@ -360,7 +374,6 @@ def record() -> None:
     if microphone is None:
         announce({"error": "no microphone is plugged in"})
         return
-    name, description = microphone
     began = time.time()
     machine = socket.gethostname().split(".")[0]
     rec_id = f"{id_time(began)}-{machine}"
@@ -373,97 +386,166 @@ def record() -> None:
     # Held until this process ends, however it ends: what tells settle() the recording is still being made.
     # Taken before recording.json exists, which is what settle() looks for.
     fcntl.flock(os.open(folder, os.O_RDONLY), fcntl.LOCK_EX)
-    recording = {"id": rec_id, "machine": machine, "microphone": description, "start": stamp(began),
+    recording = {"id": rec_id, "machine": machine, "microphone": microphone.description, "start": stamp(began),
                  "end": None, "files": []}
     write(folder, recording)
-    take = start_take(folder, name, began)
-    state = "recording"
-    announce({"id": rec_id, "microphone": description})
+    recorder = Recorder(server, folder, recording, microphone)
+    recorder.start_take(began)
+    announce({"id": rec_id, "microphone": microphone.description})
+    signal.signal(signal.SIGTERM, recorder.on_term)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        recorder.run()
+    except Stopped:
+        recorder.end_take()
+        withdraw()
+    recording["end"] = stamp(time.time())
+    write(folder, recording)
 
-    def reply_for(take_now: Take | None) -> dict:
-        held = sum(f["seconds"] for f in recording["files"])
-        if take_now:
-            held += max(time.time() - take_now.began - take_now.listed, 0)
-        return {"id": rec_id, "state": state, "microphone": description, "start": recording["start"],
-                "seconds": round(held, 3)}
 
-    def end_take() -> None:
-        nonlocal take
-        if take is None:
+class Recorder:
+    """One recording's takes, its state and its listeners, all waited on by one select()."""
+
+    def __init__(self, server: socket.socket, folder: Path, recording: dict, microphone: "Microphone"):
+        self.folder, self.recording, self.microphone = folder, recording, microphone
+        self.state = "recording"
+        self.silent = False
+        self.arrived = 0
+        """Bytes of audio the microphone delivered, over every take."""
+        self.take: Take | None = None
+        self.selector = selectors.DefaultSelector()
+        self.selector.register(server, selectors.EVENT_READ, "control")
+        self.server = server
+
+    def on_term(self, *_) -> None:
+        raise Stopped
+
+    def run(self) -> None:
+        while True:
+            # The one clock here: a deadline on audio that may never come.
+            waiting = self.take and not self.silent
+            events = self.selector.select(max(self.take.heard + SILENT_AFTER - time.time(), 0) if waiting else None)
+            if not events:
+                self.fall_silent()
+            for key, _ in events:
+                if key.data == "control":
+                    if not self.handle(self.server.accept()[0]):
+                        return
+                    break
+                self.hear() if key.data == "audio" else self.cut()
+
+    def start_take(self, began: float) -> None:
+        self.take = start_take(self.folder, self.microphone.name, began)
+        self.selector.register(self.take.capture.stdout, selectors.EVENT_READ, "audio")
+        self.selector.register(self.take.cutter.stdout, selectors.EVENT_READ, "list")
+
+    def end_take(self) -> None:
+        """Ends the take and waits until ffmpeg has listed its last file."""
+        if self.take is None:
             return
-        take.capture.send_signal(signal.SIGINT)
-        while (chunk := os.read(take.cutter.stdout.fileno(), 4096)):
-            take_lines(folder, recording, take, chunk)
-        reap(take)
-        selector.unregister(take.cutter.stdout)
-        take = None
+        self.take.ending = True
+        self.take.capture.send_signal(signal.SIGINT)
+        while self.take:
+            for key, _ in self.selector.select():
+                if key.data == "audio":
+                    self.hear()
+                elif key.data == "list":
+                    self.cut()
 
-    def handle(conn: socket.socket) -> bool:
+    def hear(self) -> None:
+        """Passes what the microphone delivered on to ffmpeg."""
+        take = self.take
+        if take is None or take.capture.stdout.closed:
+            return  # an event from the same select() as the take's end
+        chunk = os.read(take.capture.stdout.fileno(), 1 << 16)
+        try:
+            if chunk:
+                take.cutter.stdin.write(chunk)
+                take.cutter.stdin.flush()
+                self.arrived += len(chunk)
+                if chunk.strip(b"\0"):
+                    take.heard = time.time()
+                    if self.silent:
+                        self.silent = False
+                        withdraw()
+                return
+            take.cutter.stdin.close()
+        except BrokenPipeError:
+            log(f"{self.recording['id']}: ffmpeg stopped taking audio")
+            take.capture.kill()
+        # The microphone's end, or ffmpeg's: ffmpeg's list ending says the take is over.
+        self.selector.unregister(take.capture.stdout)
+        take.capture.stdout.close()
+
+    def cut(self) -> None:
+        """Reads ffmpeg's list of finished files."""
+        take = self.take
+        if take is None:
+            return  # an event from the same select() as the take's end
+        chunk = os.read(take.cutter.stdout.fileno(), 4096)
+        if chunk:
+            take_lines(self.folder, self.recording, take, chunk)
+            return
+        if not take.capture.stdout.closed:
+            self.selector.unregister(take.capture.stdout)
+            take.capture.kill()
+        self.selector.unregister(take.cutter.stdout)
+        reap(take)
+        self.take = None
+        was_silent, self.silent = self.silent, False
+        if take.ending:
+            if was_silent:
+                withdraw()
+            return
+        self.state = "microphone-gone"
+        log(f"{self.recording['id']}: the take ended on its own")
+        notify("raise", "rec", "--while", str(os.getpid()), "Recording paused: the microphone went away",
+               f"{self.microphone.description} is gone; what was recorded is kept. "
+               "Plug it back in and run rec resume, or rec stop.")
+
+    def fall_silent(self) -> None:
+        self.silent = True
+        since = dt.datetime.fromtimestamp(self.take.heard).strftime("%H:%M:%S")
+        log(f"{self.recording['id']}: nothing but silence since {since}")
+        notify("raise", "rec", "--while", str(os.getpid()), "Recording hears nothing",
+               f"{self.microphone.description} has sent no sound since {since}. Is its transmitter on? "
+               "The recording goes on.")
+
+    def reply(self) -> dict:
+        return {"id": self.recording["id"], "state": self.state, "microphone": self.microphone.description,
+                "start": self.recording["start"], "seconds": round(self.arrived / 2 / RATE, 3),
+                "silent": self.silent}
+
+    def handle(self, conn: socket.socket) -> bool:
         """One request; False once the recording has ended."""
-        nonlocal take, state
         with conn:
             conn.settimeout(5)
             try:
                 request = conn.makefile().readline().strip()
             except OSError:
                 return True
-            do = {"toggle": "pause" if state == "recording" else "resume"}.get(request, request)
+            do = {"toggle": "pause" if self.state == "recording" else "resume"}.get(request, request)
             reply = None
-            if do == "pause" and state == "recording":
-                end_take()
-                state = "paused"
-            elif do == "resume" and state != "recording":
-                if missing := absent(name, description):
+            if do == "pause" and self.state == "recording":
+                self.end_take()
+                self.state = "paused"
+            elif do == "resume" and self.state != "recording":
+                if missing := absent(self.microphone):
                     reply = {"error": missing}
                 else:
-                    take = start_take(folder, name, time.time())
-                    selector.register(take.cutter.stdout, selectors.EVENT_READ, "take")
-                    state = "recording"
+                    self.start_take(time.time())
+                    self.state = "recording"
                     withdraw()
             elif do == "stop":
-                end_take()
+                self.end_take()
                 withdraw()
-                state = "stopped"
+                self.state = "stopped"
             try:
-                conn.sendall((json.dumps(reply or reply_for(take)) + "\n").encode())
+                conn.sendall((json.dumps(reply or self.reply()) + "\n").encode())
             except OSError as e:
                 # The client hung up; what it asked for is done all the same.
-                print(f"{stamp(time.time())} {rec_id}: no reply to {request}: {e}", file=sys.stderr, flush=True)
+                log(f"{self.recording['id']}: no reply to {request}: {e}")
             return do != "stop"
-
-    def on_term(*_):
-        raise Stopped
-
-    signal.signal(signal.SIGTERM, on_term)
-    signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    selector = selectors.DefaultSelector()
-    selector.register(server, selectors.EVENT_READ, "control")
-    selector.register(take.cutter.stdout, selectors.EVENT_READ, "take")
-    try:
-        running = True
-        while running:
-            for key, _ in selector.select():
-                if key.data == "control":
-                    running = handle(server.accept()[0])
-                    break
-                chunk = os.read(key.fileobj.fileno(), 4096)
-                if chunk:
-                    take_lines(folder, recording, take, chunk)
-                    continue
-                # The take ended though nothing asked it to: the microphone went away, or ffmpeg failed.
-                reap(take)
-                selector.unregister(take.cutter.stdout)
-                take = None
-                state = "microphone-gone"
-                print(f"{stamp(time.time())} {rec_id}: the take ended on its own", file=sys.stderr, flush=True)
-                notify("raise", "rec", "--while", str(os.getpid()), "Recording paused: the microphone went away",
-                       f"{description} is gone; what was recorded is kept. "
-                       "Plug it back in and run rec resume, or rec stop.")
-    except Stopped:
-        end_take()
-        withdraw()
-    recording["end"] = stamp(time.time())
-    write(folder, recording)
 
 
 def start_take(folder: Path, microphone: str, began: float) -> Take:
@@ -479,10 +561,9 @@ def start_take(folder: Path, microphone: str, began: float) -> Take:
          "-i", "pipe:0", "-c:a", "flac", "-f", "segment", "-segment_time", str(FILE_SECONDS),
          "-segment_start_number", str(max(numbers, default=0) + 1), "-segment_list", "pipe:1",
          "-segment_list_type", "csv", "-segment_format_options", "flush_packets=1", FILE_NAME],
-        stdin=capture.stdout, stdout=subprocess.PIPE, cwd=folder, preexec_fn=die_with_parent,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=folder, preexec_fn=die_with_parent,
     )
-    capture.stdout.close()
-    return Take(began, capture, cutter)
+    return Take(began, capture, cutter, heard=began)
 
 
 def take_lines(folder: Path, recording: dict, take: Take, chunk: bytes) -> None:
@@ -490,9 +571,8 @@ def take_lines(folder: Path, recording: dict, take: Take, chunk: bytes) -> None:
     *lines, take.pending = (take.pending + chunk).split(b"\n")
     for line in lines:
         file, begin, end = line.decode().split(",")
-        seconds = float(end) - float(begin)
-        take.listed += seconds
-        recording["files"].append({"file": file, "start": stamp(take.began + float(begin)), "seconds": round(seconds, 3)})
+        recording["files"].append({"file": file, "start": stamp(take.began + float(begin)),
+                                   "seconds": round(float(end) - float(begin), 3)})
     if lines:
         write(folder, recording)
 
@@ -520,6 +600,10 @@ def announce(said: dict) -> None:
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
 
 
+def log(line: str) -> None:
+    print(f"{stamp(time.time())} {line}", file=sys.stderr, flush=True)
+
+
 def withdraw() -> None:
     notify("withdraw", "rec")
 
@@ -529,7 +613,7 @@ def notify(*args: str) -> None:
     try:
         subprocess.run(["notify", *args], stdin=subprocess.DEVNULL)
     except OSError as e:
-        print(f"rec: notify {args[0]}: {e}", file=sys.stderr, flush=True)
+        log(f"notify {args[0]}: {e}")
 
 
 def ask(do: str) -> dict | None:
@@ -547,39 +631,58 @@ def ask(do: str) -> dict | None:
 # --- microphones
 
 # Ranked by how the node is named: the first prefix that matches, else last. A USB receiver such as the
-# RØDE's is alsa_input.usb-…, a laptop's own microphone alsa_input.pci-….
+# RØDE's is alsa_input.usb-…, a laptop's own microphone alsa_input.pci-…. Within a rank, PipeWire's own
+# priority.session decides.
 RANK = ("alsa_input.usb-", "bluez_input.")
 
 
-def sources() -> list[tuple[str, str]]:
-    """Every microphone PipeWire has, as (node name, description). RuntimeError when PipeWire cannot be asked."""
+@dataclass(frozen=True)
+class Microphone:
+    name: str
+    description: str
+    priority: int
+    unplugged: bool
+    """Its device has inputs and says of each that nothing is plugged in, as a dock's empty headset jack does."""
+
+
+def sources() -> list[Microphone]:
+    """Every microphone PipeWire has. RuntimeError when PipeWire cannot be asked."""
     try:
-        nodes = json.loads(subprocess.run(["pw-dump"], capture_output=True, text=True, check=True).stdout)
+        objects = json.loads(subprocess.run(["pw-dump"], capture_output=True, text=True, check=True).stdout)
     except (OSError, subprocess.CalledProcessError, json.JSONDecodeError) as e:
         raise RuntimeError(f"pw-dump cannot list the microphones: {e}") from None
+    inputs = {
+        o["id"]: [r.get("available") for r in ((o.get("info") or {}).get("params") or {}).get("EnumRoute") or []
+                  if r.get("direction") == "Input"]
+        for o in objects if o.get("type") == "PipeWire:Interface:Device"
+    }
     found = []
-    for node in nodes:
-        props = (node.get("info") or {}).get("props") or {}
-        if node.get("type") == "PipeWire:Interface:Node" and props.get("media.class") == "Audio/Source":
-            found.append((props["node.name"], props.get("node.description") or props["node.name"]))
+    for o in objects:
+        props = (o.get("info") or {}).get("props") or {}
+        if o.get("type") == "PipeWire:Interface:Node" and props.get("media.class") == "Audio/Source":
+            routes = inputs.get(props.get("device.id"), [])
+            found.append(Microphone(props["node.name"], props.get("node.description") or props["node.name"],
+                                    int(props.get("priority.session", 0)),
+                                    bool(routes) and all(r == "no" for r in routes)))
     return found
 
 
-def absent(name: str, description: str) -> str | None:
-    """Why the microphone named cannot be recorded now, or None when it can."""
+def best_microphone(found: list[Microphone]) -> Microphone | None:
+    def rank(m: Microphone) -> tuple[int, int]:
+        return next((i for i, prefix in enumerate(RANK) if m.name.startswith(prefix)), len(RANK)), -m.priority
+
+    return min((m for m in found if not m.unplugged), key=rank, default=None)
+
+
+def absent(microphone: Microphone) -> str | None:
+    """Why the microphone cannot be recorded now, or None when it can."""
     try:
-        if name in {n for n, _ in sources()}:
+        if microphone.name in {m.name for m in sources()}:
             return None
     except RuntimeError as e:
         return str(e)
-    return f"{description} is not plugged in; plug it back in, or rec stop and rec again to take the best one there is"
-
-
-def best_microphone(found: list[tuple[str, str]]) -> tuple[str, str] | None:
-    def rank(source: tuple[str, str]) -> int:
-        return next((i for i, prefix in enumerate(RANK) if source[0].startswith(prefix)), len(RANK))
-
-    return min(found, key=rank, default=None)
+    return (f"{microphone.description} is not plugged in; plug it back in, "
+            "or rec stop and rec again to take the best one there is")
 
 
 # --- recordings on disk
@@ -648,14 +751,19 @@ def audio_seconds(path: Path) -> float | None:
     return size / 2 / rate
 
 
-def tagged_start(path: Path) -> float | None:
-    probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags=creation_time", "-of", "csv=p=0",
-                            str(path)], capture_output=True, text=True)
+def tagged_start(path: Path, seconds: float) -> float | None:
+    """The start the file's creation_time tag gives. Android writes the tag when the recording ends, and marks its
+    files with com.android.version."""
+    probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags", "-of", "json", str(path)],
+                           capture_output=True, text=True)
     try:
-        when = dt.datetime.fromisoformat(probe.stdout.strip())
-    except ValueError:
+        tags = json.loads(probe.stdout)["format"]["tags"]
+        # A file that carries the tag twice, in mvhd and in its own metadata, shows "first;second".
+        when = dt.datetime.fromisoformat(tags["creation_time"].split(";")[0])
+    except (json.JSONDecodeError, KeyError, ValueError):
         return None
-    return when.timestamp() if when.tzinfo else when.replace(tzinfo=dt.timezone.utc).timestamp()
+    t = when.timestamp() if when.tzinfo else when.replace(tzinfo=dt.timezone.utc).timestamp()
+    return t - seconds if "com.android.version" in tags else t
 
 
 def stamp(t: float) -> str:
