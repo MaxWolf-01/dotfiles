@@ -440,10 +440,9 @@ def who(folder: Path) -> str:
     known = [sp for sp in persons if sp.get("person")]
     guests = [sp for sp in persons if sp not in known and re.fullmatch(r"Guest \d+", sp["name"])]
     named = [sp for sp in persons if sp not in known and sp not in guests]
-    if read_project(folder).get("url"):  # a talk's speakers are never kept by voice, so there is nothing to confirm
-        waiting, brief = [], []
-    else:
-        waiting, brief = ([sp for sp in named if bool(sp.get("fingerprint")) == kept] for kept in (True, False))
+    talk = read_project(folder).get("url")  # its speakers are never kept by voice, so there is nothing to confirm
+    waiting = [sp for sp in named if sp.get("fingerprint") and not talk]
+    others = [sp for sp in named if sp not in waiting]
     listed = lambda sps: ", ".join(name[sp["id"]] for sp in sps)  # noqa: E731
     rename = f"scribe rename {shlex.quote(str(folder))}"
     lines = []
@@ -452,14 +451,12 @@ def who(folder: Path) -> str:
     if waiting:
         lines += [f"named by Claude, waiting to be confirmed: {listed(waiting)}",
                   f"  {rename} {shlex.join(name[sp['id']] for sp in waiting)}"]
-    if brief:
-        lines.append(f"named, heard too little to be known by voice: {listed(brief)}")
-    if not waiting and not brief and named:
-        lines.append(f"named: {listed(named)}")
+    if others:
+        lines.append(f"named{'' if talk else ', heard too little to be known by voice'}: {listed(others)}")
     if guests:
         lines += [f"guests nobody named: {listed(guests)}", f"  {rename} {shlex.quote(name[guests[0]['id']] + '=NAME')}"]
-    if others := [sp for sp in conv["speakers"] if sp["kind"] != "person"]:
-        lines.append(f"not a person: {listed(others)}")
+    if sounds := [sp for sp in conv["speakers"] if sp["kind"] != "person"]:
+        lines.append(f"not a person: {listed(sounds)}")
     return "\n".join(lines)
 
 
