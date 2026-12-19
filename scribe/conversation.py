@@ -136,11 +136,11 @@ def labels(speakers: list[dict]) -> dict[str, str]:
     for sp in speakers:
         same = [o for o in speakers if o["name"] == sp["name"]]
         known = [o for o in same if o.get("person")]
-        rest = [o for o in same if not o.get("person")]
+        rest = [o["id"] for o in same if not o.get("person")]
         if sp.get("person"):
             tag = sp["person"] if len(known) > 1 else ""
         else:
-            number = str(rest.index(sp) + 1) if rest.index(sp) else ""
+            number = str(rest.index(sp["id"]) + 1) if rest.index(sp["id"]) else ""
             tag = f"{'unconfirmed' if known else ''} {number}".strip()
         out[sp["id"]] = sp["name"] + (f" ({tag})" if tag else "")
     return out

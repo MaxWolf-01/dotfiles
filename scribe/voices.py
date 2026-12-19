@@ -458,7 +458,8 @@ def name_unknown(unknown: list[dict], speakers: list[dict], words: list[dict], n
               + f"Voices to label:\n{info}\n\nTranscript:\n{transcript_lines(turns, lambda t: shown[t['spk']])}")
     answer = claude(NAMES_SYSTEM, prompt, NAMES_SCHEMA, model, progress, "naming the voices")
     said = {p["voice"]: p for p in answer["voices"]}
-    guests = max((int(sp["name"][6:]) for sp in speakers if sp not in unknown and re.fullmatch(r"Guest \d+", sp["name"])), default=0)
+    asked = {sp["id"] for sp in unknown}
+    guests = max((int(sp["name"][6:]) for sp in speakers if sp["id"] not in asked and re.fullmatch(r"Guest \d+", sp["name"])), default=0)
     for sp in unknown:
         p = said.get(sp["id"]) or {}
         sp["kind"] = p.get("kind", "person")
