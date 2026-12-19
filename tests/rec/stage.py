@@ -14,7 +14,9 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from check import BIN  # noqa: E402
+from check import BIN, uv_homes  # noqa: E402
+
+UV = uv_homes()
 
 RATE = 48000
 FAKES = Path(__file__).resolve().parent / "fake-bin"
@@ -68,6 +70,7 @@ class Stage:
         self.plug(nodes)
         self.env = {
             **os.environ,
+            **UV,
             "PATH": f"{FAKES}:{os.environ['PATH']}",
             "XDG_DATA_HOME": str(self.root / "data"),
             "XDG_STATE_HOME": str(self.root / "state"),

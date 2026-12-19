@@ -1,10 +1,10 @@
 """`scribe rename`: who a speaker is, corrected in one conversation's folder.
 
 The words and the quotes stay as said; the speaker labels, the notes' prose and the outputs
-change. Two speakers given one name become one. In a project, a speaker whose voice has a
-fingerprint becomes someone known by voice, under the id given when one exists, else a new
-one, so every later make recognises them; a name Claude gave is kept by voice only once it is
-confirmed this way, given to the speaker it already labels.
+change. Two speakers given one name become one. In a project of recordings, a speaker whose
+voice has a fingerprint becomes someone known by voice, under the id given when one exists,
+else a new one, so every later make recognises them; a name Claude gave is kept by voice only
+once it is confirmed this way, given to the speaker it already labels.
 """
 
 from pathlib import Path
@@ -24,6 +24,10 @@ def rename(folder: Path, to: dict[str, str]) -> list[str]:
     if missing:
         raise Failed(f"no speaker called {', '.join(missing)} in {folder.name}. The speakers are {', '.join(sorted(known))}.")
     project = (folder / "project.toml").exists()
+    from scribe.project import Make, read_project
+
+    # The speakers of a talk from the web are never kept by voice.
+    recorded = project and bool(read_project(folder).get("recordings"))
     changed, said = {}, []
     for sp in conv["speakers"]:
         if sp["name"] not in to:
@@ -44,14 +48,14 @@ def rename(folder: Path, to: dict[str, str]) -> list[str]:
             if mine and (new == sp["name"] or mine.get("from") == f"named in {folder}"):  # known already, or named here: the same person, named right
                 if new != mine["name"]:
                     people_store.rename(mine["id"], new)
-            elif project and sp.get("fingerprint") and sp["kind"] == "person":
+            elif recorded and sp.get("fingerprint") and sp["kind"] == "person":
                 person = people_store.keep(new, sp["fingerprint"], f"named in {folder}")
                 sp["person"] = person["id"]
             else:
                 sp.pop("person", None)
         if sp.get("person") and not other:
             said.append(f"{name} is known by voice as {sp['person']}")
-        elif project and not other and sp["kind"] == "person":
+        elif recorded and not other and sp["kind"] == "person":
             said.append(f"{name}: too little of the voice was heard to know it again")
         changed[sp["name"]] = name
         if sp["name"] == NOT_A_PERSON:
@@ -64,8 +68,6 @@ def rename(folder: Path, to: dict[str, str]) -> list[str]:
         write_json(an_path, fit_notes(rename_in_notes(read_json(an_path), with_surnames(changed)), conv))
     LOG.write("renamed " + ", ".join(f"{o} to {n}" for o, n in changed.items()))
     if project:
-        from scribe.project import Make, read_project
-
         m = Make(folder, read_project(folder), [], None, None, "opus", None)
         m.reckon()
     render_folder(folder)
