@@ -190,7 +190,7 @@ def fetch(url: str, jar: http.cookiejar.CookieJar) -> tuple[bytes, str]:
             body = response.read()
             content_type = response.headers.get("Content-Type", "")
     except urllib.error.HTTPError as e:
-        hint = (" — bot protection. Fetching a site repeatedly trips it; open the page in Firefox, then wait a minute."
+        hint = (": bot protection. Fetching a site repeatedly trips it; open the page in Firefox, then wait a minute."
                 if e.code in (403, 429) else "")
         raise Failed(f"{url} returned HTTP {e.code} {e.reason}{hint}") from e
     except urllib.error.URLError as e:
@@ -198,7 +198,7 @@ def fetch(url: str, jar: http.cookiejar.CookieJar) -> tuple[bytes, str]:
     if body[:2] == b"\x1f\x8b":
         body = gzip.decompress(body)
     if b"geo.captcha-delivery.com" in body or b"/_Incapsula_Resource" in body:
-        raise Failed("the site served a bot check instead of the page — open it in Firefox once, then retry")
+        raise Failed("the site served a bot check instead of the page; open it in Firefox once, then retry")
     return body, content_type
 
 
