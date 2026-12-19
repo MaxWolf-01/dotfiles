@@ -189,7 +189,7 @@ def render_folder(folder: Path, embed_figures: bool = False, audio: str = "audio
     (folder / "analysis.md").write_text(notes)
     shown = [{**f, "file": embedded(folder / f["file"])} for f in figs] if embed_figures else figs
     (folder / "report.html").write_text(to_html(conv, an, st, shown, notes + "\n" + transcript, audio if (folder / "audio.opus").exists() else None))
-    (folder / f"{folder.name}.md").write_text(transcript)  # last: yoink-playlist counts a talk as finished once this exists
+    (folder / f"{folder.name}.md").write_text(transcript)  # last: `yoink playlist` counts a talk as finished once this exists
     LOG.write(f"wrote {folder.name}.md, analysis.md and report.html, with {len(figs)} figures")
 
 
