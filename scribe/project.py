@@ -169,7 +169,7 @@ class Make:
         conv = read_json(conv_path)
         shape = shape_of(conv)
         if "notes" in self.want:
-            self.step("notes", digest(shape, self.p.get("context", "")), [self.folder / "analysis.json"],
+            self.step("notes", digest(shape, self.p.get("context", ""), self.p.get("me", "")), [self.folder / "analysis.json"],
                       lambda: write_json(self.folder / "analysis.json", notes_step.notes(read_json(conv_path), self.p.get("context", ""), self.model, self.progress)))
         if "clean" in self.want:
             self.step("clean", digest(shape, self.p.get("context", "")), [self.folder / "clean.json"], lambda: self.clean(conv_path))
@@ -194,9 +194,9 @@ class Make:
         conv = read_json(self.folder / "conversation.json")
         if "voices" in self.records and (self.folder / "cache" / "words.json").exists():
             self.record("voices", self.voices_key())
-        for name in ("notes", "clean"):
+        for name, extra in (("notes", [self.p.get("me", "")]), ("clean", [])):
             if name in self.records:
-                self.record(name, digest(shape_of(conv), self.p.get("context", "")))
+                self.record(name, digest(shape_of(conv), self.p.get("context", ""), *extra))
 
     def title(self) -> str:
         an = self.folder / "analysis.json"
@@ -399,7 +399,9 @@ class Make:
         conv = read_json(conv_path)
         me = self.p.get("me", "")
         want = {"date": str(self.p.get("date") or ""), "url": self.p.get("url", ""), "me": (people_store.known(me) or {}).get("name", me) if me else ""}
-        meta = {**conv["meta"], **{k: v for k, v in want.items() if v}}
+        meta = {**conv["meta"], **{k: v for k, v in want.items() if v or k != "date"}}
+        if not meta.get("url"):
+            meta.pop("url", None)
         if meta != conv["meta"]:
             write_json(conv_path, {**conv, "meta": meta})
 

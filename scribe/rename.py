@@ -38,7 +38,10 @@ def rename(folder: Path, to: dict[str, str]) -> None:
             sp["person"], name = person["id"], person["name"]
         else:
             name = new
-            if project and sp.get("fingerprint") and sp["kind"] == "person":
+            mine = people_store.known(sp.get("person", "")) if sp.get("person") else None
+            if mine and str(folder) in mine.get("from", ""):  # kept from this very folder: the same person, named right
+                people_store.rename(mine["id"], new)
+            elif project and sp.get("fingerprint") and sp["kind"] == "person":
                 person = people_store.keep(new, sp["fingerprint"], f"named in {folder}")
                 sp["person"] = person["id"]
             else:
