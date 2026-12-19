@@ -112,7 +112,8 @@ def bin_module(name: str, module: str = ""):
 
 def uv_homes() -> dict[str, str]:
     """uv's cache and Python installs where they are now, for an environment that moves $XDG_DATA_HOME or $HOME:
-    without them, uv run downloads a Python into the scratch home before every script starts."""
+    without them, uv run downloads a Python into the scratch home before every script starts, or, offline, finds none
+    where uv is told to use only the Pythons it installed."""
     return {k: subprocess.run(["uv", *a], capture_output=True, text=True, check=True).stdout.strip()
             for k, a in (("UV_CACHE_DIR", ("cache", "dir")), ("UV_PYTHON_INSTALL_DIR", ("python", "dir")))}
 
