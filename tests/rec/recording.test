@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+# tier: full-path (a recording in real time, against a made-up microphone)
+"""Record with bin/rec for some seconds of real time, from a microphone that hears the clock. Run it directly.
+
+The promises here: the files of a recording join with no gap and no repeat; what is said while paused is in no file;
+killed with SIGKILL at a random moment, a recording keeps everything up to about the last second and rec ls and rec
+path still find it; recording.json parses, with its whole shape, every time it is read; when the microphone goes away,
+the recording pauses, keeps what it has and raises a notification, which rec resume takes down.
+
+Files are cut every second here, where rec cuts them every minute.
+"""
+
+import json
+import os
+import random
+import signal
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from stage import LAPTOP_NODES, RATE, RODE, Stage, counts, jumps, node  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from check import check, finish, needs, until  # noqa: E402
+
+needs("ffmpeg", "ffprobe")
+NODES = LAPTOP_NODES + [node(*RODE)]
+
+
+def shape_of(recording: dict) -> list[str]:
+    """What is wrong with a recording.json, as the parent ticket gives its shape."""
+    wrong = [] if set(recording) == {"id", "machine", "microphone", "start", "end", "files"} else ["keys"]
+    for key in ("id", "machine", "microphone", "start"):
+        wrong += [] if isinstance(recording.get(key), str) else [key]
+    wrong += [] if recording.get("end") is None or isinstance(recording["end"], str) else ["end"]
+    for f in recording.get("files", []):
+        wrong += [] if set(f) == {"file", "start", "seconds"} and isinstance(f["seconds"], float) else ["file"]
+    return wrong
+
+
+class Reader(threading.Thread):
+    """Reads recording.json as fast as it can until told to stop, keeping what was wrong with each read."""
+
+    def __init__(self, folder: Path):
+        super().__init__(daemon=True)
+        self.path, self.reads, self.wrong, self.done = folder / "recording.json", 0, [], threading.Event()
+
+    def run(self):
+        while not self.done.is_set():
+            try:
+                text = self.path.read_text()
+            except FileNotFoundError:
+                continue
+            self.reads += 1
+            try:
+                self.wrong += shape_of(json.loads(text))
+            except json.JSONDecodeError as e:
+                self.wrong.append(f"half-written: {e}")
+
+
+def audio(stage: Stage, recording: dict) -> list[list[int]]:
+    folder = stage.data / recording["id"]
+    return [counts(folder / f["file"]) for f in recording["files"]]
+
+
+def at(iso: str) -> float:
+    return datetime.fromisoformat(iso).timestamp()
+
+
+# --- a pause
+
+stage = Stage(NODES, file_seconds=1)
+stage.rec()
+[running] = stage.recordings()
+reader = Reader(stage.data / running["id"])
+reader.start()
+time.sleep(2.5)
+stage.rec("pause")
+paused = time.time()
+time.sleep(0.8)
+resumed = time.time()
+stage.rec("resume")
+time.sleep(1.5)
+stage.rec("stop")
+reader.done.set()
+reader.join()
+[recording] = stage.recordings()
+files = audio(stage, recording)
+joined = [s for f in files for s in f]
+steps = jumps(joined)
+check("a paused recording's files join with one jump, at the pause", 1, len(steps))
+check("what was said while paused is in no file", True, steps and steps[0][1] > (resumed - paused) * RATE)
+check("each file holds the seconds recording.json gives it",
+      [round(f["seconds"], 2) for f in recording["files"]], [round(len(f) / RATE, 2) for f in files])
+check("the files' starts are a second apart, but across the pause", True,
+      sum(1 for a, b in zip(recording["files"], recording["files"][1:])
+          if abs(at(b["start"]) - at(a["start"]) - a["seconds"]) > 0.5) == 1)
+check(f"recording.json had its whole shape at each of {reader.reads} reads", [], reader.wrong[:3])
+
+# --- SIGKILL at a random moment
+
+seed = random.randrange(1 << 30)
+print(f"seed {seed}")
+after = random.Random(seed).uniform(0.5, 3.5)
+stage = Stage(NODES, file_seconds=1)
+stage.rec()
+[running] = stage.recordings()
+began = at(running["start"])
+reader = Reader(stage.data / running["id"])
+reader.start()
+time.sleep(after)
+os.kill(stage.recorder_pid(), signal.SIGKILL)
+killed = time.time()
+until(lambda: stage.rec("status", "--quiet").returncode == 1, "the recorder to be gone")
+reader.done.set()
+reader.join()
+[recording] = stage.recordings()
+files = audio(stage, recording)
+held = sum(len(f) for f in files) / RATE
+check(f"killed after {after:.2f} s, the recording keeps all but the last second", True, held > killed - began - 1)
+check("killed, its files join with no gap", [], jumps([s for f in files for s in f]))
+check("killed, it has an end", True, recording["end"] is not None)
+check("killed, rec path finds it", str(stage.data / recording["id"]), stage.rec("path", recording["id"]).stdout.strip())
+check(f"killed, recording.json had its whole shape at each of {reader.reads} reads", [], reader.wrong[:3])
+
+# --- the microphone goes away
+
+stage = Stage(NODES, file_seconds=1)
+stage.rec()
+time.sleep(1.5)
+stage.gone.touch()
+until(lambda: json.loads(stage.rec("status", "--json").stdout)["state"] == "microphone-gone",
+      "the recorder to see the microphone go")
+check("a recording whose microphone went away is still open", 0, stage.rec("status", "--quiet").returncode)
+check("its microphone going away raises a notification", True, stage.notified.read_text().startswith("raise rec "))
+stage.plug(LAPTOP_NODES)
+refused = stage.rec("resume")
+check("it does not resume while its microphone is away", (1, True),
+      (refused.returncode, "RØDE Wireless MICRO is not plugged in" in refused.stderr))
+stage.gone.unlink()
+stage.plug(NODES)
+check("it resumes once its microphone is back", 0, stage.rec("resume").returncode)
+check("resuming takes the notification down", "withdraw rec", stage.notified.read_text().splitlines()[-1])
+time.sleep(1.2)
+stage.rec("stop")
+[recording] = stage.recordings()
+files = audio(stage, recording)
+check("what was recorded before the microphone went is kept", True, sum(map(len, files)) / RATE > 2.2)
+check("the microphone going away cut the files where it went", 1, len(jumps([s for f in files for s in f])))
+
+finish()
