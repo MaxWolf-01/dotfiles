@@ -126,6 +126,13 @@ let
     bash coreutils gnused uv notmuch poppler-utils curl sops jq
   ]);
 
+  # The instagram-saves unit: ssh and rsync carry its store to and from pc, uv
+  # runs the script, jq builds bin/run-log's line, sops, curl and sed are what
+  # bin/alert-send needs.
+  instagramPath = lib.makeBinPath (with pkgs; [
+    bash coreutils openssh rsync uv jq sops curl gnused
+  ]);
+
   # hv fetch is node running the hypervisor's own TypeScript, and ssh with the
   # hypervisor's mailbox key, so it needs no ssh agent.
   hvFetchPath = lib.makeBinPath (with pkgs; [
@@ -422,6 +429,85 @@ in
       OnCalendar = "weekly";
       Persistent = true;
       RandomizedDelaySec = "1h";
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
+  # --- Instagram saved posts that need a login ---
+  # The posts the logged-out pass found unavailable, requested logged in as the
+  # account whose Instagram session max's Firefox holds. From the laptop because
+  # that session is used from here: from another IP it looks stolen to Instagram.
+  # The ledger and the media stay in pc's store; each run copies the ledger here,
+  # and carries back the media it fetched and the ledger lines it appended. The
+  # pace is what keeps the account from being locked: a few minutes per post and
+  # a small cap per day. The job is finite and mails once nothing is left.
+
+  systemd.user.services.instagram-saves = {
+    Unit = {
+      Description = "Download saved Instagram posts that need a login, a few a day";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      # 2 is a refused session and 1 a post that will be retried; the script
+      # records the refusal itself, and a run that breaks outright exits 3.
+      SuccessExitStatus = "1 2";
+      Environment = [
+        "PATH=${instagramPath}"
+        "SSH_AUTH_SOCK=${sshAuthSock}"
+      ];
+      ExecStart = pkgs.writeShellScript "instagram-saves" ''
+        set -uo pipefail
+        store=data/encrypted/instagram-saves # on pc, from its home
+        # Kept until carried: a run killed partway leaves it for the next one to carry first.
+        work=${home}/.cache/instagram-saves
+        log() { ${dotfiles}/bin/run-log instagram-saves "$@"; }
+        # The media before the ledger lines pc lacks, so a line on pc never names a file
+        # it lacks; a line is unique by its timestamp, so carrying twice adds nothing.
+        carry() {
+          [ -e "$work/ledger.tsv" ] || return 0
+          rsync -a --ignore-existing --exclude=/ledger.tsv --exclude=/saved.tsv --exclude=/pc-ledger.tsv \
+              "$work/" "pc:$store/" &&
+            rsync -a "pc:$store/ledger.tsv" "$work/pc-ledger.tsv" &&
+            { grep -vxFf "$work/pc-ledger.tsv" "$work/ledger.tsv" || [ $? = 1 ]; } |
+              ssh pc "cat >> $store/ledger.tsv" &&
+            rm -rf "$work"
+        }
+
+        ssh -o BatchMode=yes pc mountpoint -q data/encrypted
+        case $? in
+          0) ;;
+          255) log skip --reason "pc is not reachable"; exit 0 ;;
+          *) log skip --reason "pc's ~/data/encrypted is not mounted"; exit 0 ;;
+        esac
+        if ! carry; then
+          log fail --reason "carrying an earlier run's downloads in $work to pc:$store failed"; exit 3
+        fi
+        mkdir -p "$work"
+        if ! rsync -a "pc:$store/saved.tsv" "pc:$store/ledger.tsv" "$work/"; then
+          log fail --reason "copying the ledger from pc:$store failed"; exit 3
+        fi
+
+        ${secrets}/scripts/instagram-saves fetch "$work/saved.tsv" --dest "$work" --record \
+          --logged-in ${home}/.mozilla/firefox/default --limit 60 --pause 180 360
+        status=$?
+
+        if ! carry; then
+          log fail --reason "carrying this run's downloads to pc:$store failed; the next run carries them from $work"
+          exit 3
+        fi
+        exit "$status"
+      '';
+    };
+  };
+
+  systemd.user.timers.instagram-saves = {
+    Unit.Description = "Daily batch of the logged-in saved-post download";
+    Timer = {
+      OnCalendar = "*-*-* 10:00";
+      Persistent = true;
+      RandomizedDelaySec = "2h";
     };
     Install.WantedBy = [ "timers.target" ];
   };
