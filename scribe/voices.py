@@ -6,6 +6,10 @@ fingerprinted on this machine, the stretches are grouped by how alike they sound
 group that sounds like someone known is that person. Claude names the groups nobody knows,
 from what they say; a group it cannot name stays a role or "Guest 1".
 
+A project's verdicts, what max said by ear of single stretches (`scribe verdicts`), win over
+what the voices sound like: a stretch confirmed as someone is theirs, and one rejected goes into
+no fingerprint.
+
 Heard again as a recording grows, the stretches fingerprinted before are not heard again,
 and a voice keeps the name it had: Claude is asked only about a voice new to the conversation.
 
@@ -64,13 +68,14 @@ SAMPLES_MOST = 12
 
 def hear(words_out: dict, cut: Callable[[float, float, Path], None], people: list[dict], names: list[str] = (), context: str = "",
          me: str = "", model: str = "opus", progress: Progress | None = None, before: dict | None = None,
-         heard: dict | None = None) -> dict:
+         heard: dict | None = None, verdicts: dict | None = None) -> dict:
     """conversation.json from the words step's output, and cut, which writes seconds a to b of the
     audio the words' times refer to as a 16 kHz mono WAV.
 
     people are everyone known by voice: {"id", "name", "fingerprint"}. names are the people expected, for Claude.
     before is the conversation as heard before: a voice keeps its name, and Claude hears only of new ones.
-    heard holds the fingerprints of pieces heard before, by piece; it is given the new ones and loses the gone."""
+    heard holds the fingerprints of pieces heard before, by piece; it is given the new ones and loses the gone.
+    verdicts are {piece key: {"person": id, "confirmed": bool}}, as a project's verdicts.json holds them."""
     import numpy as np
 
     progress = progress or Progress([])
@@ -78,9 +83,13 @@ def hear(words_out: dict, cut: Callable[[float, float, Path], None], people: lis
     pieces = pieces_of(words)
     vectors = fingerprints(pieces, words, cut, {} if heard is None else heard, progress)
     known = {p["id"]: {**p, "fp": unit(np.array(p["fingerprint"]))} for p in people if p.get("fingerprint")}
+    keys = [piece_key(p, words) for p in pieces]
+    said = {i: (verdicts or {}).get(k) for i, k in enumerate(keys) if (verdicts or {}).get(k)}
+    rejected = {i for i, v in said.items() if not v["confirmed"]}
+    pinned = {i: v["person"] for i, v in said.items() if v["confirmed"] and v["person"] in known}
     speakers = []
     for g in group(pieces, vectors):
-        fp = fingerprint(g, pieces, vectors)
+        fp = fingerprint(g, pieces, vectors, rejected)
         centre = unit(np.mean([vectors[i] for i in g], axis=0))
         person = recognise(fp, centre, known)
         same = next((sp for sp in speakers if person and sp.get("person") == person["id"]), None)
@@ -97,6 +106,13 @@ def hear(words_out: dict, cut: Callable[[float, float, Path], None], people: lis
     if unheard:
         speakers = [sp for k, sp in enumerate(speakers) if k not in unheard]
         owner, clear = assign(pieces, vectors, speakers)
+    for i, pid in pinned.items():
+        k = next((k for k, sp in enumerate(speakers) if sp["person"] == pid), None)
+        if k is None:
+            p = known[pid]
+            speakers.append({"pieces": [], "centre": p["fp"], "fingerprint": None, "person": pid, "name": p["name"], "groupless": True})
+            k = len(speakers) - 1
+        owner[i] = k
     for v in sorted({p["voice"] for i, p in enumerate(pieces) if owner[i] is None}):  # heard too little to tell: a voice of its own
         mine = [i for i, p in enumerate(pieces) if owner[i] is None and p["voice"] == v]
         told = [vectors[i] for i in mine if vectors[i] is not None]
@@ -123,7 +139,7 @@ def hear(words_out: dict, cut: Callable[[float, float, Path], None], people: lis
     for w in reversed(words):  # a sound before anyone spoke goes to whoever speaks first
         w["spk"] = w["spk"] if w["spk"] in ids else after
         after = w["spk"] or after
-    moved = fix_strays(words)
+    moved = fix_strays(words, {k for i in pinned for k in pieces[i]["words"]})
     LOG.write(f"{moved} words moved off a speaker silent for 90 s either side")
     spoke = {w["spk"] for w in words}
     out = [sp for sp in speakers if sp["id"] in spoke]
@@ -253,7 +269,7 @@ def fingerprints(pieces: list[dict], words: list[dict], cut, heard: dict, progre
     heard are not heard again; the others are added to it, and pieces no longer there leave it."""
     import numpy as np
 
-    keys = [hashlib.sha256(f"{p['a']:.3f} {p['b']:.3f} {''.join(words[k]['w'] for k in p['words'])}".encode()).hexdigest()[:20] for p in pieces]
+    keys = [piece_key(p, words) for p in pieces]
     new = [i for i, k in enumerate(keys) if k not in heard]
     if new:
         for i, v in zip(new, embed(cut, [pieces[i] for i in new], progress)):
@@ -262,6 +278,11 @@ def fingerprints(pieces: list[dict], words: list[dict], cut, heard: dict, progre
     for k in set(heard) - set(keys):
         del heard[k]
     return [None if heard[k] is None else unit(np.array(heard[k], dtype=float)) for k in keys]
+
+
+def piece_key(piece: dict, words: list[dict]) -> str:
+    """What names a piece across hearings: its times and its words."""
+    return hashlib.sha256(f"{piece['a']:.3f} {piece['b']:.3f} {''.join(words[k]['w'] for k in piece['words'])}".encode()).hexdigest()[:20]
 
 
 def embed(cut, pieces: list[dict], progress: Progress) -> list:
@@ -317,20 +338,28 @@ def group(pieces: list[dict], vectors: list) -> list[list[int]]:
     return sorted((sorted(g) for g in groups), key=lambda g: g[0])
 
 
-def fingerprint(g: list[int], pieces: list[dict], vectors: list):
-    """The group's fingerprint, from pieces at different moments that match each other; None with too few."""
+def fingerprint(g: list[int], pieces: list[dict], vectors: list, rejected: set[int] = frozenset()):
+    """The group's fingerprint, from its samples; None with too few."""
     import numpy as np
 
-    long = [i for i in g if pieces[i]["b"] - pieces[i]["a"] >= SAMPLE_SHORTEST]
+    chosen = samples(g, pieces, vectors, rejected)
+    return unit(np.mean([vectors[i] for i in chosen], axis=0)) if chosen else None
+
+
+def samples(g: list[int], pieces: list[dict], vectors: list, rejected: set[int] = frozenset()) -> list[int]:
+    """The pieces a fingerprint of the group is made from: pieces at different moments that match each other,
+    none of them rejected by ear; none with too few."""
+    import numpy as np
+
+    long = [i for i in g if vectors[i] is not None and i not in rejected and pieces[i]["b"] - pieces[i]["a"] >= SAMPLE_SHORTEST]
     if len(long) < SAMPLES:
-        return None
+        return []
     centre = unit(np.mean([vectors[i] for i in long], axis=0))
     alike = sorted((i for i in long if float(vectors[i] @ centre) >= SAMPLE_ALIKE), key=lambda i: pieces[i]["a"])
     if len(alike) < SAMPLES:
-        return None
+        return []
     step = len(alike) / min(len(alike), SAMPLES_MOST)
-    chosen = [alike[int(k * step)] for k in range(min(len(alike), SAMPLES_MOST))]
-    return unit(np.mean([vectors[i] for i in chosen], axis=0))
+    return [alike[int(k * step)] for k in range(min(len(alike), SAMPLES_MOST))]
 
 
 def assign(pieces: list[dict], vectors: list, speakers: list[dict]) -> tuple[list[int | None], list[bool]]:

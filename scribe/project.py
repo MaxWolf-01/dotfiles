@@ -24,6 +24,8 @@ is mixed. Recordings are found with `rec path`, and nothing else here knows wher
 Beside project.toml, make writes conversation.json, analysis.json, clean.json, figures.json and
 slides/, <folder>.md, analysis.md, clean.md, report.html and audio.opus, and in cache/ what
 each step was made from (make.json), the words of each recording and the voices' fingerprints.
+verdicts.json, beside project.toml, is what was said by ear of single stretches (`scribe verdicts`);
+the voices step follows it, and hears the voices again when it changes.
 A step runs when what it is made from changed: the list, the audio, or what the step before
 made. A new prompt or model in scribe itself changes nothing until --again names the step;
 renaming someone makes nothing again but the page. An output that is there with no record of
@@ -188,7 +190,11 @@ class Make:
         self.progress.say("made " + ", ".join(self.ran) if self.ran else "nothing to make: everything is up to date")
 
     def voices_key(self) -> str:
-        return digest(read_json(self.folder / "cache" / "words.json"), self.p.get("people", []), self.p.get("context", ""))
+        return digest(read_json(self.folder / "cache" / "words.json"), self.p.get("people", []), self.p.get("context", ""),
+                      *([self.verdicts()] if self.verdicts() else []))
+
+    def verdicts(self) -> dict:
+        return read_verdicts(self.folder)
 
     def reckon(self) -> None:
         """After a rename: the conversation as it is now is what the notes and the clean-up are made from."""
@@ -368,7 +374,7 @@ class Make:
         layout = digest(self.records.get("audio"), [(st["at"], st["clock"]) for st in w.get("stretches", [])])
         heard = read_json(cache)["pieces"] if cache.exists() and read_json(cache)["layout"] == layout else {}
         conv = voices_step.hear(w, self.cut, people_store.every(), names, self.p.get("context", ""), self.p.get("me", ""), self.model, self.progress,
-                                before, heard)
+                                before, heard, self.verdicts())
         write_json(cache, {"layout": layout, "pieces": heard})
         meta = conv["meta"]
         meta["source"] = self.p.get("title") or self.folder.name
@@ -460,6 +466,12 @@ def who(folder: Path) -> str:
     }
     return "\n".join(line for g, (what, command) in says.items() if g in of
                      for line in (f"{what}: {', '.join(of[g])}", *([f"  {command(g)}"] if command else [])))
+
+
+def read_verdicts(folder: Path) -> dict:
+    """{piece key: {"person", "confirmed", "a", "b", "note"}}: what max said by ear of a stretch of the project."""
+    p = folder / "verdicts.json"
+    return read_json(p) if p.exists() else {}
 
 
 def was_heard(folder: Path) -> bool:
