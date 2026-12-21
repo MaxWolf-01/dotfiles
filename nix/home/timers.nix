@@ -117,7 +117,7 @@ let
   # locations-collect is a uv script; with-secrets runs sops exec-env for the endpoint's
   # read token; jq for bin/run-log.
   locationsPath = lib.makeBinPath (with pkgs; [
-    bash coreutils uv sops gnugrep jq
+    bash coreutils uv sops jq
   ]);
 
   # sops for the Bridge password, uv for lifelog's header index, jq for bin/run-log.
@@ -1087,8 +1087,8 @@ in
   # --- Location fixes → the lifelog record ---
   # Every fix the location endpoint (secrets/location-endpoint) stored since the last
   # pull. What a run records, and what counts as a skip or a fail:
-  # `locations-collect --help`. Fifty past: ahead of jarvis-sync's :05, and clear of
-  # the other hourly jobs' minutes.
+  # `locations-collect --help`. Fifty-two past: ahead of jarvis-sync's :05, and on a
+  # minute no other job takes.
 
   systemd.user.services.locations-collect = {
     Unit = {
@@ -1110,7 +1110,7 @@ in
   systemd.user.timers.locations-collect = {
     Unit.Description = "Location fixes collection (hourly)";
     Timer = {
-      OnCalendar = "*:50:00";
+      OnCalendar = "*:52:00";
       Persistent = true;
     };
     Install.WantedBy = [ "timers.target" ];
