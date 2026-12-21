@@ -191,10 +191,7 @@ class Make:
 
     def voices_key(self) -> str:
         return digest(read_json(self.folder / "cache" / "words.json"), self.p.get("people", []), self.p.get("context", ""),
-                      *([self.verdicts()] if self.verdicts() else []))
-
-    def verdicts(self) -> dict:
-        return read_verdicts(self.folder)
+                      *[v for v in [read_verdicts(self.folder)] if v])  # a project with none keeps the key it had before verdicts
 
     def reckon(self) -> None:
         """After a rename: the conversation as it is now is what the notes and the clean-up are made from."""
@@ -374,7 +371,7 @@ class Make:
         layout = digest(self.records.get("audio"), [(st["at"], st["clock"]) for st in w.get("stretches", [])])
         heard = read_json(cache)["pieces"] if cache.exists() and read_json(cache)["layout"] == layout else {}
         conv = voices_step.hear(w, self.cut, people_store.every(), names, self.p.get("context", ""), self.p.get("me", ""), self.model, self.progress,
-                                before, heard, self.verdicts())
+                                before, heard, read_verdicts(self.folder))
         write_json(cache, {"layout": layout, "pieces": heard})
         meta = conv["meta"]
         meta["source"] = self.p.get("title") or self.folder.name
