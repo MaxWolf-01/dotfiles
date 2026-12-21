@@ -1,6 +1,7 @@
 """The people `scribe` knows by voice: one file each in $XDG_DATA_HOME/scribe/people/<id>.json.
 
-    {"id": "alex-ortner", "name": "Alex", "fingerprint": [256 floats], "from": "where it was heard first", "made": "ISO 8601"}
+    {"id": "alex-ortner", "name": "Alex", "fingerprint": [256 floats], "from": "where it was heard first", "made": "ISO 8601",
+     "samples": [the stretches the fingerprint is made from, once a verdict by ear touched it (`scribe/ear.py`)]}
 
 The id is never reused and never overwritten; the name is what every page shows, so two people
 called Alex are two ids with one name. A person without a fingerprint is only a name.
@@ -52,5 +53,9 @@ def rename(person_id: str, name: str) -> dict:
     if not record:
         raise Failed(f"nobody has the id {person_id}; `scribe people` lists everyone")
     record["name"] = name
-    write_json(folder() / f"{person_id}.json", record)
+    write(record)
     return record
+
+
+def write(record: dict) -> None:
+    write_json(folder() / f"{record['id']}.json", record)
