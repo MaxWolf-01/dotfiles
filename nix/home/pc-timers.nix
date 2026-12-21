@@ -407,6 +407,34 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
+  # --- GitHub traffic history ---
+  # GitHub keeps a repository's traffic for 14 days; this keeps it from now on,
+  # in ~/data/github-traffic: `github-traffic --help`.
+
+  systemd.user.services.github-traffic = {
+    Unit = {
+      Description = "Keep GitHub traffic past the 14 days GitHub holds it";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      # gh reads the traffic with max's gh login; jq builds bin/run-log's line.
+      Environment = [ "PATH=${lib.makeBinPath (with pkgs; [ bash coreutils jq uv gh ])}" ];
+      ExecStart = "${dotfiles}/bin/github-traffic yapit-tts/yapit";
+    };
+  };
+
+  systemd.user.timers.github-traffic = {
+    Unit.Description = "Daily read of GitHub traffic";
+    Timer = {
+      OnCalendar = "daily";
+      Persistent = true;
+      RandomizedDelaySec = "1h";
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
   # --- Overdue watchdog ---
   # The only scheduled alerter; what it watches and why is in bin/overdue-check.
   # No offset here: this host reaches its bounds first, and the laptop runs the
