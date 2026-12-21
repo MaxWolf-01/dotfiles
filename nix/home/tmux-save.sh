@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Save every tmux session in tmux-resurrect's format, for resurrect's own
-# restore.sh (and `tms`, which runs it) to bring back unchanged.
+# Save every tmux session in tmux-resurrect's format, which tmux-restore.sh
+# (and resurrect's own restore.sh) brings back.
 #
 # Usage: tmux-save.sh <real-tmux-binary> <resurrect-dir>
 #
@@ -23,11 +23,14 @@
 #   pick an unrelated process and write several lines into the state file.
 # - a pane path keeps runs of spaces; save.sh word-splits it. Both escape only
 #   the first space.
+# - a `job`'s session (named job-<name>) is not saved: a restore cannot bring
+#   back its command, only an empty shell nothing would close, and the job's
+#   log holds its output whole (job --help).
 # - resurrect's save hooks are not run, and its old-save pruning is left to the
 #   caller.
 # - a pane running a Claude Code session is saved with the command that resumes
 #   it, read from the session's registry file (~/.claude*/sessions/<pid>.json),
-#   so restore.sh brings the session back rather than a fresh one. That command
+#   so the restore brings the session back rather than a fresh one. That command
 #   names the session's directory and its config dir, ~/.claude by unsetting
 #   CLAUDE_CONFIG_DIR: a restored pane's shell may hold another account's.
 #   It resumes nothing once the session's transcript has a release beside it
@@ -107,6 +110,7 @@ pane_keys=()
 declare -A fp=() hist_cy=()
 while IFS=$u read -r sess win wact wflags pidx title path pact pcmd ppid hist hbytes cx cy pw ph activity alt pane_id; do
     is_grouped "$sess" && continue
+    [[ $sess == job-* ]] && continue
     key="$sess:$win.$pidx"
     pane_keys+=("$key")
     fp[$key]="$pane_id $hist $hbytes $cx $cy $pw $ph $alt $activity"
@@ -124,7 +128,7 @@ done < <("$tmux" list-panes -a -F "#{session_name}$u#{window_index}$u#{window_ac
 windows=()
 while IFS= read -r line; do
     IFS=$u read -r sess _ <<<"$line"
-    is_grouped "$sess" || windows+=("$line")
+    is_grouped "$sess" || [[ $sess == job-* ]] || windows+=("$line")
 done < <("$tmux" list-windows -a -F "#{session_name}$u#{window_index}$u:#{window_name}$u#{window_active}$u:#{window_flags}$u#{window_layout}")
 : >"$cmds"
 for line in "${windows[@]}"; do

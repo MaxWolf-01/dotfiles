@@ -11,31 +11,57 @@
 #
 # NO_CLEANUP: every copy of one AppImage version unpacks into the same directory,
 # named after the file's hash, and without this flag deletes it on exit. A second
-# launch while the app runs would take the running app's files with it. The
-# trees stay in /var/tmp, where systemd-tmpfiles deletes files unread for 30
-# days (Ubuntu's default): whole trees of replaced versions, and in the current
-# one the files the app never loaded. The next launch unpacks what is missing.
-# A running app that later needs such a file fails; under the unit,
-# Restart=on-failure brings it back.
+# launch while the app runs would take the running app's files with it.
 #
-# TMPDIR: /tmp is tmpfs here, so the default would hold the unpacked tree in RAM.
+# TMPDIR is where the runtime unpacks, under appimage_extracted_<md5 of the file>,
+# and the only setting that moves it; the app inherits it too. The tree (~300 MB)
+# lives in ~/.cache, which holds what an app can rebuild and which the backups
+# skip. Not /tmp, a tmpfs here that would hold it in RAM, nor /var/tmp, whose
+# daily clean deletes files the running app has not read for 30 days, so the app
+# crashes when it later needs one. Nothing deletes from ~/.cache, so the unit
+# removes the trees of replaced versions before it starts the app, a copy
+# launched from the grid still running an old version included.
+# The naming: https://github.com/AppImage/type2-runtime/blob/main/src/runtime/runtime.c
+# (search appimage_extracted_).
 #
 # Startup lives here, not in ~/.config/autostart: the app rewrites its own
 # .desktop file whenever its "start on login" setting changes, which would drop
-# the environment above. Leave that setting off in the app. The app grid entry
-# runs the AppImage with the same environment; launched while the app runs, that
-# copy only brings the running app's window forward and quits.
+# the environment above. Leave that setting off in the app.
+#
+# The app grid entry is the app's own: the app rewrites it about a second after
+# every start, with an Exec line that lacks the environment above. The
+# vibe-typer-entry path unit puts the environment back each time the file
+# changes, so a launch from the grid with the unit down still unpacks. Launched
+# while the unit runs, that copy only brings the running app's window forward
+# and quits.
 #
 # X-SwitchMethod: a switch leaves the running app alone rather than restart it
 # mid-dictation. A changed unit applies at the next start.
-{ config, lib, ... }:
+{ config, lib, pkgs, ... }:
 let
   appImage = "${config.home.homeDirectory}/applications/VibeTyper.AppImage";
+  unpacked = "${config.xdg.cacheHome}/vibe-typer";
   environment = [
     "APPIMAGE_EXTRACT_AND_RUN=1"
     "NO_CLEANUP=1"
-    "TMPDIR=/var/tmp"
+    "TMPDIR=${unpacked}"
   ];
+  # $1 the AppImage, $2 the directory it unpacks into.
+  pruneTrees = pkgs.writeShellScript "vibe-typer-prune" ''
+    set -eu
+    current=appimage_extracted_$(${pkgs.coreutils}/bin/md5sum <"$1" | ${pkgs.coreutils}/bin/cut -d' ' -f1)
+    [ -d "$2" ] || exit 0
+    ${pkgs.findutils}/bin/find "$2" -mindepth 1 -maxdepth 1 -type d -name 'appimage_extracted_*' \
+      ! -name "$current" -exec ${pkgs.coreutils}/bin/rm -rf {} +
+  '';
+  entry = "${config.home.homeDirectory}/.local/share/applications/com.vibetyper.app.desktop";
+  exec = "Exec=env ${lib.concatStringsSep " " environment} ${appImage}";
+  # Writes only when the line differs: a write is itself a change the path unit sees.
+  patchEntry = pkgs.writeShellScript "vibe-typer-entry" ''
+    [ -f "${entry}" ] || exit 0
+    ${pkgs.gnugrep}/bin/grep -qxF '${exec}' "${entry}" && exit 0
+    ${pkgs.gnused}/bin/sed -i 's|^Exec=.*|${exec}|' "${entry}"
+  '';
 in
 {
   systemd.user.services.vibe-typer = {
@@ -47,6 +73,7 @@ in
     };
     Service = {
       Environment = environment;
+      ExecStartPre = "${pruneTrees} ${appImage} ${unpacked}";
       ExecStart = "${appImage} --autostart";
       Restart = "on-failure";
       RestartSec = 5;
@@ -54,14 +81,17 @@ in
     Install.WantedBy = [ "graphical-session.target" ];
   };
 
-  xdg.desktopEntries.vibe-typer = {
-    name = "Vibe Typer";
-    # Copied out of the AppImage's own icon theme, whose extracted tree is named
-    # after the version's hash and deleted after 30 days unread.
-    icon = toString ../../desktop/icons/vibe-typer.png;
-    exec = "env ${lib.concatStringsSep " " environment} ${appImage}";
-    type = "Application";
-    categories = [ "Utility" ];
-    terminal = false;
+  systemd.user.paths.vibe-typer-entry = {
+    Unit.Description = "Put the unpack environment into VibeTyper's own app grid entry";
+    Path.PathChanged = entry;
+    Install.WantedBy = [ "paths.target" ];
+  };
+
+  systemd.user.services.vibe-typer-entry = {
+    Unit.Description = "Put the unpack environment into VibeTyper's own app grid entry";
+    Service = {
+      Type = "oneshot";
+      ExecStart = "${patchEntry}";
+    };
   };
 }

@@ -1,4 +1,4 @@
-{ config, pkgs, ... }:
+{ config, lib, pkgs, ... }:
 let
   home = config.home.homeDirectory;
   # Firefox runs under firejail with a tmpfs $HOME. A protocol handler it
@@ -37,9 +37,27 @@ let
       --unit="firefox-$(date +%s)" "''${env[@]}" \
       /usr/bin/firejail ${firefoxBin} "$@"
   '';
+  # A desktop entry runs with the session's PATH, which need not hold the nix profile.
+  localHtml = pkgs.writeShellScript "firefox-local-html" ''
+    export PATH="${lib.makeBinPath [ pkgs.coreutils pkgs.gnused pkgs.curl pkgs.jq ]}:$PATH"
+    export FIREFOX_LAUNCH=${firefoxLaunch}
+    exec ${home}/bin/firefox-local-html "$@"
+  '';
 in
 {
   home.file.".config/firejail/firefox.local".source = ../../firejail/firefox.local;
+
+  # The desktop's opener for local HTML: a file the jail hides reaches Firefox through the container hub.
+  xdg.desktopEntries.firefox-local-html = {
+    name = "Firefox (local HTML)";
+    exec = "${localHtml} %U";
+    icon = "firefox";
+    type = "Application";
+    mimeType = [ "text/html" ];
+    noDisplay = true;
+    terminal = false;
+  };
+  xdg.mimeApps.defaultApplications."text/html" = "firefox-local-html.desktop";
 
   xdg.desktopEntries.firefox = {
     name = "Firefox";
@@ -67,11 +85,12 @@ in
     # firejail whitelist + backup paths in dirs.txt), then drop this pin.
     configPath = ".mozilla/firefox";
 
-    # desktop/firefox-tab-map.js runs at startup with full privileges and logs
-    # which process serves which tabs, for bin/proc-load. Firefox's release
-    # builds sandbox autoconfig unless this default pref turns it off.
+    # Scripts run at startup with full privileges: desktop/firefox-tabs.js
+    # serves bin/firefox-tabs, desktop/firefox-tab-map.js logs which process
+    # serves which tabs, for bin/proc-load. Firefox's release builds sandbox
+    # autoconfig unless this default pref turns it off.
     package = pkgs.firefox.override {
-      extraPrefsFiles = [ "${../../desktop/firefox-tab-map.js}" ];
+      extraPrefsFiles = [ "${../../desktop/firefox-tabs.js}" "${../../desktop/firefox-tab-map.js}" ];
       extraAutoConfig = ''pref("general.config.sandbox_enabled", false);'';
     };
 

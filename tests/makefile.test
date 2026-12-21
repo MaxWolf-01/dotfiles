@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # tier: fast
+# runs outside the namespace: the user systemd manager, which a stand-in here drives
 # Run the Makefile's `make test` over a scratch repo of stub test files and check what it makes of each: a pass, a
-# skip, a skip of some cases, a failure, a full-path file it leaves alone, and a file that names no tier.
+# skip, a skip of some cases, a failure, a full-path file it leaves alone, a file that names no tier, files that leave
+# processes and scratch directories of their own behind however they or the run end, a file that writes past
+# FILE_LIMIT, and one that needs the user systemd manager, which runs outside the namespace and is held to the same.
 
 set -uo pipefail
 
@@ -9,7 +12,10 @@ set -uo pipefail
 needs make git
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# Each stand-in's processes are told apart by the duration of their sleep, since a pid a file sees is its PID namespace's.
+tag=$RANDOM$RANDOM
+left() { pgrep -f "^sleep 30[0-9]\.$tag\$" | tr '\n' ' '; }
+trap 'pkill -KILL -f "^sleep 30[0-9]\.$tag\$"; rm -rf "$work"' EXIT
 cp "$(dirname "${BASH_SOURCE[0]}")/../Makefile" "$work/"
 git -C "$work" init --quiet
 
@@ -23,7 +29,7 @@ stub fails fast 'exit 1'
 stub drives full-path 'echo driven'
 
 # This file may itself run under make, whose flags would reach the make below.
-run() { env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL make -C "$work" --no-print-directory test JOBS=1 2>&1; }
+run() { env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL make -C "$work" --no-print-directory test JOBS=1 "$@" 2>&1; }
 
 out=$(run); rc=$?
 check "a failure fails the run" 2 "$rc"
@@ -43,5 +49,51 @@ chmod +x "$work/untiered.test"
 out=$(run)
 check "a file that names no tier stops the run, named" 1 "$(grep -c 'these files name no tier: untiered.test' <<<"$out")"
 check "...before any file runs" "" "$(grep '^== ' <<<"$out")"
+
+rm "$work/untiered.test" "$work"/{passes,skips,fails}.test
+# A stand-in for a hub, in a session of its own as the hub tests start theirs; the file ignores SIGTERM, so only the
+# SIGKILL after the grace ends it.
+stub outlives fast "mktemp -d > '$work/scratch'; setsid sleep 300.$tag > /dev/null 2>&1 & trap '' TERM; sleep 300"
+out=$(run TIMEOUT=1 KILL_AFTER=1)
+check "a file stopped by its timeout counts as failed" 1 "$(grep -c '^  outlives.test: stopped after 1 s' <<<"$out")"
+check "...and leaves none of its processes running, one in a session of its own included" "" "$(left)"
+check "...nor the scratch directory it made" gone "$(d=$(cat "$work/scratch"); [ -n "$d" ] && [ ! -e "$d" ] && echo gone)"
+
+rm "$work/outlives.test"
+stub leaves fast "setsid sleep 301.$tag > /dev/null 2>&1 & ( setsid sleep 302.$tag > /dev/null 2>&1 & ) &"
+run >/dev/null
+check "a file that passes leaves none of its processes running, a daemon that forked twice included" "" "$(left)"
+
+rm "$work/leaves.test"
+mkfifo "$work/started"
+stub holds fast "setsid sleep 303.$tag > /dev/null 2>&1 & echo > '$work/started'; sleep 300"
+setsid bash -c "$(declare -f run); work='$work'; run" > /dev/null &
+timeout 30 head -n 1 "$work/started" > /dev/null
+held=$(left)
+check "a file the run holds has started its process" 1 "$(wc -w <<<"$held")"
+kill -KILL -- "-$!"
+{ wait "$!"; } 2>/dev/null  # bash's own word on the kill
+for pid in $held; do timeout 10 tail --pid="$pid" -f /dev/null; done
+check "...and once the run is killed with SIGKILL, it is gone" "" "$(left)"
+
+rm "$work/holds.test"
+stub writes fast "head -c 2M /dev/zero > '$work/written'"
+run FILE_LIMIT=1048576 >/dev/null
+check "no file a test writes grows past FILE_LIMIT" 1048576 "$(stat -c %s "$work/written")"
+
+rm "$work/writes.test" "$work/written"
+if systemctl --user show-environment >/dev/null 2>&1; then
+    stub manages fast $'# runs outside the namespace: the user systemd manager\nsystemctl --user show-environment > /dev/null'"
+mktemp -d > '$work/scratch'
+setsid sleep 304.$tag > /dev/null 2>&1 &
+head -c 2M /dev/zero > '$work/written' || true"
+    out=$(run FILE_LIMIT=1048576)
+    check "a file that needs the user systemd manager reaches it" "" "$(grep -A1 '^failed:' <<<"$out")"
+    check "...leaves none of its processes running, one in a session of its own included" "" "$(left)"
+    check "...nor the scratch directory it made" gone "$(d=$(cat "$work/scratch"); [ -n "$d" ] && [ ! -e "$d" ] && echo gone)"
+    check "...and writes no file past FILE_LIMIT" 1048576 "$(stat -c %s "$work/written")"
+else
+    skipped "a file that needs the user systemd manager" "no user manager here to reach"
+fi
 
 finish

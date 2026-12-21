@@ -1,0 +1,143 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: fast
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""Drive a session's move to another profile of its host: one live hub on a scratch HOME holding two profiles, ~/.claude
+and ~/.claude-helferline, reached at its port as the hub tab reaches it.
+
+The hub has no tmux server: the resume that follows a move is followed as far as the tmux window Claude Code would start
+in, which is server.test's, as is the closing of an idle session's pane. Run it directly; no framework.
+"""
+
+import json
+import os
+import pwd
+import sys
+import time
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import fakes  # noqa: E402  (a HOME's environment, and what Claude Code leaves on disk)
+from check import check, finish, free_port  # noqa: E402
+
+ENDED = "aaaaaaaa-0000-4000-8000-000000000001"  # ended under ~/.claude, its account's quota spent
+WORKING = "bbbbbbbb-0000-4000-8000-000000000002"  # at work under ~/.claude
+BLOCKED = "cccccccc-0000-4000-8000-000000000003"  # blocked in its terminal under ~/.claude
+BACK = "dddddddd-0000-4000-8000-000000000004"  # released to tower, which went on with it and released it back
+SCRATCH = Path(tempfile.mkdtemp(prefix="move-profile.", dir=fakes.RUN))
+PORT = free_port()
+
+copies = SCRATCH / "copies"
+hub = fakes.Hub(SCRATCH, "laptop", "--port", str(PORT), "--copies", str(copies))
+home = hub.home
+personal, helferline = home / ".claude", home / ".claude-helferline"
+project = home / "work"
+project.mkdir()
+
+
+def request(method: str, path: str, body=None, headers: dict | None = None):
+    status, _, said = fakes.request(PORT, method, path, body, headers, timeout=60)
+    return status, said
+
+
+def lines(session: str, title: str) -> str:
+    return fakes.transcript(session, project, {"type": "custom-title", "customTitle": title, "sessionId": session}, fakes.TURN_END)
+
+
+def held(account: Path, session: str) -> tuple:
+    """What an account holds of a session: its transcript's text, its agents' transcript, and its page's turn record."""
+    read = lambda p: p.read_text() if p.is_file() else None
+    return (read(account / "projects/-work" / f"{session}.jsonl"), read(account / "projects/-work" / session / "subagents/a.jsonl"),
+            read(account / "session-pages" / session / "turns/01.md"))
+
+
+said = {s: lines(s, t) for s, t in ((ENDED, "the spent one"), (WORKING, "the working one"), (BLOCKED, "the blocked one"))}
+for session, text in said.items():
+    fakes.page(personal / "projects/-work" / f"{session}.jsonl", text)
+    fakes.page(personal / "projects/-work" / session / "subagents/a.jsonl", "{}\n")
+    fakes.page(personal / "session-pages" / session / "index.html", f"<!doctype html><body><h1>{session[:8]}</h1>")
+    fakes.page(personal / "session-pages" / session / "turns/01.md", "# a turn\n")
+(helferline / "projects").mkdir(parents=True)
+os.utime(personal / "projects/-work" / f"{ENDED}.jsonl", (time.time() - 3600,) * 2)  # written an hour before its move
+released_at = time.time() - 600
+fakes.page(personal / "projects/-work" / f"{BACK}.jsonl", lines(BACK, "the one tower had"))
+fakes.page(personal / "projects/-work" / f"{BACK}.release.json", json.dumps({"to": "tower", "at": released_at, "from": "laptop"}))
+tower = copies / "tower" / pwd.getpwuid(os.getuid()).pw_name
+fakes.page(tower / ".claude/projects/-work" / f"{BACK}.jsonl", lines(BACK, "the one tower had") + json.dumps(fakes.TURN_END) + "\n")
+fakes.page(tower / ".claude/projects/-work" / f"{BACK}.release.json", json.dumps({"to": "laptop", "at": released_at + 60, "from": "tower"}))
+fakes.page(tower.with_name(tower.name + ".pulled.json"), json.dumps({"at": time.time(), "home": "/home/someone"}))
+
+processes = []
+try:
+    hub.start()
+    processes += [hub.running(WORKING), hub.running(BLOCKED)]
+    for entry in (personal / "sessions").glob("*.json"):
+        was = json.loads(entry.read_text())
+        entry.write_text(json.dumps({**was, **({"status": "busy"} if was["sessionId"] == WORKING
+                                                else {"status": "waiting", "waitingFor": "permission prompt"})}))
+    for session in said:
+        fakes.request(hub.socket, "POST", "/api/open", {"target": str(personal / "session-pages" / session / "index.html"), "session": session})
+    members = lambda session: sorted(m["id"] for m in request("GET", f"/api/u/{session}")[1].get("members", []))
+    before = members(ENDED)
+    tab = fakes.token(PORT)
+    before_source = held(personal, ENDED)
+
+    # --- an ended session, moved to the other profile
+
+    status, answer = request("POST", "/api/move-profile", {"unit": ENDED, "to": str(helferline)})
+    check("a move wants the hub tab's token", 403, status)
+    status, answer = request("POST", "/api/move-profile", {"unit": ENDED, "to": str(helferline)}, {"X-Hub-Token": tab})
+    check("an ended session moved to another profile is copied there, then resumed under it, here as far as the tmux "
+          "server this hub has none of", (409, str(helferline), True),
+          (status, answer.get("moved"), "no tmux server runs" in answer.get("error", "")))
+    check("...the profile it moved to holding its transcript, its agents' and its page", (said[ENDED], "{}\n", "# a turn\n"),
+          held(helferline, ENDED))
+    check("...and the profile it left all it held before", before_source, held(personal, ENDED))
+    mtime = lambda account: (account / "projects/-work" / f"{ENDED}.jsonl").stat().st_mtime_ns
+    check("...its transcript there the newest of the two, the one every resume continues", True, mtime(helferline) > mtime(personal))
+    status, unit = request("GET", f"/api/u/{ENDED}")
+    check("its unit, its members as they were, runs under the profile it moved to, its session page that profile's, and "
+          "its resume command names that profile",
+          (200, before, str(helferline), fakes.served(helferline / "session-pages" / ENDED / "index.html"), True),
+          (status, members(ENDED), unit.get("account"), unit.get("session_page", {}).get("url"),
+           f"CLAUDE_CONFIG_DIR={helferline}" in unit.get("resume", "")))
+    status, answer = request("POST", "/api/move-profile", {"unit": ENDED, "to": str(helferline)}, {"X-Hub-Token": tab})
+    check("a move to the profile a session runs under already is refused", (409, True),
+          (status, "runs under" in answer.get("error", "") and "already" in answer.get("error", "")))
+    status, answer = request("POST", "/api/move-profile", {"unit": ENDED, "to": str(home / ".ssh")}, {"X-Hub-Token": tab})
+    check("...and one to a directory that is no profile of the host's", 400, status)
+
+    hub.stop()
+    hub.start()
+    status, unit = request("GET", f"/api/u/{ENDED}")
+    check("a hub started anew finds the session under the profile it moved to, whose transcript is the newest",
+          (str(helferline), True), (unit.get("account"), f"CLAUDE_CONFIG_DIR={helferline}" in unit.get("resume", "")))
+
+    tab = fakes.token(PORT)
+    status, answer = request("POST", "/api/move-profile", {"unit": ENDED, "to": str(personal)}, {"X-Hub-Token": tab})
+    unit = request("GET", f"/api/u/{ENDED}")[1]
+    check("a move back is the same move the other way, and leaves the profile it left as it was",
+          (409, str(personal), True, (said[ENDED], "{}\n", "# a turn\n")),
+          (status, answer.get("moved"), "CLAUDE_CONFIG_DIR" not in unit.get("resume", ""), held(helferline, ENDED)))
+
+    # --- sessions that are not moved
+
+    for session, why in ((WORKING, "at work"), (BLOCKED, "blocked in its terminal")):
+        status, answer = request("POST", "/api/move-profile", {"unit": session, "to": str(helferline)}, {"X-Hub-Token": tab})
+        check(f"a session {why} is not moved, the hub saying why, and nothing is copied",
+              (409, True, (None, None, None)), (status, why in answer.get("error", ""), held(helferline, session)))
+    status, answer = request("POST", "/api/move-profile", {"unit": BACK, "to": str(helferline)}, {"X-Hub-Token": tab})
+    check("a session released back to this host is not moved from the transcript it had before the release, which the "
+          "turns it ran on the other host are missing from: it is resumed here first", (409, True, None),
+          (status, "released back to this host" in answer.get("error", ""), held(helferline, BACK)[0]))
+finally:
+    for process in processes:
+        process.kill()
+    if hub.proc and hub.proc.poll() is None:
+        hub.stop()
+
+finish()

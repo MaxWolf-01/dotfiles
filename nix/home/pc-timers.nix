@@ -14,19 +14,50 @@ let
     bash coreutils util-linux rsync openssh gnugrep jq
   ]);
 
-  # uv runs the script itself (PEP 723 shebang); jq builds bin/run-log's line;
-  # sops and curl are what bin/alert-send needs to mail anything.
-  igSavesPath = lib.makeBinPath (with pkgs; [
+  # A Python script that logs its runs and mails: uv runs it (PEP 723 shebang),
+  # jq builds bin/run-log's line, sops and curl are what bin/alert-send needs.
+  uvAlertPath = lib.makeBinPath (with pkgs; [
     bash coreutils jq uv sops curl
   ]);
+
+  # github-traffic: gh reads the traffic with max's gh login; jq builds
+  # bin/run-log's line.
+  githubTrafficPath = lib.makeBinPath (with pkgs; [ bash coreutils jq uv gh ]);
 
   # systemd for journalctl: the watchdog asks it when units without a run log
   # last finished cleanly, here and (over ssh) on the laptop; uv runs
   # bin/hosts, which says which host runs each backup.
   watchdogPath = "${backupPath}:${lib.makeBinPath [ pkgs.systemd pkgs.uv ]}";
 
+  # The quota spender: uv runs it, bash and sops read each drained account's
+  # setup-token through claude-accounts.sh, git reads the drain's trailers, and
+  # ssh tells the hypervisor on the laptop.
+  spenderPath = lib.makeBinPath (with pkgs; [ bash coreutils uv git sops openssh ]);
+
   # ssh-agent socket (managed by services.ssh-agent in common.nix)
   sshAuthSock = "/run/user/1000/ssh-agent";
+
+  # Reads a subset of a working repository's data back (backup/restic_check.sh).
+  # No timer: the laptop's backup into the repository starts it over ssh once
+  # it is done with the repository, so the two never hold its lock at once.
+  workingCheck = target: {
+    Unit = {
+      Description = "Read back a sample of the ${target} working repository's data (restic check)";
+      X-SwitchMethod = "keep-old";
+      After = [ "network-online.target" "ssh-agent.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" ];
+    };
+    Service = {
+      Type = "oneshot";
+      # Bounded for the reason timers.nix gives above its restic services.
+      TimeoutStartSec = "2h";
+      Environment = [
+        "PATH=${backupPath}"
+        "SSH_AUTH_SOCK=${sshAuthSock}"
+      ];
+      ExecStart = "${dotfiles}/backup/restic_check.sh ${secrets}/backup/restic/working/${target}.conf";
+    };
+  };
 in
 {
   # --- YouTube download: moved to nix/nixos/pc/youtube-download.nix (system-level, sandboxed) ---
@@ -310,6 +341,11 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
+  # --- working: the data read back, on pc's disk and over the home network ---
+
+  systemd.user.services.working-pc-check = workingCheck "pc";
+  systemd.user.services.working-xmg19-check = workingCheck "xmg19";
+
   # --- Catch-up handle ---
   # "The backups can run now." secrets/zshrc starts it on login, when the age key
   # is decrypted or the ssh key enters the agent, zfs-unlock starts it when a
@@ -346,38 +382,91 @@ in
     };
   };
 
-  # --- Instagram saved posts that need a login ---
-  # The logged-out download is finished; what is left are the posts it found
-  # unavailable, requested logged in as the account that saved them, from this
-  # host because the sessions were made here. The pace is what keeps the
-  # accounts from being locked: a few minutes per post and a small cap per
-  # account per day. The job is finite and mails once nothing is left; the
-  # accounts are whichever have a session in the archive's sessions/.
+  # --- Hardware price watch ---
+  # Reads the Geizhals pages on the watch list and mails a product that fell to
+  # its target: `price-watch --help`.
 
-  systemd.user.services.instagram-saves = {
+  systemd.user.services.price-watch = {
     Unit = {
-      Description = "Download saved Instagram posts that need a login, a few a day";
+      Description = "Mail a watched product that fell to its target price on Geizhals";
       After = [ "network-online.target" ];
       Wants = [ "network-online.target" ];
     };
     Service = {
       Type = "oneshot";
-      # 2 is a refused session and 1 a post that will be retried; the script
-      # mails the refusal itself, and a run that breaks outright exits 3.
-      SuccessExitStatus = "1 2";
-      Environment = [
-        "PATH=${igSavesPath}"
-      ];
-      ExecStart = "${secrets}/scripts/instagram-saves fetch ${home}/data/encrypted/instagram-saves/saved.tsv --dest ${home}/data/encrypted/instagram-saves --require-mount ${home}/data/encrypted --record --logged-in --limit 60 --pause 180 360";
+      # 30 s between requests: a few minutes for a short list.
+      TimeoutStartSec = "1h";
+      Environment = [ "PATH=${uvAlertPath}" ];
+      ExecStart = "${dotfiles}/bin/price-watch --list ${secrets}/price-watch.toml";
     };
   };
 
-  systemd.user.timers.instagram-saves = {
-    Unit.Description = "Daily batch of the logged-in saved-post download";
+  systemd.user.timers.price-watch = {
+    Unit.Description = "Daily Geizhals price check";
     Timer = {
-      OnCalendar = "*-*-* 10:00";
+      OnCalendar = "*-*-* 07:00:00";
       Persistent = true;
-      RandomizedDelaySec = "2h";
+      RandomizedDelaySec = "1h";
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
+  # --- GitHub traffic history ---
+  # GitHub keeps a repository's traffic for 14 days; this keeps it from now on,
+  # in ~/data/github-traffic: `github-traffic --help`.
+
+  systemd.user.services.github-traffic = {
+    Unit = {
+      Description = "Keep GitHub traffic past the 14 days GitHub holds it";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      Environment = [ "PATH=${githubTrafficPath}" ];
+      ExecStart = "${dotfiles}/bin/github-traffic yapit-tts/yapit";
+    };
+  };
+
+  systemd.user.timers.github-traffic = {
+    Unit.Description = "Daily read of GitHub traffic";
+    Timer = {
+      OnCalendar = "daily";
+      Persistent = true;
+      RandomizedDelaySec = "1h";
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
+  # --- mx plugin update ---
+  # Claude Code updates its plugins only when an interactive session starts,
+  # and max may open none on pc for weeks while the hub reads the plugin's files.
+  # ~/.nix-profile/bin first, so claude is the wrapper in front of the real one
+  # in ~/.local/bin; git is what the marketplace update fetches with.
+
+  systemd.user.services.mx-plugin-update = {
+    Unit = {
+      Description = "Update the mx plugin in max's Claude profiles";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      TimeoutStartSec = "15m";
+      Environment = [
+        "PATH=${home}/.nix-profile/bin:${home}/.local/bin:${lib.makeBinPath (with pkgs; [ bash coreutils gnugrep gnused jq git ])}"
+        "CLAUDE_ACCOUNT_SWITCH=ignore"
+      ];
+      ExecStart = "${dotfiles}/bin/mx-plugin-update";
+    };
+  };
+
+  systemd.user.timers.mx-plugin-update = {
+    Unit.Description = "Daily mx plugin update";
+    Timer = {
+      OnCalendar = "daily";
+      Persistent = true;
+      RandomizedDelaySec = "1h";
     };
     Install.WantedBy = [ "timers.target" ];
   };
@@ -418,4 +507,32 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
+  # --- Quota spender ---
+  # Opens a usage drain on each account it watches while that account's week is
+  # behind the pace line before its reset, and tells the hypervisor, which runs on
+  # the laptop, what it may spend: `quota-spender --help`. Runs continuously, waking on a pause, the
+  # line's boundaries and its usage polls. hv needs node, which a non-interactive
+  # ssh finds only in the Nix profile; hv reads the message on stdin.
+
+  systemd.user.services.quota-spender = {
+    Unit = {
+      Description = "Open a usage drain for the weekly Claude quota that would lapse at the reset";
+      After = [ "network-online.target" "ssh-agent.service" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Environment = [
+        "PATH=${spenderPath}"
+        "PYTHONUNBUFFERED=1"
+        "SSH_AUTH_SOCK=${sshAuthSock}"
+        # Quoted whole: systemd splits an unquoted value at its spaces, and the remote PATH= in it then overrode this
+        # unit's own PATH.
+        "\"QUOTA_SPENDER_TELL=ssh -o BatchMode=yes -o ConnectTimeout=20 zephylux PATH=$HOME/.nix-profile/bin:$PATH repos/github/MaxWolf-01/agents/hypervisor/hv tell --ping\""
+      ];
+      ExecStart = "${dotfiles}/bin/quota-spender run";
+      Restart = "on-failure";
+      RestartSec = "30s";
+    };
+    Install.WantedBy = [ "default.target" ];
+  };
 }

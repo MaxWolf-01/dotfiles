@@ -1,0 +1,1457 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: full-path (Chromium, ffmpeg)
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["tyro>=1.0.14", "playwright"]
+# ///
+"""Check the properties of `scribe make` and what it makes: the transcript, the notes and the
+page. Run it directly; no framework.
+
+The properties are those of the scribe ticket in the agent repo. The executable ones are
+checked here, with a few the ticket leaves to review where a check is cheap; the rest are
+checked by review.
+
+Every check drives the command end to end, as a user would, on a fixture. The
+fixture is the first ten minutes of NASA's Houston We Have a Podcast, episode
+421, "Artemis II: Backup Crew": Leah Cheshire, Andre Douglas and Jenni Gibbons.
+It is a US government work, so public domain. tests/fixtures/scribe/ holds:
+
+- scribe.json.gz: ElevenLabs Scribe v2's response for the clip, with
+  diarization, word timestamps and audio events, fetched once, which each
+  project's recording is given as already paid for
+- embed-by-label.py: stands in for the voice fingerprint model, and tells the
+  voices apart as the response's speaker labels do
+- names.json: the names a stub answers with in place of Claude
+- analysis.json: the notes a stub answers with in place of Claude. It has a
+  quote with words dropped, an invented quote, citations to and a chapter at
+  a turn that does not exist (t99999), and turn ids in its prose and in a
+  chapter title.
+
+A project is a talk whose recording, handed over with --audio, is a tone of the
+clip's length, tagged with the project's name so that no two projects share
+one. The checks never transcribe, so its sound does not matter.
+
+Every command runs without a network (unshare -rn), with stubs for `claude`,
+the fingerprint model and `share` first on PATH, so a check that makes a request fails, and
+no check pays anything. The page checks need the Chromium check.chromium finds.
+
+Examples:
+
+    tests/scribe/page.test
+    tests/scribe/page.test --only margin neighbour --keep
+"""
+
+import datetime as dt
+import email.parser
+import functools
+import gzip
+import hashlib
+import http.server
+import base64
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import tyro
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from check import chromium, expect, finish, prop, run_properties, uv_homes  # noqa: E402
+
+UV = uv_homes()
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIBE = REPO / "bin" / "scribe"
+FIXTURE = REPO / "tests" / "fixtures" / "scribe"
+WIDTHS = (360, 700, 1080, 1440)
+URL = "https://www.nasa.gov/podcasts/houston-we-have-a-podcast/artemis-ii-backup-crew/"
+"""The fixture's own page, which every project here names as its talk."""
+MISSING_TURN = "t99999"
+"""The turn the fixture's notes cite that does not exist."""
+NOTES_MARK = "the Canadian selection runs about a year"
+"""Words of the fixture's summary. Where they are missing, the notes never arrived, and a check on them cannot tell."""
+
+PLANTED = (179.8, 181.0)
+"""Seconds of Andre's turn at 2:58, "I mean, I'll never forget.", that the planted
+copy gives to Jenni. Jenni says nothing from 84.9 s to 274.3 s, more than 90 s
+either side of it, and talks 139 s in all, so the stretch must go to Andre."""
+NEAR = (199.0, 200.5)
+"""Seconds of Andre's turn given to Jenni in another copy. Jenni speaks again at
+274.3 s, 74 s later, so the stretch must stay hers."""
+BRIEF = (179.8, 181.0)
+"""The same seconds given, in a third copy, to a voice heard nowhere else: a speaker
+who talks less than 2 minutes in all keeps what is theirs."""
+
+
+@dataclass
+class Args:
+    only: list[str] = field(default_factory=list)
+    """Run only the properties whose name holds one of these strings."""
+    keep: bool = False
+    """Keep the work directory and print where it is."""
+
+
+# --- the harness
+
+
+def main(args: Args) -> None:
+    with tempfile.TemporaryDirectory(prefix="scribe-test-", delete=not args.keep) as tmp:
+        work = Work(Path(tmp))
+        run_properties(lambda check: check(work), args.only)
+        for pw in PLAYWRIGHT:
+            pw.stop()
+        if args.keep:
+            print(f"\nkept {tmp}")
+    finish()
+
+
+# --- the fixture and the command
+
+MODEL_RUNS_STUB = r"""#!/usr/bin/env bash
+# Stands in for mx's model-runs, which owns the flags that make a call bare: logs the options
+# a call was run with and runs the command after `--`, which prints the result object.
+options=()
+while [ "$1" != -- ]; do options+=("$1"); shift; done
+shift
+echo "model-runs ${options[*]}" >> "$SCRIBE_TEST_CALLS"
+exec "$@"
+"""
+
+CLAUDE_STUB = r"""#!/usr/bin/env bash
+# Stands in for Claude: answers from the fixture by the JSON schema it is asked for,
+# and logs each call.
+schema=""
+args=("$@")
+for i in "${!args[@]}"; do
+    [ "${args[$i]}" = --json-schema ] && schema="${args[$((i + 1))]}"
+done
+echo "claude" >> "$SCRIBE_TEST_CALLS"
+case "$schema" in *'"quotes"'*) call=notes ;; *) call=names ;; esac
+cat >> "${SCRIBE_TEST_PROMPTS:-/dev/null}${SCRIBE_TEST_PROMPTS:+.$call}"
+case "$schema" in
+    *'"quotes"'*) answer="${SCRIBE_TEST_NOTES:-$SCRIBE_TEST_FIXTURE/analysis.json}" ;;
+    *'"voices"'*) answer="${SCRIBE_TEST_NAMES:-$SCRIBE_TEST_FIXTURE/names.json}" ;;
+    *) echo "stub claude: the fixture has no answer for this schema: $schema" >&2; exit 1 ;;
+esac
+printf '{"type":"result","is_error":false,"total_cost_usd":0,"structured_output":%s}\n' "$(cat "$answer")"
+"""
+
+SHARE_STUB = r"""#!/usr/bin/env bash
+# Stands in for share: puts nothing online, keeps a copy of each shared folder in
+# $SCRIBE_TEST_SHARES/<id>, where a share removed is a folder deleted. Logs every call.
+echo "share $*" >> "$SCRIBE_TEST_CALLS"
+mkdir -p "$SCRIBE_TEST_SHARES"
+case "$1" in
+    list) printf '[%s]\n' "$(ls "$SCRIBE_TEST_SHARES" | sed 's/.*/{"id":"&"}/' | paste -sd,)" ;;
+    *)
+        if [ "$2" = --replace ]; then
+            [ -d "$SCRIBE_TEST_SHARES/$3" ] || { echo "stub share: there is no share $3" >&2; exit 1; }
+            id="$3"
+        else
+            id="share$(date +%s%N)"
+        fi
+        rm -rf "${SCRIBE_TEST_SHARES:?}/$id"
+        cp -r "$1" "$SCRIBE_TEST_SHARES/$id"
+        echo "https://share.mwolf.dev/$id/" ;;
+esac
+"""
+
+
+REC_STUB = r"""#!/usr/bin/env bash
+# Stands in for rec: `rec path ID` prints the recording's folder.
+[ "$1" = path ] && [ -d "$SCRIBE_TEST_RECORDINGS/$2" ] || { echo "stub rec: no recording $2" >&2; exit 1; }
+echo "$SCRIBE_TEST_RECORDINGS/$2"
+"""
+
+
+class Work:
+    """A work directory with the stubs, the recording, and conversation folders made from the fixture."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.stubs = root / "stubs"
+        self.stubs.mkdir()
+        for name, text in (("claude", CLAUDE_STUB), ("model-runs", MODEL_RUNS_STUB), ("share", SHARE_STUB), ("rec", REC_STUB)):
+            (self.stubs / name).write_text(text)
+            (self.stubs / name).chmod(0o755)
+        self.calls = root / "calls.log"
+        self.calls.touch()
+        self.response = json.loads(gzip.decompress((FIXTURE / "scribe.json.gz").read_bytes()))
+        self.recording = root / "Artemis II backup crew.flac"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"sine=frequency=220:duration={self.response['audio_duration_secs']}",
+             "-ac", "1", "-ar", "16000", "-c:a", "flac", str(self.recording)],
+            check=True,
+        )
+        os.utime(self.recording, ns=(1_778_000_000_000_000_000, 1_778_000_000_000_000_000))
+        self.recordings = root / "recordings"
+        self.recordings.mkdir()
+        self.warmed = False
+
+    def env(self, **extra: str) -> dict[str, str]:
+        return {
+            **os.environ,
+            "PATH": f"{self.stubs}:{os.environ['PATH']}",
+            **UV,
+            "XDG_DATA_HOME": str(self.root / "data"),
+            "XDG_STATE_HOME": str(self.root / "state"),
+            "SCRIBE_EMBED": str(FIXTURE / "embed-by-label.py"),
+            "ELEVENLABS_API_KEY": "fixture-no-key",
+            "UV_OFFLINE": "1",
+            "SCRIBE_TEST_CALLS": str(self.calls),
+            "SCRIBE_TEST_FIXTURE": str(FIXTURE),
+            "SCRIBE_TEST_SHARES": str(self.root / "shares"),
+            "SCRIBE_TEST_RECORDINGS": str(self.recordings),
+            **extra,
+        }
+
+    def folder(self, name: str, response: dict | None = None, paid: bool = True) -> Path:
+        """A project of a talk with a recording of its own, whose transcription is the response, kept as paid
+        for unless paid is off; the fingerprint stub hears the voices the response's labels say."""
+        out = self.root / name
+        shutil.rmtree(out, ignore_errors=True)
+        out.mkdir()
+        response = response or self.response
+        recording = self.recordings / f"{name}.flac"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(self.recording), "-c", "copy", "-metadata", f"title={name}", str(recording)], check=True)
+        os.utime(recording, ns=(1_778_000_000_000_000_000, 1_778_000_000_000_000_000))  # the date the folder is given
+        digest = sha(recording)
+        if paid:
+            store = self.root / "data" / "scribe" / "transcriptions"
+            store.mkdir(parents=True, exist_ok=True)
+            (store / f"{digest}-0.000-1.json").write_text(json.dumps({
+                "files": [{"sha256": digest, "seconds": response["audio_duration_secs"]}], "start": 0.0, "end": response["audio_duration_secs"],
+                "at": "2026-05-05T12:00:00+00:00", "request": {"headers": {}, "keyterms": []}, "response": response}))
+        heard = [[x["start"], x["end"], x["speaker_id"]] for x in response["words"] if x["type"] == "word"]
+        (self.root / f"{name}-voices.json").write_text(json.dumps(heard))
+        (out / "project.toml").write_text(f'url = "{URL}"\n')
+        return out
+
+    def recorded(self, name: str) -> Path:
+        """A project of folder()'s recording made with rec, as max's own conversations are, rather than a talk."""
+        out = self.folder(name)
+        folder = self.recordings / name
+        folder.mkdir()
+        shutil.move(self.recordings / f"{name}.flac", folder / "0001.flac")
+        start, seconds = "2026-05-05T19:04:12.000+02:00", self.response["audio_duration_secs"]
+        (folder / "recording.json").write_text(json.dumps({
+            "id": name, "machine": "test", "microphone": None, "start": start,
+            "end": (dt.datetime.fromisoformat(start) + dt.timedelta(seconds=seconds)).isoformat(timespec="milliseconds"),
+            "files": [{"file": "0001.flac", "start": start, "seconds": seconds}]}))
+        (out / "project.toml").write_text(f'recordings = ["{name}"]\n')
+        self.scribe("make", str(out), env={"SCRIBE_TEST_VOICES": str(self.root / f"{name}-voices.json")})
+        return out
+
+    def scribe(self, *args: str, env: dict[str, str] | None = None, offline: bool = True) -> subprocess.CompletedProcess:
+        """`scribe`, with no network unless offline is off. Fails the check unless it exits 0."""
+        if not self.warmed:
+            # uv resolves the script's dependencies once, with the network; every run after is offline
+            subprocess.run([str(SCRIBE), "--help"], capture_output=True, timeout=600)
+            self.warmed = True
+        r = subprocess.run(
+            [*(["unshare", "-rn"] if offline else []), str(SCRIBE), *args],
+            env=self.env(**(env or {})), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600,
+        )
+        expect(r.returncode == 0, f"scribe {' '.join(args)} exited {r.returncode}: {(r.stderr or r.stdout)[-1500:]}")
+        return r
+
+    def make(self, out: Path, *args: str, env: dict[str, str] | None = None, offline: bool = True) -> subprocess.CompletedProcess:
+        """`scribe make` on a project of folder(), with its recording."""
+        return self.scribe("make", str(out), "--audio", str(self.recordings / f"{out.name}.flac"), *args,
+                           env={"SCRIBE_TEST_VOICES": str(self.root / f"{out.name}-voices.json"), **(env or {})}, offline=offline)
+
+    def run(self, out: Path) -> Path:
+        self.make(out)
+        return out
+
+    def forget_people(self) -> None:
+        """Forgets everyone a check kept by voice: every voice is compared with everyone known, so they
+        would be recognised in the checks after it."""
+        shutil.rmtree(self.root / "data" / "scribe" / "people", ignore_errors=True)
+
+    def calls_since(self, mark: int) -> list[str]:
+        return self.calls.read_text().splitlines()[mark:]
+
+    def mark(self) -> int:
+        return len(self.calls.read_text().splitlines())
+
+    @functools.cached_property
+    def base(self) -> Path:
+        """The fixture folder after one `run`, for the checks that only read it."""
+        return self.run(self.folder("base"))
+
+
+def read(path: Path) -> str:
+    expect(path.exists(), f"{path.name} was not written")
+    return path.read_text()
+
+
+def read_transcript(folder: Path) -> str:
+    """The folder's transcript, which is named after the folder."""
+    return read(folder / f"{folder.name}.md")
+
+
+def transcript_turns(md: str) -> list[str]:
+    """The turn lines of transcript.md's transcript, each '[m:ss] **Speaker:** text'."""
+    return [line for line in md.splitlines() if re.match(r"\[\d+:\d{2}(:\d{2})?\] \*\*[^*]+:\*\* ", line)]
+
+
+def transcript_part(md: str) -> str:
+    """The transcript below its frontmatter, title and links: the part notes written again leave alone."""
+    return md.split("(report.html)\n", 1)[1]
+
+
+def text_between(response: dict, start: float, end: float) -> str:
+    """The words the response has from start to end seconds, spaced as spoken."""
+    out = ""
+    for w in response["words"]:
+        if w["type"] == "spacing":
+            if out and start <= w["start"] <= end:
+                out += " "
+        elif start <= w["start"] <= end:
+            out += w["text"]
+    return out.strip()
+
+
+def relabelled(response: dict, span: tuple[float, float], to: str) -> dict:
+    """A copy of the response with the words in span given to another voice; they must be Andre's."""
+    copy = json.loads(json.dumps(response))
+    for x in copy["words"]:
+        if span[0] <= x["start"] <= span[1] and x["type"] != "spacing":
+            expect(x["speaker_id"] == "speaker_1", f"the fixture changed: {x} is not Andre's")
+            x["speaker_id"] = to
+    return copy
+
+
+def sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+# --- the page, in headless chromium
+
+PLAYWRIGHT = []
+
+
+@functools.cache
+def browser():
+    from playwright.sync_api import sync_playwright
+
+    if not PLAYWRIGHT:  # once, though a Skip leaves browser() uncached for the next page check to raise again
+        PLAYWRIGHT.append(sync_playwright().start())
+    return chromium(PLAYWRIGHT[0], args=["--autoplay-policy=no-user-gesture-required"])
+
+
+def open_page(path: Path, width: int = 1440, theme: str = ""):
+    """The page at this width, in this theme where one is named, once loaded, and the script errors it raised."""
+    expect(path.exists(), f"{path.name} was not written")
+    page = browser().new_page(viewport={"width": width, "height": 900})
+    errors: list[str] = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(path.as_uri() + (f"?theme={theme}" if theme else ""), wait_until="domcontentloaded")
+    page.wait_for_timeout(1500)
+    return page, errors
+
+
+def on_page(path: Path, script: str, width: int = 1440, theme: str = ""):
+    page, errors = open_page(path, width, theme)
+    try:
+        expect(not errors, f"{path} raised script errors: {errors}")
+        return page.evaluate(script)
+    finally:
+        page.close()
+
+
+VISIBLE_PLAYER = """() => [...document.querySelectorAll("audio, button, input")].filter((el) => {
+  const r = el.getBoundingClientRect(), s = getComputedStyle(el)
+  const named = (el.getAttribute("aria-label") || "") + " " + (el.title || "")
+  return r.width > 0 && r.height > 0 && s.visibility !== "hidden"
+    && (el.tagName === "AUDIO" || /play|pause|back \\d|forward \\d|seek|position|speed/i.test(named))
+}).map((el) => el.outerHTML.slice(0, 100))"""
+
+EDGES = """() => {
+  const left = (el) => { const r = el.getBoundingClientRect(), s = getComputedStyle(el); return r.left + parseFloat(s.paddingLeft) + parseFloat(s.borderLeftWidth) }
+  const name = (el) => el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (el.className ? "." + String(el.className).split(" ")[0] : "")
+  const columns = (s) => getComputedStyle(document.querySelector(s)).gridTemplateColumns.split(" ").length
+  // what starts at the side margin: the top, the notes pane and the player, and the transcript where it is the one pane shown
+  const one = getComputedStyle(document.querySelector(".panes")).gridTemplateColumns.split(" ").length === 1
+  const at = [".top", "#notes", ".dock .player", ...(one ? ["#transcript", ".chhead", ".turn"] : [])]
+  const shown = [...document.querySelectorAll(at.join(", "))].filter((el) => el.offsetParent !== null)
+  return { scroll: document.documentElement.scrollWidth, width: innerWidth, edges: shown.map((el) => [name(el), Math.round(left(el) * 10) / 10]) }
+}"""
+
+
+def alone(page: Path, where: Path) -> Path:
+    """A copy of the page in a folder of its own, with nothing beside it."""
+    where.mkdir()
+    return Path(shutil.copy(page, where / page.name))
+
+
+class FakeElevenLabs(http.server.ThreadingHTTPServer):
+    """Answers a transcription request with the fixture's response and ElevenLabs' cost headers,
+    and keeps each request's key, form fields and file."""
+
+    def __init__(self, response: dict):
+        self.response, self.requests = response, []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(handler) -> None:
+                body = handler.rfile.read(int(handler.headers["Content-Length"]))
+                message = email.parser.BytesParser().parsebytes(
+                    f"Content-Type: {handler.headers['Content-Type']}\r\n\r\n".encode() + body)
+                fields: dict[str, list[str]] = {}
+                files = {}
+                for part in message.get_payload():
+                    name = part.get_param("name", header="content-disposition")
+                    if part.get_filename():
+                        files[name] = part.get_payload(decode=True)
+                    else:
+                        fields.setdefault(name, []).append(part.get_payload(decode=True).decode())
+                self.requests.append({"key": handler.headers.get("xi-api-key"), "fields": fields, "files": files})
+                out = json.dumps(self.response).encode()
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("character-cost", "667")
+                handler.send_header("fiat-cost-before-overages", "0.0667")
+                handler.send_header("Content-Length", str(len(out)))
+                handler.end_headers()
+                handler.wfile.write(out)
+
+            def log_message(handler, *args) -> None:
+                pass
+
+        super().__init__(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server_address[1]}/v1/speech-to-text"
+
+
+class FakeAccount(http.server.ThreadingHTTPServer):
+    """Answers the account queries of `scribe usage`: a Starter plan with 1,000 of 30,000 credits
+    used, which resets in ten days, and three Scribe v2 requests. Keeps each usage query's body."""
+
+    def __init__(self):
+        self.reset = int(time.time()) + 10 * 86400
+        self.queries: list[dict] = []
+        plan = {"tier": "starter", "status": "active", "character_count": 1000, "character_limit": 30000,
+                "max_credit_limit_extension": 0, "next_character_count_reset_unix": self.reset, "currency": "usd",
+                "billing_period": "annual_period", "character_refresh_period": "monthly_period",
+                "next_invoice": {"amount_due_cents": 7200, "next_payment_attempt_unix": self.reset + 200 * 86400}}
+        used = {"columns": ["model", "timestamp", "total_usage", "total_minutes", "total_cost", "usage_count", "model_name"],
+                "rows": [["scribe_v2", "2026-10-01T00:00:00Z", 900, 45.0, 0.18, 2, "Scribe v2"],
+                         ["scribe_v2", "2026-10-10T00:00:00Z", 100, 5.5, 0.02, 1, "Scribe v2"]]}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def answer(handler, body: dict | None) -> None:
+                out = json.dumps(body).encode()
+                handler.send_response(200 if body else 404)
+                handler.send_header("Content-Length", str(len(out)))
+                handler.end_headers()
+                handler.wfile.write(out)
+
+            def do_GET(handler) -> None:
+                handler.answer(plan if handler.path == "/v1/user/subscription" else None)
+
+            def do_POST(handler) -> None:
+                self.queries.append(json.loads(handler.rfile.read(int(handler.headers["Content-Length"]))))
+                handler.answer(used if handler.path == "/v1/workspace/analytics/query/usage-by-product-over-time" else None)
+
+            def log_message(handler, *args) -> None:
+                pass
+
+        super().__init__(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server_address[1]}/v1/speech-to-text"
+
+
+# --- the properties
+
+
+@prop("the first make sends one complete transcription request, names not among its keyterms, and a second sends none")
+def one_transcription_request(w: Work) -> None:
+    server = FakeElevenLabs(w.response)
+    out = w.folder("one-request", paid=False)
+    (out / "project.toml").write_text(f'url = "{URL}"\npeople = ["Leah", "Andre", "Jenni"]\nkeyterms = ["Artemis", "Gateway"]\n')
+    env = {"SCRIBE_API_URL": server.url}
+    r = w.make(out, env=env, offline=False)
+    w.make(out, env=env, offline=False)
+    server.shutdown()
+    expect(len(server.requests) == 1, f"{len(server.requests)} transcription requests, not one")
+    got = server.requests[0]
+    want = {"model_id": ["scribe_v3"], "diarize": ["true"], "timestamps_granularity": ["word"],
+            "tag_audio_events": ["true"], "keyterms": ["Artemis", "Gateway"]}
+    expect(got["fields"] == want, f"the request's fields were {got['fields']}, not {want}")
+    expect(got["key"] == "fixture-no-key", f"the request carried the key {got['key']!r}")
+    expect(got["files"].get("file", b"")[:4] == b"fLaC", "the request carried no FLAC file")
+    expect("paid:   $0.07 to ElevenLabs, 667 credits" in r.stderr, f"the run did not report ElevenLabs' charge: {r.stderr[-400:]}")
+
+
+@prop("a quote is always a verbatim substring of the one turn it cites, after make and after the notes are made again")
+def quotes_are_verbatim(w: Work) -> None:
+    out = w.run(w.folder("quotes"))
+    turns = {t["id"]: t["text"] for t in json.loads(read(out / "conversation.json"))["turns"]}
+
+    def quotes_hold(label: str) -> list[dict]:
+        quotes = json.loads(read(out / "analysis.json"))["quotes"]
+        for q in quotes:
+            expect(q["turn"] in turns, f"{label}: a quote cites {q['turn']}, which is not a turn: {q['text']!r}")
+            expect(q["text"] in turns[q["turn"]], f"{label}: {q['text']!r} is not in {q['turn']}: {turns[q['turn']]!r}")
+        md = read_transcript(out)
+        spoken = "\n".join(transcript_turns(md))
+        for block in re.findall(r"(?m)^> (.+)$\n>$", md):
+            expect(block in spoken, f"{label}: transcript.md quotes {block!r}, which no turn in its transcript holds")
+        return quotes
+
+    # The fixture's six quotes: four verbatim, one with words dropped from the middle, which is
+    # repaired to the turn's own words, and one invented and one citing a missing turn, dropped.
+    quotes = {q["turn"]: q["text"] for q in quotes_hold("run")}
+    expect(sorted(quotes) == sorted(["t259", "t686", "t813", "t587", "t1581"]), f"after run the quotes cite {sorted(quotes)}")
+    repaired = "It was during COVID, and then the cool thing about this, everything about this, is that Reid Wiseman called me."
+    expect(quotes["t587"] == repaired, f"the quote with words dropped became {quotes['t587']!r}, not the turn's own {repaired!r}")
+
+    notes = json.loads((FIXTURE / "analysis.json").read_text())
+    notes["title"] = "Written again"
+    notes["quotes"].append({"turn": "t970", "text": "we have fewer selections and we select fewer astronauts", "note": "Near, not verbatim."})
+    again = w.root / "regen-notes.json"
+    again.write_text(json.dumps(notes))
+    before = read_transcript(out)
+    w.make(out, "--again", "notes", env={"SCRIBE_TEST_NOTES": str(again)})
+    after = read_transcript(out)
+    expect("# Written again" in after, "regen left the notes as they were")
+    expect(transcript_part(after) == transcript_part(before), "regen changed the transcript itself")
+    quotes = {q["turn"]: q["text"] for q in quotes_hold("regen")}
+    expect(quotes.get("t970") == "we have fewer selections, and we select fewer astronauts.",
+           f"regen's near quote became {quotes.get('t970')!r}")
+
+
+@prop("a citation to a missing turn does not reach transcript.md")
+def missing_citation_not_in_markdown(w: Work) -> None:
+    md = read(w.base / "analysis.md") + read_transcript(w.base)
+    expect(NOTES_MARK in md, "the folder holds no notes, so this check cannot tell")
+    expect(MISSING_TURN not in md, f"the markdown mentions {MISSING_TURN}")
+    expect("An ending nobody said" not in md, "the chapter that starts at a missing turn reached transcript.md")
+
+
+@prop("a citation to a missing turn does not reach report.html")
+def missing_citation_not_on_page(w: Work) -> None:
+    page = read(w.base / "report.html")
+    expect(NOTES_MARK in page, "report.html holds no notes, so this check cannot tell")
+    expect(MISSING_TURN not in page, f"report.html carries {MISSING_TURN}")
+
+
+@prop("the statistics are counted from the transcript: Jenni's words, counted here from the response")
+def statistics_from_transcript(w: Work) -> None:
+    words = sum(1 for x in w.response["words"] if x["type"] == "word" and x["speaker_id"] == "speaker_2")
+    md = read(w.base / "analysis.md")
+    header = next(line for line in md.splitlines() if line.startswith("| |"))
+    row = next(line for line in md.splitlines() if line.startswith("| Words |"))
+    cells = dict(zip([c.strip() for c in header.split("|")[2:-1]], [c.strip() for c in row.split("|")[2:-1]]))
+    expect(cells.get("Jenni") == f"{words:,}", f"Jenni's words are {cells.get('Jenni')} in transcript.md, {words:,} in the response")
+    tables = [line for line in md.splitlines() if line.startswith("| |")]
+    expect(len(tables) == 1, f"analysis.md has {len(tables)} tables of the speakers, not the one per-person table")
+
+
+@prop("the page made again from the folder is the same, without a network, and changes none of its data")
+def render_rebuilds_offline(w: Work) -> None:
+    out = w.run(w.folder("page-again"))
+    before = read_transcript(out), read(out / "analysis.md")
+    rebuilt = {"report.html", "scribe.log"}
+    data = lambda: {str(f.relative_to(out)): sha(f) for f in out.rglob("*") if f.is_file() and f.name not in rebuilt}  # noqa: E731
+    kept = data()
+    mark = w.mark()
+    w.scribe("make", str(out), "--again", "page")
+    expect((read_transcript(out), read(out / "analysis.md")) == before, "the page made again wrote a different transcript or analysis.md from the same folder")
+    after = data()
+    changed = sorted(k for k in kept.keys() | after.keys() if kept.get(k) != after.get(k))
+    expect(not changed, f"making the page again changed {changed}")
+    expect(not w.calls_since(mark), f"making the page again called {w.calls_since(mark)}")
+
+
+@prop("a second make pays for nothing and makes nothing, and another project of the same recording pays for nothing")
+def rerun_never_pays(w: Work) -> None:
+    out = w.run(w.folder("rerun"))
+    files = lambda folder: {str(f.relative_to(folder)): f.stat().st_mtime_ns for f in folder.rglob("*") if f.is_file() and f.name != "scribe.log"}  # noqa: E731
+    made = files(out)
+    mark = w.mark()
+    r = w.make(out)
+    expect(not w.calls_since(mark), f"the second make called {w.calls_since(mark)}")
+    expect(files(out) == made, f"the second make wrote {sorted(k for k in made if files(out).get(k) != made[k])}")
+    expect("nothing to make" in r.stderr, f"the second make did not say it had nothing to make: {r.stderr[-300:]}")
+    expect(not (out / "cache" / "audio.flac").exists(), "the project's audio was left in cache/")
+
+    elsewhere = w.root / "rerun-elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "project.toml").write_text((out / "project.toml").read_text())
+    w.scribe("make", str(elsewhere), "--audio", str(w.recordings / "rerun.flac"), env={"SCRIBE_TEST_VOICES": str(w.root / "rerun-voices.json")})
+    expect(transcript_part(read_transcript(elsewhere)) == transcript_part(read_transcript(out)), "another project of the same recording made another transcript")
+
+
+@prop("with no audio beside it, the page loads and shows no player")
+def no_audio_no_player(w: Work) -> None:
+    page = w.base / "report.html"
+    shown = on_page(page, VISIBLE_PLAYER)
+    expect(shown, "the page shows no player even with audio.opus beside it, so this check cannot tell")
+    shown = on_page(alone(page, w.root / "no-audio-alone"), VISIBLE_PLAYER)
+    expect(not shown, f"alone, the page still shows {shown}")
+
+
+@prop("the shared page plays the audio shared beside it, and without it shows no player")
+def shared_page_plays_audio(w: Work) -> None:
+    out = w.run(w.folder("shared"))
+    url = w.scribe("share", str(out)).stdout.strip()
+    shared = w.root / "shares" / url.rstrip("/").rsplit("/", 1)[-1]
+    expect(sorted(os.listdir(shared)) == ["audio.opus", "index.html"], f"share was handed {sorted(os.listdir(shared))}")
+    expect((shared / "audio.opus").read_bytes() == (out / "audio.opus").read_bytes(), "the shared audio is not the folder's")
+    shown = on_page(shared / "index.html", VISIBLE_PLAYER)
+    expect(shown, "the shared page shows no player with its audio beside it")
+    opening(on_page(shared / "index.html", OPENING), "the shared page")
+    (shared / "audio.opus").unlink()
+    shown = on_page(shared / "index.html", VISIBLE_PLAYER)
+    expect(not shown, f"without its audio, the shared page still shows {shown}")
+
+
+@prop("a share with a password asks share to encrypt it, and the page plays its audio under a name only it holds")
+def password_share_hides_audio(w: Work) -> None:
+    out = w.run(w.folder("password-share"))
+    mark = w.mark()
+    url = w.scribe("share", str(out), "--password").stdout.strip()
+    puts = [c for c in w.calls_since(mark) if not c.startswith("share list")]
+    expect(len(puts) == 1 and puts[0].endswith(" --password"), f"share was called as {puts}")
+    shared = w.root / "shares" / url.rstrip("/").rsplit("/", 1)[-1]
+    names = sorted(os.listdir(shared))
+    audio = [n for n in names if re.fullmatch(r"audio-[0-9a-f]{32}\.opus", n)]
+    expect(len(names) == 2 and len(audio) == 1 and "index.html" in names, f"share was handed {names}")
+    expect((shared / audio[0]).read_bytes() == (out / "audio.opus").read_bytes(), "the shared audio is not the folder's")
+    shown = on_page(shared / "index.html", VISIBLE_PLAYER)
+    expect(shown, f"the shared page shows no player with its audio beside it as {audio[0]}")
+
+
+@prop("a second share keeps the link, and a share removed since gets a new one")
+def second_share_keeps_link(w: Work) -> None:
+    out = w.run(w.folder("second-share"))
+    # what the SFTPGo drop left in a folder shared before share existed
+    (out / "cache" / "share.json").write_text(json.dumps({"audio": {"id": "aBcD1234", "url": "https://drop/x"}}))
+    mark = w.mark()
+    first = w.scribe("share", str(out)).stdout.strip()
+    again = w.scribe("share", str(out)).stdout.strip()
+    expect(first == again, f"the second share moved the report from {first} to {again}")
+    puts = [c for c in w.calls_since(mark) if not c.startswith("share list")]
+    sid = first.rstrip("/").rsplit("/", 1)[-1]
+    expect(len(puts) == 2 and "--replace" not in puts[0] and puts[1].endswith(f"--replace {sid}"), f"share was called as {puts}")
+    shutil.rmtree(w.root / "shares" / sid)
+    third = w.scribe("share", str(out)).stdout.strip()
+    expect(third != first, "a share removed since was replaced rather than made anew")
+
+
+@prop("every part of the page keeps one side margin and nothing scrolls sideways, 360 px up, by day and by night")
+def one_side_margin(w: Work) -> None:
+    for page in (w.base / "report.html", alone(w.base / "report.html", w.root / "margin-alone")):
+        for width, theme in ((x, t) for x in WIDTHS for t in ("day", "night")):
+            got = on_page(page, EDGES, width, theme)
+            edges = got["edges"]
+            where = f"at {width} px by {theme}, {'alone' if page.parent.name == 'margin-alone' else 'with its audio'}"
+            expect(len(edges) >= 2, f"{where} found only {edges} of the top, the panes and the player")
+            xs = [x for _, x in edges]
+            expect(max(xs) - min(xs) <= 1, f"{where} the sections start at different x: {edges}")
+            expect(got["scroll"] <= got["width"], f"{where} the page is {got['scroll']} px wide, and scrolls sideways")
+
+
+SHOW_ALL = """() => {
+  if (document.querySelector("#everyone")?.getAttribute("aria-label").startsWith("open")) document.querySelector("#everyone").click()
+  let text = document.querySelector(".top").innerText
+  for (const b of document.querySelectorAll("[data-tab]")) {
+    b.click()
+    while (document.querySelector("#morequotes")?.checkVisibility()) document.querySelector("#morequotes").click()
+    text += "\\n" + document.getElementById("n-" + b.dataset.tab).innerText
+  }
+  return text + "\\n" + document.querySelector("#transcript").innerText
+}"""
+"""Shows every tab of the notes, every sketch and every quote, and returns the text of the page."""
+
+OPENING = """() => {
+  const box = (s) => { const el = document.querySelector(s); if (!el || el.offsetParent === null) return null; const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top + scrollY } }
+  const notes = Object.fromEntries([...document.querySelectorAll("[data-tab]")].map((b) => [b.dataset.tab, !document.getElementById("n-" + b.dataset.tab).hidden]))
+  // a chart is an svg that is no icon
+  const charts = [...document.querySelectorAll("svg")].filter((x) => !x.closest("button, a, .i")).map((x) => x.closest("[role=slider]")?.getAttribute("aria-label") || x.parentElement.outerHTML.slice(0, 80))
+  const opened = { chapters: box("#chapters"), transcript: box("#transcript"), notes, charts }
+  return { ...opened, text: (SHOW_ALL)() }
+}""".replace("SHOW_ALL", SHOW_ALL)
+"""Where the page opens: the chapters and the transcript, the notes' tabs in their order and which one shows, the charts; then the text with everything shown."""
+
+
+def opening(got: dict, where: str) -> None:
+    expect(got["chapters"] and got["transcript"], f"{where} shows no chapters or no transcript: {got['chapters']}, {got['transcript']}")
+    expect(got["chapters"]["right"] <= got["transcript"]["left"], f"{where} does not put the chapters beside the transcript: {got['chapters']}, {got['transcript']}")
+    want = [("overview", True), ("mentions", False), ("quotes", False), ("threads", False), ("numbers", False)]
+    expect(list(got["notes"].items()) == want, f"{where} opens the notes' tabs as {got['notes']}, not {want}")
+    expect(got["charts"] == ["position"], f"{where} draws {got['charts']}, not the seek bar alone")
+    for gone in ("Who hands the floor", "adding up", "handovers", "Handovers"):
+        expect(gone not in got["text"], f"{where} still says {gone!r}")
+
+
+@prop("the page opens on the transcript, the notes beside it on their overview with the chapters, then mentions, quotes, threads and numbers, and no chart but the seek bar")
+def opens_on_transcript(w: Work) -> None:
+    opening(on_page(w.base / "report.html", OPENING), "the page")
+
+
+def planted(w: Work, name: str, meta: dict | None = None, notes=None) -> Path:
+    """A copy of the base folder with these fields set in its meta and its notes changed by notes, rendered again."""
+    out = w.root / f"planted-{name}"
+    shutil.copytree(w.base, out)
+    conv = json.loads((out / "conversation.json").read_text())
+    conv["meta"].update(meta or {})
+    (out / "conversation.json").write_text(json.dumps(conv))
+    if (meta or {}).get("url"):  # the project's url is the one make keeps
+        (out / "project.toml").write_text(f'url = "{meta["url"]}"\n')
+    if notes:
+        an = json.loads((out / "analysis.json").read_text())
+        notes(an, conv)
+        (out / "analysis.json").write_text(json.dumps(an))
+    w.scribe("make", str(out))
+    return out
+
+
+HEADER = """() => ({ meta: document.querySelector("#meta").innerText, link: document.querySelector("#meta a")?.href,
+  facts: [...document.querySelector("#meta").children].map((x) => [x.firstElementChild?.matches(".i") && x.firstElementChild.querySelector("svg") !== null, x.innerText.trim()]),
+  top: Boolean(document.querySelector(".top #title") && document.querySelector(".top #meta")),
+  tabs: [...document.querySelectorAll("[data-tab]")].map((b) => b.innerText) })"""
+
+
+@prop("the facts of the recording stand under the title, each after its icon, the source a link by its site's name and the notes' model by its full name, and no tab carries a count")
+def source_at_the_top(w: Work) -> None:
+    url = "https://www.youtube.com/watch?v=fixture"
+    for model_id, model in (("claude-opus-5-5", "Claude Opus 5.5"), ("claude-haiku-4-5-20251001, claude-opus-5-5", "Claude Haiku 4.5, Claude Opus 5.5"), ("", "Claude Opus")):
+        def plant(an: dict, conv: dict) -> None:
+            an["generated"] = {**an["generated"], "model": "opus", "model_id": model_id}
+        got = on_page(planted(w, f"sourced-{len(model_id)}", {"url": url}, plant) / "report.html", HEADER)
+        expect(got["top"], "the title and the facts are not in the bar at the top")
+        expect(got["link"] == url, f"the facts link {got['link']}, not the source {url}")
+        want = ["2026-05-05", "10:00", "2,026 words", "youtube.com", "ElevenLabs Scribe v2", model]
+        expect([text for _, text in got["facts"]] == want, f"the facts read {got['facts']}, not {want}")
+        expect(all(has_icon for has_icon, _ in got["facts"]), f"a fact has no icon before it: {got['facts']}")
+    counted = [p for p in got["tabs"] if re.search(r"\d", p)]
+    expect(not counted, f"the notes' tabs carry counts: {counted}")
+
+
+SLIDE = 12.0
+"""When the slide time_of_day plants was shown, in seconds into the recording."""
+PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+"""A PNG of one pixel, which the page shows as a slide."""
+
+
+@prop("a conversation recorded on a clock shows the time of day beside each turn, in each citation and in the player; a click on the facts' time or the player's clock switches them all to the time into the recording, remembered; one without stays m:ss and has no switch")
+def time_of_day(w: Work) -> None:
+    conv = json.loads(read(w.base / "conversation.json"))
+    conv["stretches"] = [{"at": 0.0, "seconds": 300.0, "clock": "2026-12-19T19:04:12.000+01:00", "recording": "a"},
+                         {"at": 300.0, "seconds": conv["meta"]["duration"] - 300, "clock": "2026-12-19T23:59:00.000+01:00", "recording": "b"}]
+    clocked = w.root / "clocked.json"
+    clocked.write_text(json.dumps(conv))
+    shown = """() => ({ turns: Object.fromEntries([...document.querySelectorAll(".turn")].map((t) => [t.id, t.querySelector(".ts").innerText])),
+      cites: [...document.querySelectorAll("a.tm")].map((a) => [a.dataset.t, a.innerText]), player: document.querySelector("#tcur")?.innerText,
+      switches: [...document.querySelectorAll("[data-times]")].map((e) => [e.id || e.className, Boolean(e.dataset.tip)]),
+      slide: document.querySelector("img.fig")?.alt,
+      facts: document.querySelector("#meta").innerText })"""
+
+    def clock(s: float) -> str:
+        at = 0 if s < 300 else 300
+        t = (19 * 3600 + 4 * 60 + 12 if at == 0 else 23 * 3600 + 59 * 60) + int(s - at)
+        return f"{t // 3600 % 24:02}:{t % 3600 // 60:02}:{t % 60:02}"
+
+    def into(s: float) -> str:
+        return f"{int(s) // 60}:{int(s) % 60:02}"
+
+    starts = {t["id"]: t["s"] for t in conv["turns"]}
+
+    def times(got: dict, name: str, want) -> None:
+        wrong = [(tid, text, want(starts[tid])) for tid, text in got["turns"].items() if text != want(starts[tid])]
+        expect(not wrong, f"{name}: (turn, shown, said at) {wrong[:5]}")
+        expect(got["cites"] and all(text == want(starts[tid]) for tid, text in got["cites"]), f"{name}: the citations read {got['cites'][:5]}")
+        expect(got["player"] == want(0), f"{name}: the player shows {got['player']}, not {want(0)}")
+        expect(got["slide"] == f"shown at {want(SLIDE)}", f"{name}: the slide's text reads {got['slide']!r}, not shown at {want(SLIDE)}")
+
+    (w.root / "slide.png").write_bytes(base64.b64decode(PIXEL))
+    figures = w.root / "figures.json"
+    figures.write_text(json.dumps([{"s": SLIDE, "file": "slide.png"}]))
+    pages = {}
+    for name, source in (("clocked", clocked), ("plain", w.base / "conversation.json")):
+        pages[name] = w.root / f"{name}.html"
+        shutil.copy(w.base / "audio.opus", w.root / f"{name}.opus")
+        pages[name].write_text(w.scribe("page", str(source), "--as", "html", "--notes", str(w.base / "analysis.json"), "--audio", f"{name}.opus",
+                                           "--figures", str(figures)).stdout)
+
+    got = on_page(pages["plain"], shown)
+    times(got, "plain", into)
+    expect(got["switches"] == [], f"plain: a page on no clock has switches {got['switches']}")
+
+    page, errors = open_page(pages["clocked"])
+    try:
+        got = page.evaluate(shown)
+        times(got, "clocked", clock)
+        expect(sorted(got["switches"]) == [["tcur", True], ["times", True], ["ttot", True]], f"clocked: the switches are {got['switches']}")
+        expect("19:04–00:04" in got["facts"], f"clocked: the facts read {got['facts']!r}, with no span of the clock")
+        page.click("button.times")
+        got = page.evaluate(shown)
+        times(got, "switched at the facts", into)
+        expect("10:00" in got["facts"], f"switched: the facts read {got['facts']!r}, not the length")
+        page.reload()
+        page.wait_for_timeout(1500)
+        times(page.evaluate(shown), "switched, then reloaded", into)
+        page.click("#tcur")
+        times(page.evaluate(shown), "switched back at the player", clock)
+        page.focus("#tcur")
+        page.keyboard.press(" ")
+        times(page.evaluate(shown), "switched by Space on the player's clock", into)
+        expect(page.evaluate("document.querySelector('audio').paused"), "Space on the player's clock played the audio")
+    finally:
+        page.close()
+    expect(not errors, f"clocked: the page raised {errors}")
+    expect(any(clock(x).startswith("00:") for x in starts.values()), "no turn of the check is past midnight")
+
+
+@prop("no middle dot in the page, analysis.md, the transcript or the link preview")
+def no_middle_dots(w: Work) -> None:
+    out = planted(w, "dots", {"url": "https://www.youtube.com/watch?v=fixture"})
+    text = on_page(out / "report.html", SHOW_ALL)
+    expect(NOTES_MARK in text, "the page shows no notes, so this check cannot tell")
+    preview = re.search(r'name="description" content="([^"]*)"', read(out / "report.html"))[1]
+    for where, said in (("the page", text), ("the link preview", preview), ("analysis.md", read(out / "analysis.md")), ("the transcript", read_transcript(out))):
+        expect("\u00b7" not in said, f"{where} has a middle dot: {said[max(0, said.find(chr(0xb7)) - 60) : said.find(chr(0xb7)) + 20]!r}")
+
+
+MENTIONS = """() => (document.querySelector("[data-tab=mentions]").click(), { names: [...document.querySelectorAll("#n-mentions .m .mname")].map((x) => x.textContent),
+  looks: [...document.querySelectorAll("#n-mentions .m .mname")].map((x) => { const s = getComputedStyle(x); return [x.dataset.tip, s.color, s.fontStyle, s.fontFamily] }),
+  speakers: [...document.querySelectorAll("#cast .dot")].map((x) => getComputedStyle(x).backgroundColor),
+  text: document.querySelector("#n-mentions").innerText })"""
+
+
+@prop("mentions are one list, the most discussed first by the transcript's count, each name's look saying its kind and none a speaker's colour")
+def mentions_one_list(w: Work) -> None:
+    # Artemis is said in 8 of the fixture's turns, more than any mention of its notes; Zeppelin in none, and its note cites one.
+    def plant(an: dict, conv: dict) -> None:
+        an["mentions"] = [{"name": "Zeppelin", "kind": "tool", "note": "Planted.", "turns": [conv["turns"][0]["id"]]},
+                          *an["mentions"], {"name": "Artemis", "kind": "work", "note": "Planted.", "turns": []}]
+    got = on_page(planted(w, "mentions", notes=plant) / "report.html", MENTIONS)
+    expect(got["names"][0] == "Artemis", f"the most discussed mention, Artemis, is not first: {got['names']}")
+    expect(got["names"].index("Zeppelin") > got["names"].index("Reid Wiseman"), f"Zeppelin, cited once, comes before Reid Wiseman, cited twice: {got['names']}")
+    for heading in ("People", "Organisations", "Places", "Works", "Tools", "Dates", "Other"):
+        expect(heading not in got["text"].split("\n"), f"the mentions are split under {heading!r}")
+    by_kind = {kind: tuple(look) for kind, *look in got["looks"]}
+    expect(len(by_kind) >= 5, f"the planted folder's mentions have only the kinds {sorted(by_kind)}")
+    same = [(a, b) for a in by_kind for b in by_kind if a < b and by_kind[a] == by_kind[b]]
+    expect(not same, f"kinds that look alike: {same}")
+    taken = [kind for kind, colour, *_ in got["looks"] if colour in got["speakers"]]
+    expect(not taken, f"mentions of kind {taken} take a speaker's colour")
+
+
+QUOTES = """() => { document.querySelector("button[data-view=notes]").click(); document.querySelector("[data-tab=quotes]").click()
+  const shown = () => [...document.querySelectorAll("#n-quotes .quote")].filter((q) => q.checkVisibility())
+  const rows = () => new Set(shown().map((q) => Math.round(q.getBoundingClientRect().top))).size
+  const steps = [[shown().length, rows()]]
+  while (document.querySelector("#morequotes")?.checkVisibility()) { document.querySelector("#morequotes").click(); steps.push([shown().length, rows()]) }
+  return { steps, all: document.querySelectorAll("#n-quotes .quote").length } }"""
+
+
+@prop("the first three quotes show, and more quotes adds three rows at a time until every one shows")
+def quotes_three_rows_at_a_time(w: Work) -> None:
+    # quotes cut from the start of eleven turns, each verbatim, so the notes keep them all
+    def plant(an: dict, conv: dict) -> None:
+        turns = [t for t in conv["turns"] if len(t["text"].split()) > 8][:11]
+        an["quotes"] = [{"turn": t["id"], "text": " ".join(t["text"].split()[:6]), "note": "Planted."} for t in turns]
+    page = planted(w, "quotes", notes=plant) / "report.html"
+    wide = on_page(page, QUOTES, 1440)
+    expect(wide["all"] == 11, f"the page holds {wide['all']} of the 11 quotes")
+    for width in (1440, 390):
+        got = on_page(page, QUOTES, width)["steps"]
+        columns = got[0][0] // got[0][1]
+        want = [[min(11, n), -(-min(11, n) // columns)] for n in range(3, 11 + 3 * columns, 3 * columns)]
+        expect(got == want, f"at {width} px the quotes show, as [shown, rows], {got}, not {want}")
+
+
+SKETCHES = """() => ({ open: [...document.querySelectorAll("[data-sketch]")].filter((x) => x.checkVisibility()).map((x) => x.dataset.sketch),
+  pressed: [...document.querySelectorAll("[data-who]")].filter((b) => b.getAttribute("aria-expanded") === "true").map((b) => b.dataset.who),
+  all: getComputedStyle(document.querySelector("#everyone")).opacity, people: [...document.querySelectorAll("[data-tab]")].some((b) => /people/i.test(b.textContent)) })"""
+
+
+@prop("a speaker's name under the summary opens their sketch, one at a time, and a button always shown opens or closes them all")
+def names_open_sketches(w: Work) -> None:
+    page, errors = open_page(w.base / "report.html")
+    try:
+        who = page.evaluate("[...document.querySelectorAll('[data-who]')].map((b) => b.dataset.who)")
+        expect(len(who) >= 2, f"only {who} of the speakers have a sketch to open")
+        got = page.evaluate(SKETCHES)
+        expect(got["open"] == [] and got["all"] == "1" and not got["people"], f"the page opens with {got}, not every sketch closed, the button to open them all shown, no People tab")
+        page.click(f"[data-who={who[0]}]")
+        expect(page.evaluate(SKETCHES)["open"] == [who[0]], f"a click on {who[0]} opens {page.evaluate(SKETCHES)['open']}")
+        page.click(f"[data-who={who[1]}]")
+        got = page.evaluate(SKETCHES)
+        expect(got["open"] == [who[1]] and got["pressed"] == [who[1]], f"a click on {who[1]} leaves {got['open']} open, {got['pressed']} pressed")
+        page.click(f"[data-who={who[1]}]")
+        expect(page.evaluate(SKETCHES)["open"] == [], "a second click does not close the sketch")
+        page.click("#everyone")
+        expect(sorted(page.evaluate(SKETCHES)["open"]) == sorted(who), f"open all opened {page.evaluate(SKETCHES)['open']}")
+        page.keyboard.press("o")
+        expect(page.evaluate(SKETCHES)["open"] == [], "close all, by its key, left sketches open")
+    finally:
+        page.close()
+    expect(not errors, f"the page raised {errors}")
+
+
+PANES = """() => { const r = (s) => { const el = document.querySelector(s); return el.checkVisibility() ? el.getBoundingClientRect() : null }
+  return { notes: r("#notes"), tx: r("#tx"), notesTop: document.querySelector("#notes").scrollTop, txTop: document.querySelector("#tx").scrollTop, pageTop: scrollY } }"""
+
+
+@prop("the notes and the transcript stay on screen side by side, each scrolling on its own, and a click in the notes moves only the transcript")
+def notes_beside_transcript(w: Work) -> None:
+    page, errors = open_page(w.base / "report.html")
+    try:
+        got = page.evaluate(PANES)
+        expect(got["notes"] and got["tx"] and got["notes"]["right"] <= got["tx"]["left"], f"the panes are not side by side: {got}")
+        for tab, target in (("overview", "#chapters a"), ("mentions", "#n-mentions a.mname"), ("quotes", "#n-quotes .quote:not([hidden]) a"), ("overview", "#summary a.tm")):
+            page.click(f"[data-tab={tab}]")
+            page.evaluate("document.querySelector('#tx').scrollTop = 0; document.querySelector('#notes').scrollTop = 40")
+            before = page.evaluate(PANES)
+            link = page.locator(target).last
+            goes = link.get_attribute("data-t") or "ch-" + link.get_attribute("data-ch")
+            link.click()
+            page.wait_for_timeout(200)
+            got = page.evaluate(PANES)
+            expect(got["notesTop"] == before["notesTop"] and got["pageTop"] == 0, f"a click on {target} moved the notes pane or the page: {before} to {got}")
+            at = page.evaluate(f"document.getElementById('{goes}').getBoundingClientRect().top")
+            expect(got["tx"]["top"] <= at < got["tx"]["top"] + got["tx"]["height"] / 2, f"a click on {target} left {goes} at {at} px, not near the top of the transcript {got['tx']}")
+    finally:
+        page.close()
+    expect(not errors, f"the page raised {errors}")
+
+
+TEXT_WIDTH = """(w) => { document.querySelector(`button[data-width=${w}]`).click()
+  const ps = [...document.querySelectorAll("#transcript .turn .body")].filter((p) => p.textContent.length > 600)
+  const lh = parseFloat(getComputedStyle(ps[0]).lineHeight)
+  return { tx: document.querySelector("#tx").getBoundingClientRect().width, notes: document.querySelector("#notes").getBoundingClientRect().width,
+    letters: Math.round(ps.reduce((a, p) => a + p.textContent.length / Math.round(p.getBoundingClientRect().height / lh), 0) / ps.length),
+    pressed: [...document.querySelectorAll("button[data-width]")].filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.dataset.width) } }"""
+LETTERS = (50, 95)
+"""Letters a transcript line holds at any of the three widths: past the second, the eye loses the next line's start."""
+
+
+@prop("three buttons at the top set the transcript's text width, remembered; at 1300 and 1700 px each reads comfortably and the transcript keeps the larger share")
+def text_widths(w: Work) -> None:
+    for width in (1300, 1700):
+        page, errors = open_page(w.base / "report.html", width)
+        try:
+            got = {x: page.evaluate(TEXT_WIDTH, x) for x in ("narrow", "medium", "wide")}
+            for x, g in got.items():
+                expect(g["pressed"] == [x], f"at {width} px {x} leaves {g['pressed']} pressed")
+                expect(g["tx"] > g["notes"], f"at {width} px and {x} text the transcript pane is {g['tx']} px, the notes {g['notes']}")
+                expect(LETTERS[0] <= g["letters"] <= LETTERS[1], f"at {width} px a {x} line holds {g['letters']} letters, outside {LETTERS}")
+            expect(got["narrow"]["letters"] < got["medium"]["letters"] < got["wide"]["letters"], f"at {width} px the widths hold {[g['letters'] for g in got.values()]} letters a line")
+            page.evaluate(TEXT_WIDTH, "narrow")
+            page.reload()
+            page.wait_for_timeout(500)
+            expect(page.evaluate("document.documentElement.dataset.width") == "narrow", "the text width was forgotten on reload")
+        finally:
+            page.close()
+        expect(not errors, f"the page raised {errors}")
+
+
+@prop("at 700 px and below one pane shows, the transcript first, a switch changes it, and a click in the notes goes to the transcript")
+def one_pane_switch(w: Work) -> None:
+    for width in (700, 390):
+        page, errors = open_page(w.base / "report.html", width)
+        try:
+            got = page.evaluate(PANES)
+            expect(got["tx"] and not got["notes"], f"at {width} px the page opens on {got}, not the transcript alone")
+            page.click("button[data-view=notes]")
+            got = page.evaluate(PANES)
+            expect(got["notes"] and not got["tx"], f"at {width} px the switch shows {got}, not the notes alone")
+            page.click("[data-tab=mentions]")
+            link = page.locator("#n-mentions a.mname").first
+            goes = link.get_attribute("data-t")
+            link.click()
+            page.wait_for_timeout(200)
+            got = page.evaluate(PANES)
+            at = page.evaluate(f"document.getElementById('{goes}').getBoundingClientRect().top")
+            expect(got["tx"] and not got["notes"] and got["tx"]["top"] <= at < got["tx"]["top"] + got["tx"]["height"] / 2,
+                   f"at {width} px a mention left {got}, {goes} at {at} px")
+        finally:
+            page.close()
+        expect(not errors, f"the page raised {errors}")
+
+
+ACTIONS = ("#copy", "#download", "#keysbtn", "#scheme", "#everyone", "#follow", "#getaudio")
+"""The actions the ticket names, which carry an icon and no word."""
+
+
+@prop("copy, download, open all, follow, the audio and the list of keys are icons, each named, with a tooltip after 750 ms of hover or 500 ms of focus that gives its key")
+def icons_with_tooltips(w: Work) -> None:
+    page, errors = open_page(w.base / "report.html")
+    tip = "[getComputedStyle(document.querySelector('#atip')).opacity, document.querySelector('#atip').innerText]"
+    try:
+        for s in ACTIONS:
+            got = page.evaluate(f"(e => [e.innerText.trim(), e.getAttribute('aria-label'), e.querySelector('svg') !== null, e.dataset.key])(document.querySelector('{s}'))")
+            expect(got[0] == "" and got[1] and got[2] and got[3], f"{s} shows {got[0]!r}, is named {got[1]!r}, icon {got[2]}, key {got[3]!r}")
+        page.hover("#follow")
+        page.wait_for_timeout(450)
+        expect(page.evaluate(tip)[0] == "0", "the tooltip shows before 750 ms of hover")
+        page.wait_for_timeout(600)
+        shown, text = page.evaluate(tip)
+        expect(shown == "1" and text.startswith("Follow") and text.endswith("f"), f"after a second's hover the tooltip shows {shown} {text!r}")
+        page.mouse.move(1, 1)
+        page.focus("#scheme")
+        page.keyboard.press("Shift+Tab")
+        page.keyboard.press("Tab")
+        page.wait_for_timeout(250)
+        expect(page.evaluate(tip)[0] == "0", "the tooltip shows before 500 ms of focus")
+        page.wait_for_timeout(450)
+        shown, text = page.evaluate(tip)
+        expect(shown == "1" and text.startswith("Day or night"), f"after 700 ms of focus the tooltip shows {shown} {text!r}")
+    finally:
+        page.close()
+    expect(not errors, f"the page raised {errors}")
+
+
+CHIPS = "[...document.querySelectorAll('.keychip')].map((c) => c.textContent)"
+
+
+@prop("held alone for 400 ms, Ctrl shows the keys beside their controls; another key or a pointer press hides them, and Ctrl+C never shows them")
+def ctrl_shows_keys(w: Work) -> None:
+    page, errors = open_page(w.base / "report.html")
+    try:
+        page.keyboard.down("Control")
+        page.wait_for_timeout(200)
+        expect(page.evaluate(CHIPS) == [], "the keys show before 400 ms")
+        page.wait_for_timeout(400)
+        got = page.evaluate(CHIPS)
+        for key in ("y", "d", "?", "t", "w", "1", "o", "space", "s", "f", "a", "j k"):
+            expect(key in got, f"held Ctrl shows {got}, without {key!r}")
+        near = page.evaluate("""() => { const c = [...document.querySelectorAll('.keychip')].find((x) => x.textContent === 'f').getBoundingClientRect(),
+          b = document.querySelector('#follow').getBoundingClientRect(); return Math.hypot(c.x + c.width / 2 - (b.x + b.width / 2), c.y + c.height / 2 - (b.y + b.height / 2)) }""")
+        expect(near < 40, f"the chip for f sits {near:.0f} px from its control")
+        page.keyboard.press("c")
+        expect(page.evaluate(CHIPS) == [], "another key left the keys shown")
+        page.wait_for_timeout(600)
+        expect(page.evaluate(CHIPS) == [], "Ctrl+C showed the keys")
+        page.keyboard.up("Control")
+        page.keyboard.down("Control")
+        page.wait_for_timeout(600)
+        page.mouse.click(5, 300)
+        expect(page.evaluate(CHIPS) == [], "a pointer press left the keys shown")
+        page.keyboard.up("Control")
+        page.keyboard.down("Alt")
+        page.keyboard.down("Control")
+        page.wait_for_timeout(600)
+        expect(page.evaluate(CHIPS) == [], "Ctrl held with Alt, as AltGr sends it, showed the keys")
+        page.keyboard.up("Control")
+        page.keyboard.up("Alt")
+    finally:
+        page.close()
+    expect(not errors, f"the page raised {errors}")
+
+
+RATE = "document.querySelector('audio').playbackRate"
+
+
+@prop("speed is set in one move: a click opens a slider from 0.5 to 4 in steps of 0.05 beside presets, and < and > step it")
+def speed_in_one_move(w: Work) -> None:
+    page, errors = open_page(w.base / "report.html")
+    try:
+        page.click("#rate")
+        got = page.evaluate("(r => [r.min, r.max, r.step, r.checkVisibility()])(document.querySelector('#speedrange'))")
+        expect(got == ["0.5", "4", "0.05", True], f"the speed opens on a slider of {got}")
+        page.click("[data-rate='2.5']")
+        expect(page.evaluate(RATE) == 2.5, f"the 2.5x preset set {page.evaluate(RATE)}")
+        page.fill("#speedrange", "3.65")
+        expect(page.evaluate(RATE) == 3.65, f"the slider set {page.evaluate(RATE)}, not 3.65")
+        page.keyboard.press("ArrowLeft")
+        expect(abs(page.evaluate(RATE) - 3.6) < 1e-9, f"the slider's arrow set {page.evaluate(RATE)}, not 3.6")
+        page.keyboard.press("Escape")
+        expect(not page.evaluate("document.querySelector('#speedbox').checkVisibility()"), "Escape left the speed open")
+        page.keyboard.press("<")
+        expect(abs(page.evaluate(RATE) - 3.35) < 1e-9, f"< after Escape set {page.evaluate(RATE)}, not 3.35")
+        expect(page.locator("#rate").inner_text() == "3.35×", f"the speed shows {page.locator('#rate').inner_text()}")
+    finally:
+        page.close()
+    expect(not errors, f"the page raised {errors}")
+
+
+@prop("follow is an icon toggle apart from the chapter's title, on and off by a click and by f")
+def follow_toggle(w: Work) -> None:
+    page, errors = open_page(w.base / "report.html")
+    pressed = "document.querySelector('#follow').getAttribute('aria-pressed')"
+    try:
+        expect(page.evaluate(pressed) == "true", "follow starts off")
+        page.click("#follow")
+        expect(page.evaluate(pressed) == "false", "a click did not turn follow off")
+        page.keyboard.press("f")
+        expect(page.evaluate(pressed) == "true", "f did not turn follow on")
+        got = page.evaluate("""() => { const f = document.querySelector('#follow').getBoundingClientRect(), t = document.querySelector('#nowch')
+          return [f.width, f.height, t.contains(document.querySelector('#follow')), t.getBoundingClientRect().left - f.right] }""")
+        expect(got[0] >= 32 and got[1] >= 32 and not got[2] and got[3] >= 16, f"follow is {got[0]}x{got[1]} px, {got[3]} px from the chapter's title")
+        expect("follow" not in page.locator(".player").inner_text().lower(), "the player still reads 'follow'")
+    finally:
+        page.close()
+    expect(not errors, f"the page raised {errors}")
+
+
+@prop("the audio downloads by a click and by a, under the page's own name, where the page has it; without it there is nothing to download")
+def audio_downloads(w: Work) -> None:
+    import http.server
+    import threading
+
+    folder = w.base
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(folder))
+    handler.log_message = lambda *a: None
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        page = browser().new_page(viewport={"width": 1440, "height": 900}, accept_downloads=True)
+        try:
+            page.goto(f"http://127.0.0.1:{server.server_port}/report.html")
+            page.wait_for_timeout(800)
+            for how in ("click", "a"):
+                with page.expect_download() as d:
+                    page.click("#getaudio") if how == "click" else page.keyboard.press("a")
+                got = Path(d.value.path()).read_bytes()
+                expect(got == (folder / "audio.opus").read_bytes(), f"the download by {how} is not the folder's audio")
+                expect(re.fullmatch(r"2026-05-05-[a-z0-9-]+\.opus", d.value.suggested_filename), f"the audio downloads as {d.value.suggested_filename}")
+        finally:
+            page.close()
+    finally:
+        server.shutdown()
+    alone_page = alone(w.base / "report.html", w.root / "audio-alone")
+    expect(not on_page(alone_page, "document.querySelector('#getaudio').checkVisibility()"), "without its audio the page offers one to download")
+
+
+@prop("the notes pane takes more of a wide window, the transcript still the wider, and the seek bar's gaps between chapters are narrow")
+def wide_window(w: Work) -> None:
+    for width in (1700, 2400):
+        got = on_page(w.base / "report.html", "[document.querySelector('#notes').offsetWidth, document.querySelector('#tx').offsetWidth]", width)
+        expect(got[0] > 34 * 16 and got[1] > got[0], f"at {width} px the notes pane is {got[0]} px and the transcript {got[1]}")
+    gaps = on_page(w.base / "report.html", """[...document.querySelectorAll('#strip rect[fill="var(--ground)"]')].map((r) => r.getBoundingClientRect().width)""", 1440)
+    expect(gaps and max(gaps) <= 2.5, f"the seek bar's gaps between chapters are {gaps} px wide")
+
+
+def fixture_turns(folder: Path) -> tuple[list[dict], list[dict]]:
+    """The folder's turns, each with the start of its words, and its chapters that start at a real turn."""
+    conv = json.loads((folder / "conversation.json").read_text())
+    turns = [{**t, "starts": [x["s"] for x in conv["words"][t["w0"] : t["w1"]]]} for t in conv["turns"]]
+    ids = {t["id"] for t in turns}
+    chapters = [c for c in json.loads((folder / "analysis.json").read_text())["chapters"] if c["start_turn"] in ids]
+    return turns, chapters
+
+
+PLAYING = """() => ({ t: document.querySelector("audio").currentTime, paused: document.querySelector("audio").paused,
+  word: [...document.querySelectorAll("#transcript .w")].findIndex((x) => x.classList.contains("cur")),
+  turn: document.querySelector(".turn.now")?.id, chapter: document.querySelector("#chapters a.on")?.dataset.ch })"""
+
+
+@prop("a click on a word plays from that word, and the word, its turn and its chapter are marked while it plays")
+def word_click_plays(w: Work) -> None:
+    turns, chapters = fixture_turns(w.base)
+    last = chapters[-1]["start_turn"]
+    k = next(i for i, t in enumerate(turns) if t["id"] == last) + 1
+    turn = next(t for t in turns[k:] if len(t["starts"]) > 4)
+    before = sum(len(t["starts"]) for t in turns[: turns.index(turn)])
+    page, errors = open_page(w.base / "report.html")
+    try:
+        page.locator(f"#{turn['id']} .w").nth(3).click()
+        page.wait_for_function("!document.querySelector('audio').paused && document.querySelector('.w.cur')", timeout=5000)
+        got = page.evaluate(PLAYING)
+    finally:
+        page.close()
+    expect(not errors, f"the page raised {errors}")
+    start = turn["starts"][3]
+    # the page carries word times to the hundredth of a second
+    expect(not got["paused"] and start - 0.01 <= got["t"] < start + 3, f"a click on a word at {start} s played from {got['t']} s, paused={got['paused']}")
+    expect(before + 3 <= got["word"] < before + len(turn["starts"]), f"word {got['word']} is marked, not one of {turn['id']}'s from {before + 3}")
+    expect(got["turn"] == turn["id"], f"{got['turn']} is marked, not {turn['id']}")
+    expect(got["chapter"] == last, f"chapter {got['chapter']} is marked, not {last}")
+
+
+@prop("every key of the page works: space, h l H L, < >, s, f, j k J K, the numbers, w, t, d, ?, Escape, gg and G")
+def keys_work(w: Work) -> None:
+    turns, chapters = fixture_turns(w.base)
+    starts = [t["s"] for t in turns]
+    page, errors = open_page(w.base / "report.html")
+    audio = lambda: page.evaluate("[document.querySelector('audio').currentTime, document.querySelector('audio').playbackRate, document.querySelector('audio').paused]")  # noqa: E731
+    shown = lambda s: page.evaluate(f"document.querySelector('{s}').checkVisibility()")  # noqa: E731
+    try:
+        for key, want in (("l", 5), ("L", 15), ("L", 25), ("H", 15), ("h", 10), ("ArrowRight", 15), ("ArrowLeft", 10), ("H", 0), ("l", 5)):
+            page.keyboard.press(key)
+            expect(abs(audio()[0] - want) < 0.01, f"{key} took the audio to {audio()[0]} s, not {want}")
+        page.keyboard.press(">")
+        expect(audio()[1] == 1.25, f"> set the speed to {audio()[1]}")
+        page.keyboard.press("<")
+        expect(audio()[1] == 1, f"< set the speed to {audio()[1]}")
+        # at 5 s: j goes to the next turn's start, k back to the one before it
+        nxt = next(s for s in starts if s > 5)
+        page.keyboard.press("j")
+        expect(abs(audio()[0] - nxt) < 0.01, f"j took the audio to {audio()[0]} s, not the next turn's {nxt}")
+        page.keyboard.press("k")
+        prev = max(s for s in starts if s < nxt)
+        expect(abs(audio()[0] - prev) < 0.01, f"k took the audio to {audio()[0]} s, not the turn before's {prev}")
+        ch = [next(t["s"] for t in turns if t["id"] == c["start_turn"]) for c in chapters]
+        page.keyboard.press("J")
+        page.keyboard.press("J")
+        expect(abs(audio()[0] - ch[2]) < 0.01, f"J J took the audio to {audio()[0]} s, not the third chapter's {ch[2]}")
+        page.keyboard.press("K")
+        expect(abs(audio()[0] - ch[1]) < 0.01, f"K took the audio to {audio()[0]} s, not the second chapter's {ch[1]}")
+        page.keyboard.press(" ")
+        page.wait_for_function("!document.querySelector('audio').paused", timeout=5000)
+        page.keyboard.press(" ")
+        expect(audio()[2], "space did not pause")
+        tabs = page.evaluate("[...document.querySelectorAll('[data-tab]')].map((b) => b.dataset.tab)")
+        for n, tab in reversed(list(enumerate(tabs, 1))):
+            page.keyboard.press(str(n))
+            expect(shown(f"#n-{tab}") and page.evaluate("document.querySelectorAll('.tab:not([hidden])').length") == 1, f"{n} did not show the tab {tab} alone")
+        for key, what, js in (("f", "follow", "document.querySelector('#follow').getAttribute('aria-pressed')"),
+                              ("w", "the text width", "document.documentElement.dataset.width"),
+                              ("t", "the scheme", "document.documentElement.dataset.theme")):
+            before = page.evaluate(js)
+            page.keyboard.press(key)
+            expect(page.evaluate(js) != before, f"{key} did not change {what} from {before}")
+        page.keyboard.press("s")
+        expect(shown("#speedbox"), "s did not open the speed")
+        page.keyboard.press("Escape")
+        expect(not shown("#speedbox"), "Escape did not close the speed")
+        with page.expect_download() as d:
+            page.keyboard.press("d")
+        expect(d.value.suggested_filename.endswith(".md"), f"d downloaded {d.value.suggested_filename}")
+        page.keyboard.press("?")
+        expect(shown("#keyhelp"), "? did not show the keys")
+        page.keyboard.press("Escape")
+        expect(not shown("#keyhelp"), "Escape did not hide the keys")
+        page.keyboard.press("G")
+        tx = "document.querySelector('#tx')"
+        expect(page.evaluate(f"{tx}.scrollTop + {tx}.clientHeight >= {tx}.scrollHeight - 2"), "G did not take the transcript to its end")
+        page.keyboard.press("g")
+        expect(page.evaluate(f"{tx}.scrollTop") > 0, "a single g went to the top")
+        page.keyboard.press("g")
+        expect(page.evaluate(f"{tx}.scrollTop") == 0, "g g did not take the transcript to its start")
+    finally:
+        page.close()
+    expect(not errors, f"the page raised {errors}")
+
+
+@prop("copy and download give the notes and the transcript as markdown")
+def copy_and_download(w: Work) -> None:
+    want = read(w.base / "analysis.md") + "\n" + read_transcript(w.base)
+    page, errors = open_page(w.base / "report.html")
+    try:
+        with page.expect_download() as d:
+            page.click("#download")
+        got = Path(d.value.path()).read_text()
+        expect(got == want, f"the download is not analysis.md and transcript.md: {len(got)} characters, not {len(want)}")
+        page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+        page.click("#copy")
+        page.wait_for_function("navigator.clipboard.readText().then((t) => t.length > 0)", timeout=5000)
+        copied = page.evaluate("navigator.clipboard.readText()")
+        expect(copied == want, f"the copy is not analysis.md and transcript.md: {len(copied)} characters, not {len(want)}")
+    finally:
+        page.close()
+    expect(not errors, f"the page raised {errors}")
+
+
+@prop("every Claude call is a bare one through model-runs")
+def claude_bare(w: Work) -> None:
+    w.base  # noqa: B018, a run that names the speakers and writes the notes
+    calls = [c for c in w.calls.read_text().splitlines() if c.startswith(("claude", "model-runs"))]
+    expect("claude" in calls, "no Claude call was made, so this check cannot tell")
+    wrong = [c for c, before in zip(calls, [None, *calls]) if c == "claude"
+             and not (before and before.startswith("model-runs run") and " --bare" in before)]
+    expect(not wrong, f"{len(wrong)} Claude call(s) not run by `model-runs run --bare`: {calls}")
+
+
+@prop("a short stretch from a speaker silent 90 s either side goes to its neighbour, and nothing else moves")
+def short_stretch_to_neighbour(w: Work) -> None:
+    def lines_with(folder: Path, span: tuple[float, float]) -> tuple[str, list[str]]:
+        stray = text_between(w.response, *span)
+        return stray, [t for t in transcript_turns(read_transcript(folder)) if stray in t]
+
+    before = text_between(w.response, PLANTED[0] - 1.2, PLANTED[0] - 0.01)
+    after = text_between(w.response, PLANTED[1] + 0.01, PLANTED[1] + 1.2)
+    out = w.run(w.folder("stretch", relabelled(w.response, PLANTED, "speaker_2")))
+    stray, lines = lines_with(out, PLANTED)
+    expect(len(lines) == 1, f"{stray!r} is in {len(lines)} turns of transcript.md")
+    expect(before in lines[0] and after in lines[0], f"{stray!r} is not in one turn with {before!r} and {after!r}: {lines[0]!r}")
+    expect(re.match(r"\[[\d:]+\] \*\*Andre:\*\*", lines[0]), f"the stray's turn is not Andre's, the name the fixture gives him: {lines[0][:60]!r}")
+
+    for name, span, voice in (("stretch-near", NEAR, "speaker_2"), ("stretch-brief", BRIEF, "speaker_9")):
+        out = w.run(w.folder(name, relabelled(w.response, span, voice)))
+        stray, lines = lines_with(out, span)
+        expect(len(lines) == 1 and lines[0].split("** ", 1)[1].strip() == stray,
+               f"{name}: {stray!r} should keep a turn of its own, and is in {lines}")
+
+    # the unplanted fixture: every change of voice in the response is a change of turn
+    voices = [x["speaker_id"] for x in w.response["words"] if x["type"] != "spacing"]
+    changes = 1 + sum(a != b for a, b in zip(voices, voices[1:]))
+    speakers = [re.search(r"\*\*([^*]+):", t)[1] for t in transcript_turns(read_transcript(w.base))]
+    turns = 1 + sum(a != b for a, b in zip(speakers, speakers[1:]))
+    expect(turns == changes, f"the fixture has {changes} runs of one voice, and transcript.md {turns}: words moved")
+
+
+@prop("no raw turn id reaches transcript.md")
+def no_turn_id_in_markdown(w: Work) -> None:
+    md = read(w.base / "analysis.md") + read_transcript(w.base)
+    expect(NOTES_MARK in md, "the folder holds no notes, so this check cannot tell")
+    ids = re.findall(r"\bt\d+\b", md)
+    expect(not ids, f"transcript.md shows turn ids {sorted(set(ids))}")
+
+
+@prop("no raw turn id reaches the text of report.html")
+def no_turn_id_on_page(w: Work) -> None:
+    text = on_page(w.base / "report.html", SHOW_ALL)
+    expect(NOTES_MARK in text, "the page shows no notes, so this check cannot tell")
+    ids = re.findall(r"\bt\d+\b", text)
+    expect(not ids, f"the page shows turn ids {sorted(set(ids))}")
+
+
+@prop("make never moves, changes or deletes the recording it was given")
+def recording_untouched(w: Work) -> None:
+    out = w.folder("recording")
+    recording = w.recordings / "recording.flac"
+    before = sha(recording), recording.stat().st_mtime_ns
+    w.run(out)
+    expect(recording.exists(), "the recording is gone")
+    now = sha(recording), recording.stat().st_mtime_ns
+    expect(now == before, f"the recording was {before}, is {now}")
+
+
+@prop("rename relabels everywhere, keeps quotes as spoken, and merging two speakers keeps every quote verbatim, every citation real and no turn id shown")
+def rename(w: Work) -> None:
+    out = w.root / "rename"
+    shutil.copytree(w.base, out)
+    w.scribe("rename", str(out), "Andre=Andy")
+    md = read_transcript(out)
+    expect("**Andy:**" in md and "**Andre:**" not in md, "the transcript still names Andre, or never Andy")
+    expect("Andy" in on_page(out / "report.html", "document.body.innerText"), "the page does not name Andy")
+    quotes = json.loads(read(out / "analysis.json"))["quotes"]
+    expect(any(q["text"].startswith("So Andre, you were selected") for q in quotes), "rename changed a quote's spoken words")
+
+    w.scribe("rename", str(out), "Andy=Leah")
+    conv = json.loads(read(out / "conversation.json"))
+    expect(sorted(sp["name"] for sp in conv["speakers"]) == ["Jenni", "Leah"], f"after the merge the speakers are {conv['speakers']}")
+    turns = {t["id"]: t["text"] for t in conv["turns"]}
+    an = json.loads(read(out / "analysis.json"))
+    for q in an["quotes"]:
+        expect(q["text"] in turns.get(q["turn"], ""), f"after the merge, {q['text']!r} is not in {q['turn']}")
+    for c in an["chapters"]:
+        expect(c["start_turn"] in turns, f"after the merge, a chapter starts at {c['start_turn']}, which is gone")
+    md = read_transcript(out)
+    ids = re.findall(r"\bt\d+\b", md)
+    expect(not ids, f"after the merge, transcript.md shows turn ids {sorted(set(ids))}")
+    w.forget_people()
+
+
+
+def voice(name: str, label: str, kind: str = "person") -> dict:
+    return {"voice": name, "kind": kind, "name": label, "confidence": "low", "evidence": []}
+
+
+def answered_names(w: Work, name: str, voices: list[dict], moves: list[dict] = ()) -> dict[str, str]:
+    """The environment that makes the stub answer the naming call with these voices."""
+    path = w.root / f"{name}-names.json"
+    path.write_text(json.dumps({"voices": voices}))
+    return {"SCRIBE_TEST_NAMES": str(path)}
+
+
+@prop("voices with one label are one speaker, and a described sound stays out of the people while the raw voices stay recorded")
+def labels(w: Work) -> None:
+    response = relabelled(relabelled(w.response, NEAR, "speaker_8"), BRIEF, "speaker_9")
+    env = answered_names(w, "labels", [
+        voice("speaker_0", "Host"), voice("speaker_1", "Guest"), voice("speaker_2", "Guest"),
+        voice("speaker_8", "Audience laughter", "not-a-person"), voice("speaker_9", "Audience laughter", "not-a-person"),
+    ], [])
+    out = w.folder("labels", response)
+    w.make(out, env=env)
+    conv = json.loads(read(out / "conversation.json"))
+    expect(sorted(sp["name"] for sp in conv["speakers"]) == ["Audience laughter", "Guest", "Host"], f"the speakers are {conv['speakers']}")
+    laughter = next(sp for sp in conv["speakers"] if sp["name"] == "Audience laughter")
+    expect(sorted(laughter["voices"]) == ["speaker_8", "speaker_9"], f"the laughter's voices are {laughter['voices']}")
+    expect({w_["voice"] for w_ in conv["words"]} >= {"speaker_1", "speaker_2", "speaker_8"}, "the raw voices are gone from the words")
+    expect("Audience laughter" not in read(out / "analysis.md").split("## Statistics")[1], "the laughter is counted among the people")
+    expect("Audience laughter" not in read_transcript(out).split("---\n")[1], "the laughter is listed among the frontmatter's speakers")
+
+    w.scribe("rename", str(out), "Audience laughter=Applause")
+    conv = json.loads(read(out / "conversation.json"))
+    expect(next(sp["kind"] for sp in conv["speakers"] if sp["name"] == "Applause") == "not-a-person", "renaming a sound made it a person")
+
+    out = w.folder("labels-bare", relabelled(w.response, BRIEF, "speaker_9"))
+    w.make(out, env=answered_names(w, "labels-bare", [
+        voice("speaker_0", "Host"), voice("speaker_1", "Guest"), voice("speaker_2", "Guest"), voice("speaker_9", "", "not-a-person")], []))
+    names = [sp["name"] for sp in json.loads(read(out / "conversation.json"))["speakers"]]
+    expect(names.count("Not a person") == 1 and not any(n.startswith("Speaker ") for n in names), f"an undescribed sound is shown as {names}")
+
+
+@prop("a known person's new name shows in the next make without Claude, the notes following it, surnames and sketches included")
+def names_follow(w: Work) -> None:
+    out = w.recorded("names-follow")
+    an = json.loads(read(out / "analysis.json"))
+    an["summary"] += " Douglaz flew."
+    (out / "analysis.json").write_text(json.dumps(an))
+    w.scribe("rename", str(out), "Andre=Andre Douglaz")
+    conv = json.loads(read(out / "conversation.json"))
+    pid = next(sp.get("person") for sp in conv["speakers"] if sp["name"] == "Andre Douglaz")
+    expect(pid and pid in w.scribe("people").stdout, f"the renamed voice, {pid}, is not known by voice")
+    w.scribe("rename", str(out), "Jenni=Jennifer")
+    w.scribe("people", pid, "--name", "Andre Douglas")
+    mark = w.mark()
+    w.scribe("make", str(out))
+    expect(not w.calls_since(mark), f"the make after a new name called {w.calls_since(mark)}")
+    conv = json.loads(read(out / "conversation.json"))
+    expect(sorted(sp["name"] for sp in conv["speakers"]) == ["Andre Douglas", "Jennifer", "Leah"], f"the speakers are {conv['speakers']}")
+    an = json.loads(read(out / "analysis.json"))
+    expect("Andre Douglas" in {p["speaker"] for p in an["people"]}, f"the sketch did not follow the name: {[p['speaker'] for p in an['people']]}")
+    expect("Douglas flew" in an["summary"], "a surname alone in the notes did not follow the correction")
+    expect("**Andre Douglas:**" in read_transcript(out), "the transcript does not show the new name")
+    w.forget_people()
+
+
+@prop("what is known about a recording reaches the naming and the notes, and stays for notes made again")
+def context(w: Work) -> None:
+    prompts = w.root / "prompts.txt"
+    out = w.folder("context")
+    (out / "project.toml").write_text(f'url = "{URL}"\ncontext = "Guest: Zorblat Quux"\n')
+    w.make(out, env={"SCRIBE_TEST_PROMPTS": str(prompts)})
+    for call in ("names", "notes"):
+        expect("Guest: Zorblat Quux" in read(prompts.with_suffix(f".txt.{call}")), f"the context did not reach the {call} call")
+    prompts.with_suffix(".txt.notes").write_text("")
+    w.make(out, "--again", "notes", env={"SCRIBE_TEST_PROMPTS": str(prompts)})
+    expect("Guest: Zorblat Quux" in read(prompts.with_suffix(".txt.notes")), "notes made again lost the context")
+
+
+@prop("usage shows the credits left and the hours of Scribe they buy, the period's use by model, and the requests this machine sent in it")
+def usage(w: Work) -> None:
+    out = w.folder("usage", paid=False)
+    server = FakeElevenLabs(w.response)
+    w.make(out, env={"SCRIBE_API_URL": server.url}, offline=False)
+    server.shutdown()
+    account = FakeAccount()
+    r = w.scribe("usage", env={"SCRIBE_API_URL": account.url}, offline=False)
+    account.shutdown()
+    reset = dt.datetime.fromtimestamp(account.reset)
+    month_before = reset.replace(day=1) - dt.timedelta(days=1)
+    start = month_before.replace(day=min(reset.day, month_before.day), hour=reset.hour, minute=reset.minute, second=reset.second)
+    want = [
+        "Starter plan, active, billed yearly",
+        f"next bill  72.00 USD on {reset + dt.timedelta(days=200):%Y-%m-%d}",
+        "1,000 of 30,000 used",
+        f"29,000 left until {reset:%Y-%m-%d}",
+        "about 26.4 h of Scribe without keyterms; past them, ElevenLabs refuses requests",
+        f"used since {start:%Y-%m-%d}\n  Scribe v2    3 requests     50:30 of audio   1,000 credits  0.20 USD",
+        f"667 credits  audio {sha(w.recordings / 'usage.flac')[:12]}",
+    ]
+    for line in want:
+        expect(line in r.stdout, f"usage did not say {line!r}:\n{r.stdout}")
+    expect(len(account.queries) == 1 and account.queries[0]["group_by"] == ["model"]
+           and account.queries[0]["start_time"] == int(start.timestamp() * 1000),
+           f"the usage query was {account.queries}, not one by model from {start}")
+
+
+if __name__ == "__main__":
+    main(tyro.cli(Args, description=__doc__))

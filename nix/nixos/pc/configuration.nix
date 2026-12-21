@@ -10,6 +10,7 @@
     ./tailscale-serve.nix
     ./tailnet-lock.nix
     ./hd-idle.nix
+    ./qingping.nix
     (import ../agent-user.nix {
       memoryMax = "10G";
       sessionsReserve = "2G";
@@ -24,6 +25,7 @@
     ./hardware-alerts.nix
     ./cold-backup.nix
     ../journald.nix
+    ../temp-dirs.nix
     ../uv-python.nix
     ../gpu-queue.nix
     ../sudo-touch.nix

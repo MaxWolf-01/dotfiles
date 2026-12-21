@@ -32,6 +32,13 @@
   # Ubuntu the result fails to load (DuckDB has no 3.15 wheel). Raise it once
   # DuckDB publishes wheels for the next version.
   xdg.configFile."uv/.python-version".text = "3.14\n";
+  # A release reaches uv two days after it is uploaded, as with npm below. uv writes
+  # the cooldown into every uv.lock it resolves, so a CI job that runs `uv sync
+  # --locked` without the same cooldown refuses that lock, unless the project's own
+  # pyproject.toml sets it too. One call skips it with `--exclude-newer 0d`.
+  xdg.configFile."uv/uv.toml".text = ''
+    exclude-newer = "2 days"
+  '';
   home.file.".vimrc".source =
     config.lib.file.mkOutOfStoreSymlink "${config.home.homeDirectory}/.dotfiles/vim/vimrc";
   home.file.".pythonrc".source =
@@ -457,7 +464,9 @@
     # sops encrypts every secret to the YubiKeys' age recipients too, which needs
     # the plugin wherever a secret is written; decrypting with a key needs pcscd.
     age-plugin-yubikey
+    antigravity-cli # agy
     ast-grep
+    bubblewrap # what a test run is contained in
     cargo
     csvlens
     curl
@@ -480,7 +489,7 @@
     nodejs
     nvd
     nixos-rebuild-ng # bin/deploy, which switches remote hosts from here
-    nvtopPackages.full
+    nvtop
     openssh
     poppler-utils
     python3Packages.ipdb

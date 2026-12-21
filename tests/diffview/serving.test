@@ -20,6 +20,9 @@ hubhome=$(mktemp -d)
 uvcache=$(uv cache dir)
 uvpython=$(uv python dir)
 export CONTAINER_HUB_SOCKET="$hubhome/hub.sock"
+# where a hub a diffview here starts would listen, so none ever asks for the user's hub's port
+CONTAINER_HUB_PORT=$(free_port)
+export CONTAINER_HUB_PORT
 hubport=$(free_port)
 hub="http://127.0.0.1:$hubport"
 HOME="$hubhome" UV_CACHE_DIR="$uvcache" UV_PYTHON_INSTALL_DIR="$uvpython" setsid "$bin/container-hub" --port "$hubport" --state "$hubhome/state" \
@@ -113,18 +116,30 @@ check "a diffview whose hub is gone says it cannot be started" "1 yes" "$? $(gre
 
 # something else on the hub's socket that refuses the page, in words that are no JSON: the page opens as a file, and says why
 refuser="$work/refuser.sock"
-timeout 120 python3 -c 'import http.server, socketserver, sys
+# it says "up" once it listens: its socket's file is there from the bind, a moment before
+exec {up}< <(timeout 120 python3 -c 'import http.server, socketserver, sys
 class Refuser(socketserver.UnixStreamServer):
     def get_request(self):  # http.server logs the client address, which a unix socket has none of
         conn, _ = self.socket.accept()
         return conn, ("", 0)
-Refuser(sys.argv[1], http.server.BaseHTTPRequestHandler).serve_forever()' "$refuser" >/dev/null 2>&1 &
+class Refusing(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):  # read before the refusal: one closed on a body still coming is a broken pipe, not a refusal
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.send_error(501, "Unsupported method (POST)")
+refuser = Refuser(sys.argv[1], Refusing)
+print("up", flush=True)
+refuser.serve_forever()' "$refuser" 2>/dev/null)
 refuserpid=$!
-for _ in $(seq 100); do [ -S "$refuser" ] && break; sleep 0.1; done
-said=$(CONTAINER_HUB_SOCKET="$refuser" PATH="$work/stub:$PATH" "$diffview" "$repo@HEAD~1..HEAD" -o "$work/pages/refused.html" --no-auto-summary --open 2>&1 >/dev/null)
+# the deadline is for a refuser that never starts, where a diffview would start a hub of its own on its socket
+if read -r -t 30 -u "$up" _; then
+    said=$(CONTAINER_HUB_SOCKET="$refuser" PATH="$work/stub:$PATH" "$diffview" "$repo@HEAD~1..HEAD" -o "$work/pages/refused.html" --no-auto-summary --open 2>&1 >/dev/null)
+    check "a page the hub's socket refuses opens read-only, as its file" "file://$work/pages/refused.html" "$(cat "$work/stub/opened")"
+    check "...and says who refused it, and why" yes "$(tr '\n' ' ' <<<"$said" | grep -q "$refuser refused it: .*501.*; read-only" && echo yes)"
+else
+    fail "a refuser listens on $refuser" "it did not say it was up within 30 s, so the checks of a refused page did not run"
+fi
 kill "$refuserpid"
-check "a page the hub's socket refuses opens read-only, as its file" "file://$work/pages/refused.html" "$(cat "$work/stub/opened")"
-check "...and says who refused it, and why" yes "$(tr '\n' ' ' <<<"$said" | grep -q "$refuser refused it: .*501.*; read-only" && echo yes)"
+exec {up}<&-
 
 # the page is opened as one url, not shadowed by a second one naming the read-only file
 lines=$(PATH="$work/stub:$PATH" "$diffview" "$repo@HEAD~1..HEAD" -o "$work/pages/o.html" --no-auto-summary --open 2>/dev/null | grep -c '^file://')
@@ -151,16 +166,24 @@ pkill -f "container-hub .*$downsocket"
 
 # --- the auto summary lands after the page, never before it
 
-cat > "$work/stub/change-summary" <<'STUB'
+# a stand-in model that answers once the test lets it, by a line into the fifo $work/gate
+held_summary() {
+    cat > "$work/stub/change-summary" <<STUB
 #!/bin/sh
 cat > /dev/null
-sleep 1
-echo "a stub summary paragraph"
+read _ < "$work/gate"
+echo "$1"
 STUB
-chmod +x "$work/stub/change-summary"
+    chmod +x "$work/stub/change-summary"
+}
+release_summary() { timeout 30 sh -c "echo > '$work/gate'"; }  # backstop: a stand-in that never started
+mkfifo "$work/gate"
+
+held_summary "a stub summary paragraph"
 PATH="$work/stub:$PATH" "$diffview" "$repo@HEAD~1..HEAD" -o "$work/async.html" >/dev/null
 check "the page holds a slot for the summary" True "$(datum "$work/async.html" "data['summaryPending']")"
 check "and is written before that summary exists" no "$([ -f "$work/async.html.summary.json" ] && echo yes || echo no)"
+release_summary
 for _ in $(seq 40); do [ -f "$work/async.html.summary.json" ] && break; sleep 0.2; done
 check "the summary lands in the sidecar a served page polls" yes "$(grep -q 'a stub summary paragraph' "$work/async.html.summary.json" && echo yes)"
 check "and is baked into the page file too, which clears the slot" "a stub summary paragraph False" \
@@ -180,27 +203,19 @@ check "and carries its reason in the sidecar instead" yes "$(grep -q 'not logged
 check "leaving the page as it was written" True "$(datum "$work/failed.html" "data['summaryPending']")"
 
 # the page is open and commentable for the seconds the model runs, and the rewrite must keep what lands
-cat > "$work/stub/change-summary" <<'STUB'
-#!/bin/sh
-cat > /dev/null
-sleep 2
-echo "a slow summary paragraph"
-STUB
+held_summary "a slow summary paragraph"
 PATH="$work/stub:$PATH" "$diffview" "$repo@HEAD~1..HEAD" -o "$work/commented.html" >/dev/null
 echo '{"savedAt":1,"comments":[{"id":1,"text":"written while the model ran"}],"viewed":[],"nextId":2,"verdict":[]}' > "$work/commented.html.state.json"
+release_summary
 for _ in $(seq 60); do grep -q 'a slow summary paragraph' "$work/commented.html" && break; sleep 0.2; done
 check "a comment made while the summary was written survives the rewrite" "a slow summary paragraph ['written while the model ran']" \
     "$(datum "$work/commented.html" "data['summary']") $(saved "$work/commented.html")"
 
 # rendering to the same path again while the model runs makes the page somebody else's
-cat > "$work/stub/change-summary" <<'STUB'
-#!/bin/sh
-cat > /dev/null
-sleep 2
-echo "a late summary paragraph"
-STUB
+held_summary "a late summary paragraph"
 PATH="$work/stub:$PATH" "$diffview" "$repo@HEAD~1..HEAD" -o "$work/raced.html" >/dev/null
 "$diffview" "$repo@HEAD~2..HEAD" -o "$work/raced.html" --no-auto-summary --summary "the newer render" >/dev/null
+release_summary
 for _ in $(seq 40); do [ -f "$work/raced.html.summary.json" ] && break; sleep 0.2; done
 sleep 0.5
 check "a late summary does not clobber the render that replaced it" "the newer render" "$(datum "$work/raced.html" "data['summary']")"

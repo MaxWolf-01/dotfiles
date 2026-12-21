@@ -99,6 +99,8 @@ in
   # The slots (`host-slots --help`), in a directory every worker user shares.
   # Only the workers take slots, so only they get the tool.
   home-manager.users = lib.genAttrs names (_: { home.packages = [ host-slots ]; });
+  # The same tool, for what else counts the slots without taking one: max's container hub (pc/container-hub.nix).
+  _module.args.hostSlots = host-slots;
   systemd.tmpfiles.rules = [
     "d /run/host-slots 1777 root root -"
     "f /run/host-slots/lock 0644 root root -"

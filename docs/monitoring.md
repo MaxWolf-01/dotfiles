@@ -40,8 +40,9 @@ Everything that can send one, and where it points:
 | `🕸️ <n> overdue: <unit> +<rest>` / `🕸️ <n> expiring: <credential file> +<rest>` / `🕸️ <n> unchecked: <unit> +<rest>` | `bin/overdue-check` | under `Overdue:`, a unit or repo with no successful run inside its bound. Under `Expiring:`, a credential in `creds/env/` near the date its `<NAME>__VALID_UNTIL` gives, a Claude Code setup-token's `CLAUDE__VALID_UNTIL` among them (how near: `overdue-check --help`). Under `Could not check:`, one whose evidence could not be read at all: a repository that answers but cannot be opened, a credential with no date, or an age key still locked after a reboot | overdue: the unit's job run log, then its bound (below). Expiring: the line names the renewal. Could not check: `/backup-audit`, which opens the repositories |
 | `⚠️ Yapit health` | `scripts/report.sh` in `~/repos/code/yapit-tts/yapit` | the week's report found issues | the report itself, on the yapit dashboard |
 | `❌ / ✅ yapit deploy: <commit>` | `scripts/deploy.sh`, run by hand from the yapit repo | a production deploy failed partway, or shipped — deploys are rare and hand-run, so completion mails too | the deploy terminal output and `.deploys.log` in the repo |
-| `✅ / ❌ instagram-saves: ...` | `secrets/scripts/instagram-saves --logged-in --record`, daily on pc | every saved post that needed a login was requested (`✅`, once per export; the timer stays and idles until the next one), or the run broke (`❌`). A refused session mails nothing; a week of runs that download nothing is an overdue mail | the job run log, whose `refused` names the account, then `ledger.tsv` in `~/data/encrypted/instagram-saves` on pc. A dead session is made again with `instagram-saves login <account> --dest ~/data/encrypted/instagram-saves` on pc |
+| `✅ / ❌ instagram-saves: ...` | `secrets/scripts/instagram-saves --logged-in --record`, daily on zephylux (the `instagram-saves` unit in `timers.nix`) | every saved post that needed a login was requested (`✅`, once per export; the timer stays and idles until the next one), or the run broke (`❌`). A refused session mails nothing; a week of runs that download nothing is an overdue mail | the job run log on zephylux, whose `reason` says why the Firefox session was refused, then `ledger.tsv` in `~/data/encrypted/instagram-saves` on pc. A refused session is fixed by logging in to Instagram in Firefox on zephylux |
 | `💶 Officebuddy <invoice>: <amount> due <date>` / `⚠️ Officebuddy invoice unreadable: <subject>` | `bin/officebuddy-invoice`, daily on zephylux | not an alarm: a new Officebuddy invoice to pay, with a QR code George scans (`💶`), or one whose PDF could not be read for certain, so it carries no code and is paid by hand (`⚠️`) | the invoice PDF attached to the mail; `⚠️` names the message to `notmuch show` |
+| `💶 <product>: €<price> at <shop> (target €<target>)` | `bin/price-watch`, daily on pc | not an alarm: a product on `secrets/price-watch.toml` fell to its target price, in stock; once per crossing | the product page the mail links; past prices in `~/.local/state/price-watch/observations.jsonl` on pc |
 | `❌ memory-test: <host>'s RAM fails, <n> errors` | `bin/memory-test --record`, weekly on pc (`nix/nixos/pc/hardware-alerts.nix`) | `stressapptest` found bits the RAM did not keep: everything the host writes, backups included, may be silently wrong until the RAM is replaced | the failing addresses in the mail; the run in `~/logs/runs/memory-test.jsonl` |
 | `🗄️ ZFS … for <pool> on <host>` / `🗄️ ZFS device fault for pool <pool> on <host>` | zed on pc, through `nix/nixos/pc/hardware-alerts.nix` | ZFS found data errors, a scrub or resilver finished on an unhealthy pool, or a disk faulted, degraded or went missing; at most one per event class an hour | `zpool status -v <pool>` on the host |
 | `💽 <smartd's subject>` | smartd on pc, through `nix/nixos/pc/hardware-alerts.nix` | a tank disk or the NVMe reported a SMART problem: failing health, new reallocated or pending sectors, a failed self-test, or a critical temperature; repeated after 1, 2, 4, … days while it lasts | `sudo smartctl -a <device>` on pc; with ZFS still healthy, order a replacement disk |
@@ -74,8 +75,8 @@ deliberately did nothing: expected, and never an alert on its own. A skip
 streak that never ends becomes visible through the watchdog bound below.
 
 Not to be confused with the model run log, `~/logs/agent/runs.jsonl`: one line
-per model run the agent workflow starts, and what it cost, written by the mx
-plugin's `model-runs`.
+per model run made through the mx plugin's `model-runs`, and what it cost;
+`model-runs report` rolls it up per call site.
 
 ## "unit X hasn't run in N days — is that a problem?"
 
@@ -113,10 +114,13 @@ is reported, not skipped. The mechanics are in the comments at the top of
 ## Dashboards
 
 Five pages, all in `~/Documents/dashboards/`: `backups.html`, `dns-vpn.html`,
-`yapit.html`, `activity.html`, `finance.html`. Bookmark them by hand: where
-they sit and in what order is a matter of taste, and a policy-managed bookmark
-cannot be moved or renamed without the policy fighting back. The bookmarks are
-the index; the pages do not link each other.
+`yapit.html`, `activity.html`, `finance.html`.
+The index of them, and of every other page a job rewrites (the retros, the
+update review), is the reports entry on the container hub's home. A job adds its
+page by naming it in its run log line (`run-log --page`). A click on a report's
+"seen" there appends a line to `~/logs/looks.jsonl`. The browsing-time page is
+not on it: a server renders it on request, so no run line names it. The pages
+do not link each other.
 
 Each page is one self-contained file written by its own collector,
 `secrets/scripts/dashboard-<topic>`, on a timer in `nix/home/timers.nix` —
@@ -185,6 +189,8 @@ From there:
 3. Run it once. A unit with no successful run on record reads as overdue from
    the moment its line exists, so seeding it stops the next morning's alert
    being about the line you just added.
-4. If it belongs on a page, add its row to that topic's collector. Bounds,
+4. If it rewrites a page of its own, name it in its run log line (`--page`, and
+   `--headline` for the numbers on it a reader acts on), and it is on the hub's home.
+5. If it belongs on a page, add its row to that topic's collector. Bounds,
    cadence and which host runs what are read from the config, the job run log and
    the timer files — a collector states none of them itself.

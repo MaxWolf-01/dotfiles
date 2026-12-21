@@ -43,6 +43,13 @@ goes black at once and the journal just stops. That happened three times
 between 2026-09-20 and 2026-09-26, each time during a CUDA job. GPU compute
 belongs on pc or a pod.
 
+## Battery
+
+On battery the laptop hibernates itself at 8 % (`./setup critical_battery`).
+A hibernate here has taken up to about 4.5 minutes: freeing RAM into swap alone took 166 s and 218 s on 2026-12-15, and then the image is written.
+At about 25 W, 5 % of the worn 63 Wh battery left a minute or two to spare, and less where the gauge reads high near empty.
+At 15 % `battery-hibernate-warning` says that it will, and about how many minutes away that is at the current draw.
+
 ## A reset with nothing in the journal
 
 When the journal just stops and the laptop boots again by itself, the last rows of `~/.local/state/host-recorder/<day>.csv` tell the ordinary causes apart: `ac` 0 with `bat_pct` near 0 is a flat battery, a hot `pkg_c` is heat.
@@ -63,6 +70,9 @@ The laptop runs BIOS 310; ASUS's last for it is 311 (2023-02).
 `kernel.panic` is 0, so a panic holds its message on screen until a hard reset, and nothing of it reaches the journal.
 kdump (`./setup kdump`) boots a spare kernel on a panic, which writes the kernel log and a filtered, compressed memory dump to `/var/crash/<timestamp>/` and reboots; it keeps the newest three.
 `dmesg.<timestamp>` there is the panic's log, the first thing to read.
+
+rasdaemon (`./setup rasdaemon`) records the hardware errors the machine survives, such as ones the CPU corrected itself.
+`sudo ras-mc-ctl --summary` counts them by kind and `sudo ras-mc-ctl --errors` lists each with its time and the unit that reported it; repeated errors from one unit point at failing hardware.
 
 On 2026-11-30, before kdump was on, the laptop panicked with `Timeout: Not all CPUs entered broadcast exception handler`: a fatal machine check (a hardware error the CPU reports itself), where some cores never reached the handler that reads the error registers, so the error itself was never logged.
 It was on AC at 66 °C, the kernel log showed nothing before it, the firmware left no BERT record, and the reset cleared the error registers.
@@ -190,6 +200,9 @@ History: the host recorder's `dgpu_port` column (D3cold or D0 every 5 s).
   `dgpu status` then says "no dGPU with a driver bound". Before rebooting into
   a new kernel: `ls /lib/modules/<version>/kernel/nvidia-595-open/nvidia.ko`,
   and if it is missing, `sudo apt install linux-modules-nvidia-595-open-generic`.
+  Unattended upgrades did the same on 2026-12-13, and `./setup kernel_by_hand`
+  now keeps it off kernels. On that boot the idle laptop warmed from 41 °C to
+  78 °C in 15 minutes and died, and died again under CPU load 80 minutes later.
   Switching driver series does the same to every older kernel: apt removes
   the old series' modules for all of them, so only kernels that get the new
   series' modules still have a driver.

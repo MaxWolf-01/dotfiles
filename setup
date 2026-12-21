@@ -127,6 +127,10 @@ EOF
     sudo systemd-tmpfiles --create /etc/tmpfiles.d/zswap.conf
   fi
 
+  # The temp directories' daily clean, as on the NixOS hosts (nix/nixos/temp-dirs.nix).
+  cmp -s "$DOTFILES/nix/nixos/tmp.conf" /etc/tmpfiles.d/tmp.conf ||
+    sudo install -m 644 "$DOTFILES/nix/nixos/tmp.conf" /etc/tmpfiles.d/tmp.conf
+
   # Disable screenshot sound
   if [ -f "/usr/share/sounds/freedesktop/stereo/camera-shutter.oga" ]; then
     sudo mv /usr/share/sounds/freedesktop/stereo/camera-shutter.oga /usr/share/sounds/freedesktop/stereo/camera-shutter-disabled.oga
@@ -208,6 +212,7 @@ EOF
   sudo_touch
   brave_policies
   sshfs_sleep_hook
+  kernel_by_hand
 
   echo "Run './setup gpu' after reboot to set up Nix GPU driver symlinks."
 }
@@ -247,15 +252,11 @@ EOF
 # can't write /etc, hence a setup step. NixOS hosts would get this via
 # powerManagement.powerDownCommands.
 #
-# A copy, not a symlink: systemd skipped the link in silence, while the two
-# package-shipped hooks beside it ran. Re-run this after editing the hook.
+# systemd-sleep(8) runs hooks from /usr/lib/systemd/system-sleep alone and ignores
+# one under /etc. Re-run this after editing the hook.
 sshfs_sleep_hook() {
-  sudo mkdir -p /etc/systemd/system-sleep
-  # install resolves a destination that is a symlink and then refuses to copy a
-  # file onto itself, which is what an earlier version of this left behind
-  sudo rm -f /etc/systemd/system-sleep/sshfs
   sudo install -m 755 -o root -g root \
-    "$DOTFILES/systemd/system-sleep/sshfs" /etc/systemd/system-sleep/sshfs
+    "$DOTFILES/systemd/system-sleep/sshfs" /usr/lib/systemd/system-sleep/sshfs
 }
 
 # Static keyboard lighting after every wake, for ASUS ROG laptops.
@@ -354,6 +355,13 @@ kdump() {
   sudo kdump-config status
 }
 
+# Records every hardware error the kernel reports, corrected ones included,
+# which the kernel itself only counts; why: docs/zephyrus.md, A kernel panic.
+rasdaemon() {
+  sudo apt-get install -y rasdaemon
+  sudo ras-mc-ctl --status
+}
+
 # Passwordless bluetoothd restart for bin/bt-audio-fix (recovers Bluetooth audio
 # stuck without A2DP). NixOS hosts would get this via security.sudo.extraRules.
 bt_sudoers() {
@@ -429,7 +437,38 @@ polkit.addRule(function(action, subject) {
 });
 EOF
 
+  critical_battery || return 1
+
   echo "Ready: hibernate. The image goes to $swap, and the command line just written is how the next boot finds it."
+}
+
+# Hibernate at 8 % battery: a hibernate here has taken up to 4.5 minutes, and at
+# 25 W 5 % left too little of that. bin/battery-hibernate-warning says so at 15 %.
+# UPower's own choice, hybrid sleep at 2 %, always fails here: NVIDIA ships sleep
+# hooks for suspend and for hibernate but none for hybrid sleep, and without them
+# its driver refuses to let the machine sleep.
+# UPower ignores the three percentages unless each is below the one before.
+critical_battery() {
+  sudo mkdir -p /etc/UPower/UPower.conf.d
+  sudo tee /etc/UPower/UPower.conf.d/50-hibernate.conf > /dev/null <<'EOF'
+[UPower]
+PercentageLow=15
+PercentageCritical=10
+PercentageAction=8
+CriticalPowerAction=Hibernate
+EOF
+  sudo systemctl restart upower || return 1
+  local action; action="$(busctl call org.freedesktop.UPower /org/freedesktop/UPower org.freedesktop.UPower GetCriticalAction)"
+  [ "$action" = 's "Hibernate"' ] || { echo "critical_battery: UPower would still do $action" >&2; return 1; }
+}
+
+# Kernels install only by a hand-typed `apt upgrade`. Unattended upgrades takes a
+# new kernel and holds back its NVIDIA modules; docs/zephyrus.md, Traps, says what
+# booting that does.
+kernel_by_hand() {
+  sudo tee /etc/apt/apt.conf.d/52unattended-upgrades-no-kernel > /dev/null <<'EOF'
+Unattended-Upgrade::Package-Blacklist { "linux-"; };
+EOF
 }
 
 # todo https://github.com/nix-community/nix-on-droid-app
@@ -508,7 +547,7 @@ copyous() {
   # gnome-shell for seconds (boerdereinar/copyous#150), and leaks memory into
   # gnome-shell at every copy and screen lock (the fork's scripts/leaktest).
   # Drop the fork once upstream does none of these.
-  local ver="2.0.1-max4"
+  local ver="2.0.1-max5"
   local zip="/tmp/copyous-${ver}.zip"
   curl -fL -o "$zip" "https://github.com/MaxWolf-01/copyous/releases/download/v${ver}/copyous@boerdereinar.dev.zip"
   gnome-extensions install -f "$zip"
@@ -763,6 +802,8 @@ net_harden() {
   # docker that grows unchecked filled it once; /home is the larger volume on
   # the same encrypted disk. Docker must not start before /home is mounted, or
   # it creates an empty /home/docker on the root filesystem underneath.
+  # Docker's containerd image store keeps image layers under containerd's own
+  # root, which data-root does not move, so containerd's root moves too.
   if command -v docker &> /dev/null; then
     [ -f /etc/docker/daemon.json ] || echo '{}' | sudo tee /etc/docker/daemon.json > /dev/null
     jq '. + {"mtu": 1280, "default-network-opts": {"bridge": {"com.docker.network.driver.mtu": "1280"}}, "data-root": "/home/docker"}' \
@@ -770,6 +811,10 @@ net_harden() {
     sudo mv /etc/docker/daemon.json.tmp /etc/docker/daemon.json
     sudo mkdir -p /etc/systemd/system/docker.service.d
     printf '[Unit]\nRequiresMountsFor=/home\n' | sudo tee /etc/systemd/system/docker.service.d/10-home-mount.conf > /dev/null
+    grep -q '^root = "/home/containerd"' /etc/containerd/config.toml 2>/dev/null ||
+      sudo sed -i '1i root = "/home/containerd"' /etc/containerd/config.toml  # a top-level key must precede every [table]
+    sudo mkdir -p /etc/systemd/system/containerd.service.d
+    printf '[Unit]\nRequiresMountsFor=/home\n' | sudo tee /etc/systemd/system/containerd.service.d/10-home-mount.conf > /dev/null
     sudo systemctl daemon-reload
     echo "docker daemon.json updated — apply with: sudo systemctl restart docker (kills running containers)"
   fi

@@ -61,6 +61,9 @@ in
     # it drops every --action, and `notify`'s button never shows. This one, ahead
     # of /usr/bin on PATH, runs unconfined.
     libnotify
+    # canberra-gtk-play, which bin/rec plays the theme's warning sound with, and the theme that has it
+    libcanberra-gtk3
+    sound-theme-freedesktop
     loupe
     obsidian
     qdirstat
@@ -71,6 +74,8 @@ in
     chromium
     zathura
     texliveFull
+    pandoc
+    qpdf # merge, split, encrypt PDFs
     yubikey-manager # ykman
     yubioath-flutter # Yubico Authenticator: the keys' FIDO2 PIN and passkeys
   ];
@@ -96,6 +101,10 @@ in
   home.activation.updateDesktopDatabase = lib.hm.dag.entryAfter [ "linkGeneration" ] ''
     run ${pkgs.desktop-file-utils}/bin/update-desktop-database ${config.xdg.dataHome}/applications
   '';
+
+  # Vesktop replaces this symlink with a file of its own whenever it saves its
+  # settings, which would make every later switch refuse to clobber it.
+  home.file."${config.xdg.configHome}/vesktop/settings.json".force = true;
 
   xdg.desktopEntries.vesktop = {
     name = "Vesktop";
@@ -154,7 +163,6 @@ in
       "video/x-msvideo" = "mpv.desktop";
       "video/mpeg" = "mpv.desktop";
       "x-scheme-handler/obsidian" = "obsidian.desktop";
-      "text/html" = "firefox.desktop";
       "x-scheme-handler/http" = "firefox.desktop";
       "x-scheme-handler/https" = "firefox.desktop";
     };

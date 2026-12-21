@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+# tier: full-path (a recording in real time, against a made-up microphone)
+"""Record with bin/rec for some seconds of real time, from a microphone that hears the clock. Run it directly.
+
+The promises here: the files of a recording join with no gap and no repeat; what is said while paused is in no file;
+killed with SIGKILL at a random moment, a recording keeps everything up to about the last second and rec ls and rec
+path still find it; when ffmpeg alone stops, the file it was writing is listed and a notification says so;
+recording.json parses, with its whole shape, every time it is read; when the microphone goes away,
+the recording pauses, keeps what it has and raises a notification, which rec resume takes down; a microphone that
+sends nothing, or nothing but zeros, raises one within seconds while the recording goes on, and sound coming back
+takes it down, where a quiet room never raises it; the microphone going away and going silent each play one sound
+beside their notification, and coming back plays none; rec status counts the audio that arrived, never the clock.
+
+Files are cut every second here, where rec cuts them every minute, but for the kill.
+"""
+
+import json
+import os
+import random
+import signal
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from stage import AT_HOME, RATE, RODE, Stage, counts, jumps  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from check import check, finish, needs, until  # noqa: E402
+
+
+WARNING = "sound --id=dialog-warning --description=rec"
+"""The freedesktop sound theme's warning, as the stand-in logs it."""
+
+
+def sounds(stage: Stage) -> int:
+    """How often the stand-in for the sound player was called to play the desktop's warning sound."""
+    return stage.notified.read_text().splitlines().count(WARNING) if stage.notified.exists() else 0
+
+needs("ffmpeg", "ffprobe")
+NODES = AT_HOME + RODE
+
+
+def shape_of(recording: dict) -> list[str]:
+    """What is wrong with a recording.json, as the parent ticket gives its shape."""
+    wrong = [] if set(recording) == {"id", "machine", "microphone", "start", "end", "files"} else ["keys"]
+    for key in ("id", "machine", "microphone", "start"):
+        wrong += [] if isinstance(recording.get(key), str) else [key]
+    wrong += [] if recording.get("end") is None or isinstance(recording["end"], str) else ["end"]
+    for f in recording.get("files", []):
+        wrong += [] if set(f) == {"file", "start", "seconds"} and isinstance(f["seconds"], float) else ["file"]
+    return wrong
+
+
+class Reader(threading.Thread):
+    """Reads recording.json as fast as it can until told to stop, keeping what was wrong with each read."""
+
+    def __init__(self, folder: Path):
+        super().__init__(daemon=True)
+        self.path, self.reads, self.wrong, self.done = folder / "recording.json", 0, [], threading.Event()
+
+    def run(self):
+        while not self.done.is_set():
+            try:
+                text = self.path.read_text()
+            except FileNotFoundError:
+                continue
+            self.reads += 1
+            try:
+                self.wrong += shape_of(json.loads(text))
+            except json.JSONDecodeError as e:
+                self.wrong.append(f"half-written: {e}")
+
+
+def audio(stage: Stage, recording: dict) -> list[list[int]]:
+    folder = stage.data / recording["id"]
+    return [counts(folder / f["file"]) for f in recording["files"]]
+
+
+def at(iso: str) -> float:
+    return datetime.fromisoformat(iso).timestamp()
+
+
+# --- a pause
+
+stage = Stage(NODES, file_seconds=1)
+stage.rec()
+[running] = stage.recordings()
+reader = Reader(stage.data / running["id"])
+reader.start()
+time.sleep(2.5)
+stage.rec("toggle")
+paused = time.time()
+check("rec status exits 0 while paused", 0, stage.rec("status", "--quiet").returncode)
+time.sleep(0.8)
+resumed = time.time()
+stage.rec("toggle")
+time.sleep(1.5)
+stage.rec("stop")
+reader.done.set()
+reader.join()
+[recording] = stage.recordings()
+files = audio(stage, recording)
+joined = [s for f in files for s in f]
+steps = jumps(joined)
+check("a paused recording's files join with one jump, at the pause", 1, len(steps))
+starts = [(at(f["start"]), f["seconds"]) for f in recording["files"]]
+gaps = [b[0] - (a[0] + a[1]) for a, b in zip(starts, starts[1:])]
+check("what was said while paused is in no file", True, max(gaps) > resumed - paused)
+check("each file holds the seconds recording.json gives it, to 10 ms", [],
+      [(f["file"], f["seconds"], len(a) / RATE) for f, a in zip(recording["files"], files)
+       if abs(f["seconds"] - len(a) / RATE) > 0.01])
+check("the files' starts are a second apart, but across the pause", True,
+      sum(1 for a, b in zip(recording["files"], recording["files"][1:])
+          if abs(at(b["start"]) - at(a["start"]) - a["seconds"]) > 0.5) == 1)
+check(f"recording.json had its whole shape at each of {reader.reads} reads", [], reader.wrong[:3])
+
+# --- SIGKILL at a random moment
+
+seed = random.randrange(1 << 30)
+print(f"seed {seed}")
+after = random.Random(seed).uniform(1.5, 4)
+# Files of a minute, as rec cuts them, so the file being written when the kill comes holds all there is.
+stage = Stage(NODES)
+stage.rec()
+[running] = stage.recordings()
+began = at(running["start"])
+reader = Reader(stage.data / running["id"])
+reader.start()
+time.sleep(after)
+[recorder] = stage.running("_record")
+os.kill(recorder, signal.SIGKILL)
+killed = time.time()
+until(lambda: stage.rec("status", "--quiet").returncode == 1, "the recorder to be gone")
+reader.done.set()
+reader.join()
+[recording] = stage.recordings()
+files = audio(stage, recording)
+held = sum(len(f) for f in files) / RATE
+check(f"killed after {after:.2f} s, the recording keeps all but the last second", True, held > killed - began - 1)
+check("killed, its files join with no gap", [], jumps([s for f in files for s in f]))
+check("killed, it has an end", True, recording["end"] is not None)
+check("killed, nothing goes on recording", [], stage.running("pw-record") + stage.running("ffmpeg"))
+check("killed, rec path finds it", str(stage.data / recording["id"]), stage.rec("path", recording["id"]).stdout.strip())
+check(f"killed, recording.json had its whole shape at each of {reader.reads} reads", [], reader.wrong[:3])
+
+# --- ffmpeg stops mid-file, as it does when the disk fills
+
+# Files of a minute, so the one being written when ffmpeg stops is the only one there is.
+stage = Stage(NODES)
+stage.rec()
+until(lambda: json.loads(stage.rec("status", "--json").stdout)["seconds"] >= 2, "two seconds of audio")
+[cutter] = stage.running("ffmpeg")
+os.kill(cutter, signal.SIGKILL)
+until(lambda: json.loads(stage.rec("status", "--json").stdout)["state"] == "ffmpeg-failed",
+      "the recorder to see ffmpeg stop")
+check("ffmpeg stopping raises a notification that says so", True, "ffmpeg stopped" in stage.notified.read_text())
+check("and rec status says so", True, stage.rec("status").stdout.startswith("ffmpeg stopped writing "))
+[recording] = stage.recordings()
+check("the file ffmpeg was writing when it stopped is listed at once, with what it holds", (["0001.flac"], True),
+      ([f["file"] for f in recording["files"]], sum(map(len, audio(stage, recording))) / RATE >= 1.9))
+stage.rec("stop")
+
+# --- a file every 20 ms: recording.json is rewritten fifty times a second
+
+stage = Stage(NODES, file_seconds=0.02)
+stage.rec()
+[running] = stage.recordings()
+reader = Reader(stage.data / running["id"])
+reader.start()
+time.sleep(2)
+stage.rec("stop")
+reader.done.set()
+reader.join()
+[recording] = stage.recordings()
+check(f"rewritten {len(recording['files'])} times, recording.json had its whole shape at each of {reader.reads} reads",
+      [], reader.wrong[:3])
+
+# --- the microphone goes away
+
+stage = Stage(NODES, file_seconds=1)
+stage.rec()
+time.sleep(1.5)
+stage.gone.touch()
+until(lambda: json.loads(stage.rec("status", "--json").stdout)["state"] == "microphone-gone",
+      "the recorder to see the microphone go")
+check("a recording whose microphone went away is still open", 0, stage.rec("status", "--quiet").returncode)
+check("its microphone going away raises a notification", True,
+      any(line.startswith("raise rec ") for line in stage.notified.read_text().splitlines()))
+check("and plays one sound", 1, sounds(stage))
+stage.plug(AT_HOME)
+refused = stage.rec("resume")
+check("it does not resume while its microphone is away", (1, True),
+      (refused.returncode, "RØDE Wireless MICRO is not plugged in" in refused.stderr))
+stage.gone.unlink()
+stage.plug(NODES)
+check("it resumes once its microphone is back", 0, stage.rec("resume").returncode)
+check("resuming takes the notification down", "withdraw rec", stage.notified.read_text().splitlines()[-1])
+time.sleep(1.2)
+check("and the microphone coming back plays no sound", 1, sounds(stage))
+stage.rec("stop")
+[recording] = stage.recordings()
+files = audio(stage, recording)
+check("what was recorded before the microphone went is kept", True, sum(map(len, files)) / RATE > 2.2)
+check("the microphone going away cut the files where it went", 1, len(jumps([s for f in files for s in f])))
+
+# --- a microphone that sends no sound
+
+stage = Stage(NODES, file_seconds=1)
+stage.sends("nothing")
+stage.rec()
+time.sleep(1.5)
+status = json.loads(stage.rec("status", "--json").stdout)
+check("rec status counts the audio that arrived, not the time that passed", 0.0, status["seconds"])
+started = time.time()
+until(lambda: json.loads(stage.rec("status", "--json").stdout)["silent"], "rec status to say it hears nothing", 10)
+check("a microphone sending nothing is noticed within seconds", True, time.time() - started < 5)
+check("a microphone sending nothing raises a notification", "raise rec", " ".join(
+    stage.notified.read_text().splitlines()[-1].split()[:2]))
+check("rec status says so", True, "sends no sound" in stage.rec("status").stdout)
+time.sleep(2)
+check("and plays one sound, once", 1, sounds(stage))
+check("the recording goes on", "recording", json.loads(stage.rec("status", "--json").stdout)["state"])
+stage.sends("clock")
+until(lambda: not json.loads(stage.rec("status", "--json").stdout)["silent"], "rec status to hear sound again")
+check("sound coming back takes the notification down", "withdraw rec", stage.notified.read_text().splitlines()[-1])
+check("and plays no sound", 1, sounds(stage))
+stage.sends("zeros")
+until(lambda: json.loads(stage.rec("status", "--json").stdout)["silent"], "rec status to hear only zeros", 10)
+check("a microphone sending nothing but zeros raises a notification", 2, stage.notified.read_text().count("raise rec"))
+check("and plays a sound", 2, sounds(stage))
+check("zeros are audio that arrived", True, json.loads(stage.rec("status", "--json").stdout)["seconds"] > 3)
+stage.rec("stop")
+check("stopping takes the notification down", "withdraw rec", stage.notified.read_text().splitlines()[-1])
+
+stage = Stage(NODES, file_seconds=1)
+stage.sends("hiss")
+stage.rec()
+time.sleep(5)
+status = json.loads(stage.rec("status", "--json").stdout)
+stage.rec("stop")
+check("a quiet room raises no notification", False, stage.notified.exists() and "raise" in stage.notified.read_text())
+check("and plays no sound", 0, sounds(stage))
+check("a quiet room is no silence to rec status", False, status["silent"])
+
+finish()

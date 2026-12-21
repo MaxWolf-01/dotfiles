@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # tier: full-path (tmux)
+# runs outside the namespace: sudo, which refuses to run under the no_new_privs bubblewrap sets
 # Drive bin/job through every way a job can end. Run it directly; no framework.
 #
 # The contract under test is what a caller acts on: one exit code per outcome,
 # a wait that reports without ever touching the job it watched, a name that
-# stays taken until it is given back, and a log holding the command's output
+# stays taken while its job runs, and a log holding the command's output
 # and nothing else. The low-level wait form is here too, because dispatch-ctl
 # waits through it on state this script never created.
 
@@ -14,6 +15,16 @@ job="$(cd "$(dirname "${BASH_SOURCE[0]}")/../bin" && pwd)/job"
 export JOB_STATE_DIR
 JOB_STATE_DIR=$(mktemp -d)
 scratch=$(mktemp -d)
+# A tmux server of its own: on the user's, every job.test on the host shares the names job-jt-*, and a run that finds
+# its session taken by another leaves a job with no runner, which a wait then waits on for good.
+# Its panes run the login shell, as the user's server's do, not the dev shell's bash: the pane checks read the
+# output on lines of its own, where bash puts the first one after the prompt of a line typed before it showed.
+unset TMUX
+export TMUX_TMPDIR="$scratch/tmux" SHELL
+SHELL=$(getent passwd "$(id -un)" | cut -d: -f7)
+mkdir -p "$TMUX_TMPDIR"
+# A session of its own keeps the server up: tmux ends one whose last session closes, and a job started as it ends fails.
+tmux new-session -d -s keeps-server
 cleanup() {
     for s in $(tmux list-sessions -F '#S' 2>/dev/null | grep '^job-jt-' || true); do
         tmux kill-session -t "=$s" 2>/dev/null
@@ -25,6 +36,7 @@ cleanup() {
     # command still writing to it; tee ignores TERM, which is for the command.
     pkill -KILL -f "tee -a $JOB_STATE_DIR/" 2>/dev/null
     fake_notifications_stop
+    tmux kill-server 2>/dev/null
     rm -rf "$JOB_STATE_DIR" "$scratch"
 }
 trap cleanup EXIT
@@ -144,21 +156,21 @@ check "Ctrl-C in the pane waits to the command's own exit" 1 $?
 check "the status line keeps the exit the command chose" \
     "3" "$(sed -n 's/.*exit=\([0-9]*\).*/\1/p' "$JOB_STATE_DIR/jt-ctrlc/status")"
 
-"$job" run jt-ctrlc-plain -- sleep 6131 >/dev/null
+"$job" run jt-ctrlc-plain -- sleep "6131.$$" >/dev/null  # a fraction of its own, so the check below finds no other run's sleep
 tmux send-keys -t "=job-jt-ctrlc-plain:" C-c
 "$job" wait jt-ctrlc-plain --deadline 10 --interval 1 >/dev/null
 check "a command that takes Ctrl-C's default dies of it" \
     "130" "$(sed -n 's/.*exit=\([0-9]*\).*/\1/p' "$JOB_STATE_DIR/jt-ctrlc-plain/status")"
-check "and leaves nothing running" "" "$(pgrep -f 'sleep 6131')"
+check "and leaves nothing running" "" "$(pgrep -fx "sleep 6131.$$")"
 
 # --- the output is in the pane as well as the log
 
-pane() { tmux capture-pane -p -J -t "=job-$1:"; }
+pane() { tmux capture-pane -p -J -S - -t "=job-$1:"; }  # its history too: what scrolled out of a small pane is still in it
 
 # A human attaching to a job's session saw a blank pane, and once typed a
 # passphrase blind into a prompt it was not showing.
-"$job" run jt-pane -- bash -c 'echo to-stdout; echo to-stderr >&2; [ -t 1 ] || echo stdout-is-a-pipe; [ -t 2 ] || echo stderr-is-a-pipe' >/dev/null
-"$job" wait jt-pane --interval 1 >/dev/null
+"$job" run jt-pane -- bash -c 'echo to-stdout; echo to-stderr >&2; [ -t 1 ] || echo stdout-is-a-pipe; [ -t 2 ] || echo stderr-is-a-pipe; sleep 60' >/dev/null
+"$job" wait jt-pane --watch stderr-is-a-pipe --deadline 10 --interval 1 >/dev/null
 check "a job's stdout and stderr reach its log" \
     "to-stderr to-stdout" "$(grep -o 'to-std[a-z]*' "$JOB_STATE_DIR/jt-pane/log" | sort | paste -sd' ')"
 check "and its pane" \
@@ -189,7 +201,7 @@ check "a daemon the command started holds no copy of the job's output open" \
 kill "$(cat "$JOB_STATE_DIR/daemon.pid")"
 
 # --tty is for the prompt a human answers: the command reads the pane.
-CLAUDE_CODE_SESSION_ID=2feeb721-0000-4000-8000-000000000001 "$job" run jt-tty --tty -- bash -c '[ -t 0 ] && [ -t 1 ] && echo on-a-terminal; read -r -s -p "passphrase: " pw; echo; echo "read ${#pw} characters"; exit 7' >/dev/null
+CLAUDE_CODE_SESSION_ID=2feeb721-0000-4000-8000-000000000001 "$job" run jt-tty --tty -- bash -c '[ -t 0 ] && [ -t 1 ] && echo on-a-terminal; read -r -s -p "passphrase: " pw; echo; echo "read ${#pw} characters"; until [ -e "$1" ]; do sleep 0.1; done; exit 7' _ "$scratch/pane-read" >/dev/null
 "$job" wait jt-tty --watch 'passphrase:' --deadline 10 --interval 1 >/dev/null
 check "a --tty job shows its prompt" 3 $?
 check "its meta says it is a --tty job of the session that started it" \
@@ -200,6 +212,9 @@ check "naming its command" yes "$(shown | jq -r .body | grep -qF 'read -r -s -p'
 check "with a button that goes to its tmux session" '{"go":"Go to job-jt-tty"}' "$(shown | jq -c .actions)"
 tmux send-keys -t "=job-jt-tty:" -l hunter2
 tmux send-keys -t "=job-jt-tty:" Enter
+"$job" wait jt-tty --watch 'read 7 characters' --deadline 10 --interval 1 >/dev/null
+tty_pane=$(pane jt-tty)
+touch "$scratch/pane-read"
 "$job" wait jt-tty --deadline 10 --interval 1 >/dev/null
 check "a --tty job waits to its command's exit" 1 $?
 check "and its status line keeps the command's own code" \
@@ -222,7 +237,7 @@ await_shown 0 5 && passed "the notification goes when the runner is killed" ||
 kill $left 2>/dev/null
 check "the command had the pane's terminal and read what was typed into it" \
     "on-a-terminal
-read 7 characters" "$(pane jt-tty | grep -oE '^(on-a-terminal|read [0-9]+ characters)')"
+read 7 characters" "$(grep -oE '^(on-a-terminal|read [0-9]+ characters)' <<<"$tty_pane")"
 check "and the log holds a copy of what the pane showed" \
     "on-a-terminal
 passphrase: 
@@ -320,6 +335,29 @@ tmux kill-session -t "=job-jt-hangup"
 "$job" wait jt-hangup --deadline 10 --interval 1 >/dev/null
 check "a job whose session is killed ends, the command and what it started with it" "done|" \
     "$("$job" probe | awk '$1 == "jt-hangup" { print $2 }')|$(pgrep -f 'sleep 614[34]')"
+
+# --- a finished job's session closes, and its log stays
+
+session_gone() { # <job>: waits up to 5 s for its session to close
+    for _ in $(seq 50); do tmux has-session -t "=job-$1" 2>/dev/null || { echo closed; return; }; sleep 0.1; done
+    echo open
+}
+"$job" run jt-closes -- bash -c 'echo kept' >/dev/null
+"$job" wait jt-closes --interval 1 >/dev/null
+check "a finished job's session closes" closed "$(session_gone jt-closes)"
+check "and its log stays" kept "$(cat "$JOB_STATE_DIR/jt-closes/log")"
+"$job" run jt-closes-tty --tty -- bash -c 'exit 3' >/dev/null 2>&1
+check "so does a failed --tty job's" closed "$(session_gone jt-closes-tty)"
+
+# Someone reading the pane keeps it until they detach. The client is a pane of another session.
+"$job" run jt-watched -- bash -c 'until [ -e "$1" ]; do sleep 0.1; done' _ "$scratch/watched" >/dev/null
+tmux new-session -d -s viewer "env -u TMUX tmux attach -t '=job-jt-watched'"
+for _ in $(seq 50); do [ "$(tmux display-message -p -t "=job-jt-watched:" '#{session_attached}')" = 1 ] && break; sleep 0.1; done
+touch "$scratch/watched"
+"$job" wait jt-watched --interval 1 >/dev/null
+check "a session someone is attached to outlives its job" yes "$(sleep 1; tmux has-session -t "=job-jt-watched" 2>/dev/null && echo yes)"
+tmux detach-client -s "=job-jt-watched"
+check "and closes when they detach" closed "$(session_gone jt-watched)"
 
 # --- a finished name is replaced, a running one is refused
 
@@ -549,6 +587,7 @@ told jt-told
 check "a job that ends tells the agent that started it: its name, command and exit, nothing of its log" \
     "Job jt-told ended with exit 3 after … s: \`bash -c echo [redacted] 'true' exit 3 # and a comment long e…\`. \`job log jt-told\` shows its output." \
     "$(heard)"
+check "and its session closes once the message is typed" closed "$(session_gone jt-told)"
 
 JOB_REMIND_AT="1 2 30" as_agent "$job" run jt-reminded -- sleep 3 >/dev/null
 told jt-reminded
@@ -568,6 +607,13 @@ check "a message waits while the agent's input box holds a draft, and one it wai
 not typed: the input box in tmux pane $apane held something for 2s
 Job jt-drafted-held ended with exit 0 after … s: \`true\`. \`job log jt-drafted-held\` shows its output." \
     "$(heard)|$(kept_in jt-drafted-held)"
+as_agent "$job" run jt-leaves -- bash -c 'sleep 6145 >/dev/null 2>&1 & echo $!' >/dev/null
+"$job" wait jt-leaves --interval 1 >/dev/null
+tmux kill-session -t "=job-jt-leaves"
+told jt-leaves
+left=$(cat "$JOB_STATE_DIR/jt-leaves/log")
+check "a process a job left running outlives the session that closes after it" yes "$(kill -0 "$left" 2>/dev/null && echo yes)"
+kill "$left" 2>/dev/null
 as_agent "$job" run jt-drafted -- true >/dev/null
 "$job" wait jt-drafted --interval 1 >/dev/null
 tmux send-keys -t "$apane" C-u
@@ -632,6 +678,21 @@ asked=$(as_agent timeout 20 "$job" call jt-call-asks-spawned --no-window -- bash
 check "a call with no window whose command waits for input returns at once, and promises no message" \
     "$(asks_line jt-call-asks-spawned)" "$asked"
 "$job" rm jt-call-asks-spawned >/dev/null
+
+# --- log says how much of the log it shows, and where the rest is
+
+"$job" run jt-long -- seq 30 >/dev/null
+"$job" wait jt-long --interval 1 >/dev/null
+check "a log longer than shown says so, and how to read all of it" \
+    "-- log, last 20 of 30 lines; all of it: job log jt-long all, or the file $JOB_STATE_DIR/jt-long/log" \
+    "$("$job" log jt-long | grep '^-- log')"
+check "and all prints every line" 30 "$("$job" log jt-long all | grep -cx '[0-9]*')"
+"$job" run jt-long -- true >/dev/null
+check "log --prev says so of the previous run, and how to read all of it" \
+    "-- log, last 20 of 30 lines; all of it: job log jt-long all --prev, or the file $JOB_STATE_DIR/jt-long/prev/log" \
+    "$("$job" log jt-long --prev | grep '^-- log')"
+check "and all prints every line of it" 30 "$("$job" log jt-long all --prev | grep -cx '[0-9]*')"
+check "a log shown whole says that" "-- log, all 30 lines" "$("$job" log jt-long 40 --prev | grep '^-- log')"
 
 # --- usage errors are refused rather than guessed at
 
