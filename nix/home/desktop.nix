@@ -61,6 +61,9 @@ in
     # it drops every --action, and `notify`'s button never shows. This one, ahead
     # of /usr/bin on PATH, runs unconfined.
     libnotify
+    # canberra-gtk-play, which bin/rec plays the theme's warning sound with, and the theme that has it
+    libcanberra-gtk3
+    sound-theme-freedesktop
     loupe
     obsidian
     qdirstat

@@ -3,17 +3,11 @@
 # requires-python = ">=3.12"
 # dependencies = ["tyro>=1.0.14", "numpy", "opencv-python-headless>=5"]
 # ///
-"""Yoink a recorded talk from YouTube: its transcript with the slides in it, notes, and a report.
+"""The slides of a recorded talk, and when each was shown; `scribe slides` runs it.
 
-The talk lands in <output-dir>/<slug>/, the slug made from the video's title,
-as a scribe folder (`scribe --help`): <slug>.md is the transcript with each
-slide where it appeared, analysis.md the notes and statistics, report.html both
-with the audio.
-yoink-talk adds:
-
-- slides/: one JPEG per slide, named <slug>-<number>-<time it appeared>.jpg, so
-  a wikilink to one is unique across the vault
-- figures.json: every appearance of a slide in order, which scribe places
+Writes one JPEG per distinct slide into --out, named <name>-<number>-<time it appeared>.jpg so
+a wikilink to one is unique across the vault, and prints every appearance in order as
+[{"s": seconds, "file": "<out>/<file>"}], the figures `scribe page` places in the transcript.
 
 A slide is a stretch of at least two seconds in which the picture holds still.
 A camera inset that keeps moving beside the slide throughout the talk, as
@@ -24,179 +18,46 @@ referenced again, not saved twice. Video playing inside a slide, a blank
 screen and camera footage of people, the speaker filling the frame or a
 podcast's hosts, give no slide; a portrait on a slide does. Faces are found
 with OpenCV's YuNet model, which the first run downloads into ~/.cache.
-With --no-slides only the audio is downloaded, for a talk whose picture adds
-nothing.
-
-ElevenLabs Scribe transcribes, through `with-secrets elevenlabs scribe run`,
-which charges by the hour of audio; scribe.log records what each run cost.
-The downloaded audio is deleted once scribe has made audio.opus from it.
-A second run skips each step that already has its output, a download included;
-on a folder with notes it only renders the folder again.
-
-YouTube refuses some VPN addresses. When the download fails here, it is
-retried on pc, which leaves through the home connection, and copied back.
-
-Examples:
-
-    yoink-talk https://www.youtube.com/watch?v=-9IUXzQN_Sc
-    yoink-talk https://youtu.be/-9IUXzQN_Sc --names "Jeff Clune" --keyterms MAP-Elites POET
-    yoink-talk https://youtu.be/-9IUXzQN_Sc --via pc --keep-video
-    yoink-talk https://youtu.be/ZAzWPE9CItg --no-slides
 """
 
 import hashlib
 import json
-import re
-import shlex
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated
 
 import cv2
 import numpy as np
 import tyro
 
-LIBRARY = Path.home() / "Documents" / "library"
-SCRIBE = Path(__file__).resolve().parent / "scribe"
-REMOTE_HOST = "pc"
-VIDEO_FORMAT = "bv*[height<=1080][vcodec^=avc1]/bv*[height<=1080]"
-"""H.264 first: it decodes several times faster than AV1 or VP9 at the same size."""
-AUDIO_FORMAT = "ba[ext=m4a]/ba"
-DESCRIPTION_LONGEST = 4000
-"""Characters of the video's description scribe is given; the guests come first, the sponsors and links last."""
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scribe.common import hms  # noqa: E402
 
 
 @dataclass
+
+
 class Args:
-    url: Annotated[str, tyro.conf.Positional]
-    """The talk's YouTube URL."""
-    output_dir: Path = LIBRARY
-    """Parent directory. The talk lands in <output-dir>/<slug>/."""
-    name: str = ""
-    """Directory and file name to use instead of the slug of the video's title."""
-    names: list[str] = field(default_factory=list)
-    """People likely speaking, spelled right; passed to `scribe run --names`."""
-    keyterms: list[str] = field(default_factory=list)
-    """Words the transcription should expect; passed to `scribe run --keyterms`, which then costs 20% more."""
-    via: Literal["auto", "here", "pc"] = "auto"
-    """Where to download from. auto tries here, then pc."""
-    keep_video: bool = False
-    """Keep the downloaded video in cache/ once the slides are out of it."""
-    slides: bool = True
-    """Find the slides in the video. --no-slides skips the video and transcribes the audio alone."""
+    video: Annotated[Path, tyro.conf.Positional]
+    """The talk's video."""
+    out: Path = Path("slides")
+    """The folder the slides are written to."""
+    name: str = "slide"
+    """What each slide's file name starts with."""
 
 
 def main() -> None:
     args = tyro.cli(Args, description=__doc__)
-    meta, where = video_meta(args.url, args.via)
-    folder = args.output_dir.expanduser() / (args.name or slug(meta["title"]))
-    claim(folder, meta)
-    say(f"{meta['title']} ({hms(meta['duration'])}) -> {folder}")
-
-    figures = folder / "figures.json"
-    if args.slides and not figures.exists():
-        video = cached(folder / "cache", "video")
-        if not video:
-            say("downloading the video")
-            video = download(meta, VIDEO_FORMAT, folder / "cache", "video", where, args.via)
-        say("finding the slides")
-        write_slides(video, find_slides(video), folder)
-        if not args.keep_video:
-            video.unlink()
-    if figures.exists():
-        shown = json.loads(figures.read_text())
-        say(f"{len(shown)} slides shown, {len({s['file'] for s in shown})} distinct")
-
-    if (folder / "analysis.json").exists():
-        run([str(SCRIBE), "render", str(folder)], "rendering the folder")
-        print(folder)
-        return
-    audio = cached(folder / "cache", "audio")
-    if not audio:
-        say("downloading the audio")
-        audio = download(meta, AUDIO_FORMAT, folder / "cache", "audio", where, args.via)
-    up = meta["upload_date"]
-    scribe = ["with-secrets", "elevenlabs", str(SCRIBE), "run", str(audio), "--out", str(folder), "--no-copy-recording",
-              "--url", meta["webpage_url"], "--date", f"{up[:4]}-{up[4:6]}-{up[6:]}"]
-    scribe += [*(["--names", *args.names] if args.names else []), *(["--keyterms", *args.keyterms] if args.keyterms else [])]
-    scribe += ["--context", f"YouTube title: {meta['title']}\nChannel: {meta['channel']}\nDescription:\n{meta['description'][:DESCRIPTION_LONGEST]}"]
-    if subprocess.run(scribe, stdout=subprocess.DEVNULL).returncode:
-        die(f"scribe failed; its message is above, and {folder / 'scribe.log'} has the details. "
-            "Run yoink-talk again once it is fixed: the slides and the audio are kept, and a transcription scribe received is cached.")
-    audio.unlink()
-    print(folder)
-
-
-# ---------------------------------------------------------------- the video
-
-
-def video_meta(url: str, via: str) -> tuple[dict, str]:
-    """The video's title, upload date, duration, channel, description and canonical URL, and the host YouTube
-    answered on: here, unless via says pc or YouTube refuses this machine."""
-    cmd = ["yt-dlp", "-J", "--no-warnings", url]
-    if via != "pc":
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode == 0:
-            return pick_meta(r.stdout), "here"
-        why = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else f"yt-dlp exited {r.returncode}"
-        if via == "here":
-            die(f"reading the video's details failed: {why}")
-        say(f"YouTube refused this machine ({why}); downloading on {REMOTE_HOST}")
-    return pick_meta(run(["ssh", REMOTE_HOST, shlex.join(cmd)], f"reading the video's details on {REMOTE_HOST}")), REMOTE_HOST
-
-
-def pick_meta(info: str) -> dict:
-    data = json.loads(info)
-    return {k: data.get(k) or "" for k in ("id", "title", "upload_date", "duration", "channel", "description", "webpage_url")}
-
-
-def claim(folder: Path, meta: dict) -> None:
-    """The folder belongs to this video from now on; one holding another video is refused."""
-    record = folder / "cache" / "talk.json"
-    if record.exists():
-        other = json.loads(record.read_text())
-        if other["id"] != meta["id"]:
-            die(f"{folder} holds another talk, {other['webpage_url']}. Pick another --name.")
-    elif folder.exists() and any(folder.iterdir()):
-        die(f"{folder} exists and is not a yoink-talk folder. Pick another --name.")
-    record.parent.mkdir(parents=True, exist_ok=True)
-    record.write_text(json.dumps(meta, ensure_ascii=False, indent=1))
-
-
-def cached(into: Path, stem: str) -> Path | None:
-    """The stream an earlier run downloaded as into/stem.<ext>; an interrupted download does not count."""
-    return next((p for p in into.glob(f"{stem}.*") if p.suffix not in (".part", ".ytdl")), None)
-
-
-def download(meta: dict, fmt: str, into: Path, stem: str, where: str, via: str) -> Path:
-    """One stream of the video, saved as into/stem.<ext>; downloaded on `where` and copied here.
-    YouTube can refuse a download here after answering for the video's details, so auto tries pc then too."""
-    into.mkdir(parents=True, exist_ok=True)
-    cmd = ["yt-dlp", "-q", "--no-warnings", "--no-simulate", "--print", "after_move:filepath", "-f", fmt]
-    if where == "here":
-        r = subprocess.run([*cmd, "-o", f"{into / stem}.%(ext)s", meta["webpage_url"]], capture_output=True, text=True)
-        if r.returncode == 0:
-            return Path(r.stdout.strip().splitlines()[-1])
-        why = r.stderr.strip()[-800:] or f"yt-dlp exited {r.returncode}"
-        if via == "here":
-            die(f"downloading {fmt} failed: {why}")
-        say(f"YouTube refused this machine ({why.splitlines()[-1]}); downloading on {REMOTE_HOST}")
-        where = REMOTE_HOST
-    remote_dir = f"/var/tmp/yoink-talk-{meta['id']}"
-    out = run(["ssh", where, shlex.join([*cmd, "-o", f"{remote_dir}/{stem}.%(ext)s", meta["webpage_url"]])],
-              f"downloading {fmt} on {where}")
-    remote = out.strip().splitlines()[-1]
-    local = into / Path(remote).name
-    part = local.with_name(local.name + ".part")
-    run(["scp", "-q", f"{where}:{remote}", str(part)], f"copying {local.name} from {where}")
-    part.replace(local)
-    run(["ssh", where, shlex.join(["rm", "-r", remote_dir])], f"removing {remote_dir} on {where}")
-    return local
+    if not args.video.is_file():
+        die(f"no such video: {args.video}")
+    say("finding the slides")
+    print(json.dumps(write_slides(args.video, find_slides(args.video), args.out, args.name), indent=1))
 
 
 # ---------------------------------------------------------------- slides
+
 
 FPS = 2
 """Frames a second compared; a slide shown for less than HOLD frames of these is missed."""
@@ -232,9 +93,11 @@ FACE_EVERY = 4
 """Frames between two looked at for faces; those between take the verdict of the nearer one."""
 CUT = 0.3
 """A frame in which more than this share of the pixels changed starts a new shot."""
-FACE_MODEL = Path.home() / ".cache" / "yoink-talk" / "face_detection_yunet_2023mar.onnx"
+FACE_MODEL = Path.home() / ".cache" / "scribe" / "face_detection_yunet_2023mar.onnx"
 FACE_MODEL_URL = ("https://github.com/opencv/opencv_zoo/raw/f12e12798e8314f7c074a6656816c048dcc95b7a"
                   "/models/face_detection_yunet/face_detection_yunet_2023mar.onnx")
+
+
 FACE_MODEL_SHA256 = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
 
 
@@ -402,10 +265,10 @@ def local_std(a: np.ndarray, r: int = 3) -> np.ndarray:
     return np.sqrt(np.maximum(mean(a * a) - mean(a) ** 2, 0))
 
 
-def write_slides(video: Path, shown: list[dict], folder: Path) -> None:
-    """Each distinct slide as a full-size JPEG in slides/, and figures.json listing every
-    appearance. A slide shown again points at the file saved the first time."""
-    (folder / "slides").mkdir(parents=True, exist_ok=True)
+def write_slides(video: Path, shown: list[dict], out: Path, name: str) -> list[dict]:
+    """Each distinct slide as a full-size JPEG in out, and every appearance in order. A slide shown
+    again points at the file saved the first time."""
+    out.mkdir(parents=True, exist_ok=True)
     files: list[str] = []
     saved = 0
     for s in shown:
@@ -413,15 +276,11 @@ def write_slides(video: Path, shown: list[dict], folder: Path) -> None:
             files.append(files[s["again"]])
             continue
         saved += 1
-        name = f"slides/{folder.name}-{saved:03}-{hms(s['s']).replace(':', '-')}.jpg"
+        file = str(out / f"{name}-{saved:03}-{hms(s['s']).replace(':', '-')}.jpg")
         run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", f"{s['frame_s']:.2f}", "-i", str(video), "-frames:v", "1", "-q:v", "2",
-             str(folder / name)], f"saving slide {name}")
-        files.append(name)
-    index = [{"s": s["s"], "file": f} for s, f in zip(shown, files)]
-    (folder / "figures.json").write_text(json.dumps(index, indent=1))
-
-
-# ---------------------------------------------------------------- helpers
+             file], f"saving slide {file}")
+        files.append(file)
+    return [{"s": s["s"], "file": f} for s, f in zip(shown, files)]
 
 
 def run(cmd: list[str], what: str) -> str:
@@ -439,22 +298,8 @@ def say(text: str) -> None:
 
 
 def die(text: str):
-    sys.exit(f"yoink-talk: {text}")
-
-
-def hms(t: float) -> str:
-    """Seconds as m:ss or h:mm:ss, rounded down as a player's clock is."""
-    t = int(t)
-    h, m, s = t // 3600, t % 3600 // 60, t % 60
-    return f"{h}:{m:02}:{s:02}" if h else f"{m}:{s:02}"
-
-
-def slug(text: str) -> str:
-    return "-".join(re.sub(r"[^a-z0-9]+", " ", text.lower()).split()) or "talk"
+    sys.exit(f"scribe slides: {text}")
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        die("interrupted; a second run picks up where this one stopped")
+    main()
