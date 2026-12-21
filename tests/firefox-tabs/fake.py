@@ -17,7 +17,6 @@ class FakeFirefox:
 
     def __init__(self, path: Path, tabs: list[dict]):
         self.tabs, self.asked = tabs, []
-        self.before_apply = lambda: None
         path.parent.mkdir(parents=True, mode=0o700)
         self.sock = socket.socket(socket.AF_UNIX)
         self.sock.bind(str(path))
@@ -34,8 +33,6 @@ class FakeFirefox:
     def answer(self, ask: dict) -> dict:
         cmd = ask["cmd"]
         if cmd == "list":
-            if len([a for a in self.asked if a["cmd"] == "list"]) == 1:
-                self.before_apply()  # the second list is the one the apply makes
             self.asked.append(ask)
             return {"ok": True, "tabs": [dict(t) for t in self.tabs]}
         self.asked.append(ask)
