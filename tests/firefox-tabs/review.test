@@ -1,0 +1,169 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: fast
+# /// script
+# requires-python = ">=3.11"
+# ///
+"""Drive `bin/firefox-tabs review` against a fake Firefox on the channel's socket, in a home of its own, and post to
+its page as the page does. Run it directly; no framework.
+
+Firefox is fake.py's: live.test holds the real one to the channel.
+
+Example:
+
+    tests/firefox-tabs/review.test
+"""
+
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.dont_write_bytecode = True  # fake.py sits in the checkout
+from check import check, finish
+from fake import FakeFirefox, propose, tab
+
+REPO = Path(__file__).resolve().parents[2]
+CLI = REPO / "bin" / "firefox-tabs"
+
+
+def post(url: str, body: dict, **headers) -> tuple[int, str]:
+    data = json.dumps(body).encode()
+    ask = urllib.request.Request(url, data=data, method="POST", headers={"Content-Type": "application/json", **headers})
+    try:
+        with urllib.request.urlopen(ask, timeout=30) as reply:
+            return reply.status, reply.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    home = Path(tmp)
+    env = {**os.environ, "HOME": str(home),
+           "UV_CACHE_DIR": os.environ.get("UV_CACHE_DIR") or str(Path.home() / ".cache/uv"),
+           "UV_PYTHON_INSTALL_DIR": os.environ.get("UV_PYTHON_INSTALL_DIR")
+           or str(Path.home() / ".local/share/uv/python")}
+    dup = "https://www.pnas.org/doi/10.1073/pnas.1"
+    script = "Notes </script><!-- on scripts"
+    firefox = FakeFirefox(home / ".local/state/firefox-tabs/socket", [
+        tab(1, "https://a.example.org/", title="Alpha"), tab(2, dup, title="PNAS"), tab(3, dup, title="PNAS"),
+        tab(4, "https://ocw.mit.edu/", title="MIT"), tab(5, "https://b.example.org/", window=2, title="Beta"),
+        tab(6, "https://c.example.org/a(b)", title="Gamma [draft]"), tab(7, "https://d.example.org/", title="Delta"),
+        tab(9, "https://e.example.org/", title="Epsilon"), tab(10, "https://f.example.org/", title=script),
+        tab(11, "https://g.example.org/later", title="Eta"), tab(12, "https://h.example.org/", title="Theta")])
+    proposals = home / "proposals.json"
+
+    def review(*args: str) -> subprocess.Popen:
+        return subprocess.Popen([str(CLI), "review", str(proposals), "--no-open", *args], env=env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    no_url = propose(9, "", "close")
+    del no_url["url"]
+    proposals.write_text(json.dumps([
+        {**propose(1, "https://a.example.org/", "close"), "reason": "x" * 79},
+        {**propose(2, dup, "close"), "reason": "x" * 301},
+        propose(2, dup, "keep"),
+        propose(4, "https://ocw.mit.edu/", "group"),
+        propose(6, "https://c.example.org/a(b)", "save", to="~/to-read.md"),
+        propose(7, "https://d.example.org/", "archive"),
+        propose([3, 4], dup, "close"),
+        propose("10", "https://f.example.org/", "close"),
+        no_url,
+        "close tab 11"]))
+    refused = review()
+    out, err = refused.communicate(timeout=60)
+    check("a malformed set is refused whole, every fault named, and no page is served",
+          (1, ["proposal 1 (tab 1) has a reason of 79 characters, not 80 to 300",
+               "proposal 2 (tab 2) has a reason of 301 characters, not 80 to 300",
+               "proposal 3 (tab 2) names a tab another proposal names",
+               "proposal 4 (tab 4) groups under no name",
+               "proposal 5 (tab 6) has action 'save', not one of close, group, jarvis, keep",
+               "proposal 6 (tab 7) has action 'archive', not one of close, group, jarvis, keep",
+               "proposal 7 names no tab id", "proposal 8 names no tab id", "proposal 9 (tab 9) has no url",
+               "proposal 10 is no object"], False, []),
+          (refused.returncode, [line.strip() for line in err.splitlines()[1:]], "http://" in err,
+           [a["cmd"] for a in firefox.asked]))
+
+    handed = home / "data/firefox-tabs-handed.jsonl"
+    firefox.refused_groups.add("later")
+    proposals.write_text(json.dumps([
+        {**propose(2, dup, "close"), "reason": "x" * 80},
+        propose(3, dup, "keep"),
+        propose(4, "https://ocw.mit.edu/", "group", name="courses"),
+        propose(5, "https://b.example.org/", "group", name="courses"),
+        {**propose(6, "https://c.example.org/a(b)", "jarvis"), "reason": "x" * 300},
+        propose(7, "https://d.example.org/", "close"),
+        propose(8, "https://gone.example.org/", "close"),
+        propose(1, "https://a.example.org/", "close"),
+        propose(9, "https://e.example.org/", "close"),
+        propose(10, "https://f.example.org/", "close"),
+        propose(11, "https://g.example.org/", "close"),
+        propose(12, "https://h.example.org/", "group", name="later")]))
+    started = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    served = review("--json")
+    line = served.stderr.readline()
+    address = re.search(r"http://\S+", line).group(0)
+    page = urllib.request.urlopen(address, timeout=30).read().decode()
+    check("a title holding </script> or <!-- leaves the page's one script element whole", (1, False),
+          (page.count("</script>"), "<!--" in page))
+    shown = json.loads(re.search(r"const PROPOSALS = (.*);\n", page).group(1))
+    check("the page holds every proposal with its tab's title, a reason of 80 or 300 characters among them, one whose "
+          "tab closed before it shown as gone, and one whose tab moved on as changed",
+          [("PNAS", "open"), ("PNAS", "open"), ("MIT", "open"), ("Beta", "open"), ("Gamma [draft]", "open"),
+           ("Delta", "open"), ("https://gone.example.org/", "gone"), ("Alpha", "open"), ("Epsilon", "open"),
+           (script, "open"), ("Eta", "changed"), ("Theta", "open")],
+          [(p["title"], p["state"]) for p in shown])
+
+    host, port = re.match(r"http://([^:/]+):(\d+)", address).groups()
+    idle = socket.create_connection((host, int(port)))  # a connection a browser opens and never uses
+    check("a post from a page of another origin is refused", 403,
+          post(address + "apply", {"accepted": [2]}, Origin="https://evil.example.org")[0])
+    idle.close()
+    check("a post naming this machine by another name is refused", 403,
+          post(address + "apply", {"accepted": [2]}, Host=f"evil.example.org:{port}")[0])
+    check("a post without the page's path is refused", 403,
+          post(f"http://{host}:{port}/apply", {"accepted": [2]})[0])
+    check("a post that names no set is refused", 400, post(address + "apply", {}, Origin=f"http://{host}:{port}")[0])
+    check("and none of them reached Firefox", ["list"], [a["cmd"] for a in firefox.asked])
+
+    firefox.tabs = [t for t in firefox.tabs if t["id"] != 9]  # max closed it himself after the page opened
+    next(t for t in firefox.tabs if t["id"] == 1)["url"] = "https://a.example.org/next"  # and moved on in this one
+    # All but 7, which max took out; the page offers no box for 3 (keep), 8 (gone) or 11 (changed).
+    accepted = [2, 4, 5, 6, 8, 1, 9, 10, 12]
+    status, body = post(address + "apply", {"accepted": accepted}, Origin=f"http://{host}:{port}")
+    out, _ = served.communicate(timeout=60)
+    outcomes = {o["tab"]: (o["outcome"], o["detail"]) for o in json.loads(out)}
+    check("applying answers the page with what became of each proposal, and the command prints the same and exits",
+          (200, json.loads(body), 0), (status, json.loads(out), served.returncode))
+    check("each proposal's outcome: done where applied, taken out, kept, gone or changed where its tab was, and failed "
+          "where its action was refused, the other actions done all the same",
+          {2: ("done", None), 3: ("kept", None), 4: ("done", None), 5: ("done", None), 6: ("done", None),
+           7: ("taken out", None), 8: ("gone", "no open tab has its id"),
+           1: ("changed", "it shows https://a.example.org/next now"), 9: ("gone", "no open tab has its id"),
+           10: ("done", None), 11: ("changed", "it shows https://g.example.org/later now"),
+           12: ("failed", "cannot make the group later")},
+          outcomes)
+    now = {t["id"]: t for t in firefox.tabs}
+    check("of the two tabs on one URL, only the one proposed for closing is closed", (False, True), (2 in now, 3 in now))
+    check("the tab max took out, those that changed since the sort, and the one whose group was refused stay open, "
+          "that one in no group", (True, True, True, True, None), (7 in now, 1 in now, 11 in now, 12 in now, now[12]["group"]))
+    check("the group's tabs are moved into its first tab's window and grouped under its name",
+          [(1, "courses"), (1, "courses")], [(now[i]["window"], now[i]["group"]) for i in (4, 5)])
+    lines = [json.loads(line) for line in handed.read_text().splitlines()]
+    check("a tab handed to Jarvis is a line of its URL, its title and the reason, its file made, and the tab closed",
+          ([{"url": "https://c.example.org/a(b)", "title": "Gamma [draft]", "reason": "x" * 300}], False),
+          ([{k: v for k, v in line.items() if k != "handed"} for line in lines], 6 in now))
+    check("the line says when it was handed, in UTC", True,
+          lines[0]["handed"].endswith("+00:00") and lines[0]["handed"] >= started)
+    check("no request named a tab other than those accepted and still as proposed", {2, 4, 5, 6, 10, 12},
+          {i for a in firefox.asked if a["cmd"] != "list" for i in a["ids"]})
+
+finish()
