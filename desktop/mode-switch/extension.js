@@ -120,7 +120,9 @@ class Switch extends PanelMenu.Button {
     }
 
     _ran(name, ok, output) {
-        if (!ok)
+        if (ok)
+            this._current = name;
+        else
             Main.notify('Mode', output.trim().split('\n').pop() || `mode ${name} failed`);
         this._pending = null;
         const next = this._next;
@@ -213,15 +215,15 @@ function state(name, current, pending, next) {
     return '';
 }
 
-function limits({fan_rpm, fan_duty, ac_watts, battery_watts}) {
+function limits({fan_rpm, ac_watts, battery_watts}) {
     const watts = w => {
         const [sustained, burst] = w.split('/');
         return sustained === burst ? `${sustained} W` : `${sustained} W sustained, ${burst} W bursts`;
     };
     return [
-        fan_rpm ? `fans at most about ${fan_rpm.toLocaleString('en')} rpm` : `fans at most duty ${fan_duty} of 255`,
+        `fans at most about ${fan_rpm.toLocaleString('en')} rpm`,
         `CPU on AC: ${watts(ac_watts)}`,
-        `CPU on battery: ${battery_watts ? watts(battery_watts) : "the firmware's 30-40 W"}`,
+        `CPU on battery: ${battery_watts ? watts(battery_watts) : "the firmware's limits"}`,
     ];
 }
 
