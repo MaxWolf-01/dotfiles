@@ -3,6 +3,7 @@
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
+    nixpkgs-agy.url = "github:nixos/nixpkgs/master";
     home-manager = {
       url = "github:nix-community/home-manager";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -33,10 +34,12 @@
     };
   };
 
-  outputs = { self, nixpkgs, home-manager, rime, disko, catppuccin, greyline, ... }@inputs:
+  outputs = { self, nixpkgs, nixpkgs-agy, home-manager, rime, disko, catppuccin, greyline, ... }@inputs:
     let
       system = "x86_64-linux";
-      overlay = import ./nix/pkgs/overlay.nix;
+      overlay = final: _: {
+        antigravity-cli = final.callPackage "${nixpkgs-agy}/pkgs/by-name/an/antigravity-cli/package.nix" { };
+      };
       pkgs = import nixpkgs {
         inherit system;
         config.allowUnfree = true;
