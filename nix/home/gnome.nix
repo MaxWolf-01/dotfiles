@@ -22,6 +22,8 @@
   xdg.dataFile."gnome-shell/extensions/update-dot@maxwolf-01".source = ../../desktop/update-dot;
   # The quota spender on pc (bin/quota-spender), followed over ssh.
   xdg.dataFile."gnome-shell/extensions/spender-dot@maxwolf-01".source = ../../desktop/spender-dot;
+  # The laptop mode switch (bin/mode).
+  xdg.dataFile."gnome-shell/extensions/mode-switch@maxwolf-01".source = ../../desktop/mode-switch;
 
   dconf.settings = {
     "org/gnome/shell/keybindings" = {
@@ -51,6 +53,8 @@
         "vpn-dot@maxwolf-01"
         "update-dot@maxwolf-01"
         "spender-dot@maxwolf-01"
+        # Last: each of these goes to the left end of the bar's right side, so the switch stays apart from the dots.
+        "mode-switch@maxwolf-01"
       ];
       # The order is what switch-to-application-N counts; Ghostty stays first.
       favorite-apps = [

@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# tier: full-path (a headless GNOME Shell)
+# Drive the mode switch inside a headless GNOME Shell. Run it directly; no framework.
+#
+# Set up as tests/vpn-dot.test is, whose header says why: its own session bus,
+# home and runtime directory, and an environment built from nothing. The shell
+# is the system's, or the one on PATH where the system has none
+# (`XDG_DATA_DIRS=$(nix build --no-link --print-out-paths nixpkgs#adwaita-icon-theme)/share
+# nix shell nixpkgs#gnome-shell nixpkgs#glib.bin nixpkgs#dbus nixpkgs#jq -c tests/mode-switch.test`).
+# Settings go through GSettings' keyfile backend, which needs no dconf.
+#
+# `mode` is a stub: `mode <name>` writes the file as bin/mode does, and
+# `mode list` runs the real bin/mode, whose table is the tooltips' oracle.
+# MODE_ROOT puts /run/laptop-mode under the test's directory.
+
+set -uo pipefail
+
+. "$(dirname "${BASH_SOURCE[0]}")/check.sh"
+
+if [ -z "${MODE_SWITCH_TEST_DIR:-}" ]; then
+    shell=/usr/bin/gnome-shell
+    [ -x "$shell" ] || shell=$(command -v gnome-shell) || skip "no GNOME Shell in /usr/bin or on PATH"
+    path="$(dirname "$shell"):/usr/bin:/bin"
+    for tool in bash base64 dbus-run-session gdbus jq sleep; do
+        found=$(PATH="$path:$PATH" command -v "$tool") || skip "$tool is not on PATH"
+        path="$path:$(dirname "$found")"
+    done
+    # The system's shell finds the icon theme in /usr/share; one from PATH where
+    # its caller says (XDG_DATA_DIRS).
+    data_dirs=/usr/local/share:/usr/share
+    [ "$shell" = /usr/bin/gnome-shell ] || data_dirs=${XDG_DATA_DIRS:-$data_dirs}
+    t=$(mktemp -d)
+    trap 'rm -rf "$t"' EXIT
+    mkdir -p "$t/home/bin" "$t/root/run" "$t/run" "$t/config/glib-2.0/settings" "$t/cache" "$t/data"
+    chmod 700 "$t/run"
+    env -i MODE_SWITCH_TEST_DIR="$t" MODE_SWITCH_SHELL="$shell" LANG=C.UTF-8 PATH="$path" \
+        HOME="$t/home" XDG_RUNTIME_DIR="$t/run" XDG_CONFIG_HOME="$t/config" \
+        XDG_CACHE_HOME="$t/cache" XDG_DATA_HOME="$t/data" XDG_DATA_DIRS="$data_dirs" GSETTINGS_BACKEND=keyfile MODE_ROOT="$t/root" \
+        dbus-run-session -- "${BASH_SOURCE[0]}" 2> "$t/session.log"
+    exit $?
+fi
+
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+uuid="mode-switch@maxwolf-01"
+t="$MODE_SWITCH_TEST_DIR"
+state="$MODE_ROOT/run/laptop-mode"
+trap 'kill "${shell_pid:-}" 2>/dev/null' EXIT
+
+mkdir -p "$t/data/gnome-shell/extensions/unsafe@test"
+cp -r "$repo/desktop/mode-switch" "$t/data/gnome-shell/extensions/$uuid"
+cat > "$t/data/gnome-shell/extensions/unsafe@test/metadata.json" <<JSON
+{"uuid": "unsafe@test", "name": "unsafe", "description": "test helper", "shell-version": ["50"]}
+JSON
+cat > "$t/data/gnome-shell/extensions/unsafe@test/extension.js" <<'JS'
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+export default class Unsafe extends Extension {
+    enable() { global.context.unsafe_mode = true; }
+    disable() {}
+}
+JS
+# While $t/hold exists a `mode <name>` is still running; $t/exit is how it ends.
+cat > "$t/home/bin/mode" <<SH
+#!/bin/sh
+[ "\$1" = list ] && exec "$repo/bin/mode" "\$@"
+echo "mode \$*" >> "$t/calls"
+while [ -e "$t/hold" ]; do sleep 0.1; done
+[ "\$(cat "$t/exit")" = 0 ] || { echo "mode: \$1 applied in part: the writes above did not take" >&2; exit 1; }
+echo "\$1" > "$state"
+SH
+chmod +x "$t/home/bin/mode"
+echo 0 > "$t/exit"
+: > "$t/calls"
+echo quiet > "$state"
+
+# The shell checks an extension's shell-version against its own, which a
+# shell from nixpkgs runs ahead of.
+cat > "$t/config/glib-2.0/settings/keyfile" <<INI
+[org/gnome/shell]
+disable-user-extensions=false
+disable-extension-version-validation=true
+enabled-extensions=['unsafe@test', '$uuid']
+INI
+"$MODE_SWITCH_SHELL" --headless --no-x11 --virtual-monitor 1280x720 > "$t/shell.log" 2>&1 &
+shell_pid=$!
+
+js() {
+    gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell -m org.gnome.Shell.Eval "$1" 2>/dev/null |
+        sed -E "s/^\(true, '\"?//; s/\"?'\)$//"
+}
+# Checks what a command prints once it prints what is expected, or once the
+# deadline passes on a switch that never gets there: what's in the shell
+# happens on events the test cannot wait on from outside.
+eventually() { # what expected command...
+    local what="$1" expected="$2" actual
+    shift 2
+    for _ in $(seq 100); do
+        actual=$("$@")
+        [ "$actual" = "$expected" ] && break
+        sleep 0.1
+    done
+    check "$what" "$expected" "$actual"
+}
+sw="Main.panel.statusArea['$uuid']"
+filled() { js "Object.keys($sw._buttons).filter(n => $sw._buttons[n].checked).join(',')"; }
+last_call() { tail -n 1 "$t/calls"; }
+click() { js "$sw._buttons['$1'].emit('clicked', 1)" > /dev/null; }
+# A mode's tooltip, as keyboard focus on its button brings it up.
+tooltip() {
+    js "$sw._buttons['$1'].grab_key_focus()" > /dev/null
+    for _ in $(seq 50); do
+        [ "$(js "$sw._label.visible")" = true ] && break
+        sleep 0.1
+    done
+    js "GLib.base64_encode(new TextEncoder().encode($sw._label.text))" | base64 -d
+    js "global.stage.set_key_focus(null)" > /dev/null
+}
+
+for _ in $(seq 100); do
+    [ "$(js "typeof $sw")" = object ] && break
+    sleep 0.2
+done
+[ "$(js "typeof $sw")" = object ] || { echo "the shell never showed the switch; its log:"; tail -n 20 "$t/shell.log"; exit 1; }
+# The shell starts in the overview, which takes keyboard focus back from the bar.
+js "Main.overview.hide()" > /dev/null
+eventually "the switch loads and fills the mode the file holds" quiet filled
+check "it shows all four modes, in the table's order" "silent,quiet,balanced,performance" \
+    "$(js "Object.keys($sw._buttons).join(',')")"
+check "each with an icon the theme has" true \
+    "$(js "const theme = imports.gi.St.IconTheme.new();
+        Object.values($sw._buttons).every(b => theme.has_icon(b.child.icon_name))")"
+js "const watch = s => s.connect('notification-added', (_s, n) => { global._modeNotified = n.body; });
+    Main.messageTray.getSources().forEach(watch);
+    Main.messageTray.connect('source-added', (_tray, s) => watch(s));" > /dev/null
+
+echo silent > "$state"
+eventually "a mode set elsewhere shows" silent filled
+
+click silent
+click balanced
+eventually "a click on a mode runs mode <name>" "mode balanced" last_call
+check "and a click on the current mode before it ran nothing" "mode balanced" "$(cat "$t/calls")"
+eventually "the mode clicked is filled" balanced filled
+
+touch "$t/hold"
+click performance
+eventually "the mode clicked fills before its run ends" performance filled
+click quiet
+click balanced
+eventually "a click during a run fills the mode it asks for" balanced filled
+check "and waits for the run" "mode performance" "$(last_call)"
+rm "$t/hold"
+eventually "once the run ends, the last click runs, back to the mode before the run" "mode balanced" last_call
+eventually "and is the one applied" "balanced balanced" eval 'echo "$(cat "$state") $(filled)"'
+check "the clicks between ran nothing" "mode balanced
+mode performance
+mode balanced" "$(cat "$t/calls")"
+
+echo 1 > "$t/exit"
+click quiet
+eventually "a failed run is reported with what mode said" "mode: quiet applied in part: the writes above did not take" \
+    js "global._modeNotified ?? ''"
+eventually "and the switch goes back to the file's mode" balanced filled
+echo 0 > "$t/exit"
+
+# The oracle: the parent ticket's mode table, as bin/mode holds it.
+check "a tooltip says what its mode is for and its limits" "quiet
+a café, a class, a conversation; most of the speed, a hot laptop
+fans at most about 4,900 rpm
+CPU on AC: 30 W sustained, 90 W bursts
+CPU on battery: the firmware's limits" "$(tooltip quiet)"
+check "silent's names its caps on AC and on battery" "fans at most about 3,800 rpm
+CPU on AC: 15 W
+CPU on battery: 10 W" "$(tooltip silent | tail -n 3)"
+check "the current mode's tooltip says it is current" "balanced, current" "$(tooltip balanced | head -n 1)"
+
+rm "$state"
+eventually "with no file, no mode is filled" "" filled
+check "and the tooltip says none was applied" "no mode applied since boot (mode install, then a mode)" \
+    "$(tooltip silent | tail -n 1)"
+
+[ "$failures" -eq 0 ] || { echo "--- shell log tail:"; tail -n 20 "$t/shell.log"; }
+finish
