@@ -187,15 +187,6 @@ for anything that stopped succeeding. Never add a notification to a job without
 reading why it is silent first. Layers, bounds, the dashboards, and what to do
 when one of them goes red: `docs/monitoring.md`.
 
-## Firefox tabs
-
-`firefox-tabs` lists max's open Firefox tabs and acts on them by id; `firefox-tabs review`
-puts a set of proposals to him on one page and applies what he leaves checked. A sorting
-round is `/tabs-sort`. Jarvis only reads the tabs: `jarvis-sync` ships a snapshot with
-every push, `jarvis-sync --tabs` pushes one now, and lifelog's `tabs` view reads it. A tab
-max hands to Jarvis in a round is closed and reaches it as `handed-tabs` news on the next
-full push, for Jarvis to file.
-
 ## Mail
 
 max's Proton mailbox is mirrored to `~/data/proton-mail` (zephylux only, every
