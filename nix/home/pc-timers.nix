@@ -438,6 +438,39 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
+  # --- mx plugin update ---
+  # Claude Code updates its plugins only when an interactive session starts,
+  # and max may open none on pc for weeks while the hub reads the plugin's files.
+  # ~/.nix-profile/bin first, so claude is the wrapper in front of the real one
+  # in ~/.local/bin; git is what the marketplace update fetches with.
+
+  systemd.user.services.mx-plugin-update = {
+    Unit = {
+      Description = "Update the mx plugin in max's Claude profiles";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      TimeoutStartSec = "15m";
+      Environment = [
+        "PATH=${home}/.nix-profile/bin:${home}/.local/bin:${lib.makeBinPath (with pkgs; [ bash coreutils gnugrep gnused jq git ])}"
+        "CLAUDE_ACCOUNT_SWITCH=ignore"
+      ];
+      ExecStart = "${dotfiles}/bin/mx-plugin-update";
+    };
+  };
+
+  systemd.user.timers.mx-plugin-update = {
+    Unit.Description = "Daily mx plugin update";
+    Timer = {
+      OnCalendar = "daily";
+      Persistent = true;
+      RandomizedDelaySec = "1h";
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
   # --- Overdue watchdog ---
   # The only scheduled alerter; what it watches and why is in bin/overdue-check.
   # No offset here: this host reaches its bounds first, and the laptop runs the
