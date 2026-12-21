@@ -209,6 +209,10 @@ reads from the copy `jarvis-sync` ships. The backup key stays on the laptop.
 
 `phone-usage-collect` (hourly, zephylux) records the phone's app usage for lifelog; its `--help` says how.
 
+## Pictures
+
+`picture-store` keeps the index of the phone's files on pc, keyed by content hash; `picture-index-ship` (hourly, pc) pushes a copy of it to Jarvis's container and `picture-index-pull` (hourly, zephylux) copies it to the laptop, where `lifelog pictures` reads it; `lifelog pictures --help` says how to search it.
+
 ## Recordings
 
 `rec` records the best microphone plugged in; `rec --help` says how.

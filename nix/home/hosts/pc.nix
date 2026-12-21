@@ -27,6 +27,10 @@
   # interactive login after a boot (secrets/zshrc).
   home.sessionVariables.SOPS_AGE_KEY_FILE = "/run/user/1000/age-key.txt";
 
+  # lifelog reads pc's own sources, the picture store among them
+  # (secrets/lifelog/lifelog/catalog.toml, [hosts]).
+  home.sessionVariables.LIFELOG_HOST = "pc";
+
   home.packages = [
     (pkgs.btop.override { cudaSupport = true; })
   ];

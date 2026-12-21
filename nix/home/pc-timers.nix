@@ -29,6 +29,13 @@ let
   # bin/hosts, which says which host runs each backup.
   watchdogPath = "${backupPath}:${lib.makeBinPath [ pkgs.systemd pkgs.uv ]}";
 
+  # picture-index-ship: util-linux's mountpoint tells a locked phone dataset,
+  # uv runs picture-store, rsync and ssh push its copy to the VPS with the
+  # ship's own key (no agent), jq builds bin/run-log's line.
+  pictureShipPath = lib.makeBinPath (with pkgs; [
+    bash coreutils util-linux uv rsync openssh jq
+  ]);
+
   # The quota spender: uv runs it, bash and sops read each drained account's
   # setup-token through claude-accounts.sh, git reads the drain's trailers, and
   # ssh tells the hypervisor on the laptop.
@@ -554,5 +561,39 @@ in
       RestartSec = "30s";
     };
     Install.WantedBy = [ "default.target" ];
+  };
+
+  # --- The phone's files → the pictures lifelog source ---
+  # Walks the phone's mirror into the picture store and pushes a copy of it to
+  # Jarvis's container; picture-index-pull on the laptop copies the same copy.
+  # What a run records, and what counts as a skip or a fail: the head of
+  # secrets/scripts/picture-index-ship. Eighteen past, on a minute no other job
+  # takes; idle IO, since the first walk reads the whole mirror.
+
+  systemd.user.services.picture-index-ship = {
+    Unit = {
+      Description = "Walk the phone's mirror into the picture store and ship a copy to Jarvis";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      Environment = [ "PATH=${pictureShipPath}" ];
+      ExecStart = "${secrets}/scripts/picture-index-ship --record";
+      # The first walk hashes the whole mirror; every later one stats it and
+      # hashes what is new. A run this long has hung.
+      TimeoutStartSec = "12h";
+      Nice = 10;
+      IOSchedulingClass = "idle";
+    };
+  };
+
+  systemd.user.timers.picture-index-ship = {
+    Unit.Description = "Picture store to Jarvis (hourly)";
+    Timer = {
+      OnCalendar = "*:18:00";
+      Persistent = true;
+    };
+    Install.WantedBy = [ "timers.target" ];
   };
 }
