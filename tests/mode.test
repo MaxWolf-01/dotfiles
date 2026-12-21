@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# tier: fast
+# Drive bin/mode against a fake sysfs tree and a fake root. Run it directly; no framework.
+#
+# The oracle is the mode table of agent/tickets/laptop-modes-set-fans-and-power-together.md: each mode's fan ceiling
+# and CPU cap, on AC and on battery, its firmware profile, and the fan key's mapping of profiles to modes. Its curves
+# say only "as low as the heat allows, the ceiling only when hot", so a curve is checked for that shape, not for its
+# points.
+#
+# No hardware, udev, systemd or polkit is involved. sudo and pkexec are stubs that run their command, systemctl and
+# udevadm stubs that log. The firmware's resets are played by the test: a profile switch puts the factory curve back,
+# which is what `reapply` has to undo. So what goes untested here, and only the laptop shows: that the driver takes
+# these values, that the events start the unit, and that the polkit rule lets max through.
+
+set -uo pipefail
+
+script="$(cd "$(dirname "${BASH_SOURCE[0]}")/../bin" && pwd)/mode"
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+
+. "$(dirname "${BASH_SOURCE[0]}")/check.sh"
+
+stubs="$root/stubs" calls="$root/calls"
+mkdir "$stubs"
+printf '#!/bin/sh\nexec "$@"\n' > "$stubs/sudo"
+cp "$stubs/sudo" "$stubs/pkexec"
+printf '#!/bin/sh\necho "$(basename "$0") $*" >> "%s"\n' "$calls" > "$stubs/systemctl"
+cp "$stubs/systemctl" "$stubs/udevadm"
+chmod +x "$stubs"/*
+
+sys="$root/sys" fake="$root/fake"
+fans="$sys/class/hwmon/hwmon7" rapl="$sys/class/powercap/intel-rapl:0"
+
+# The laptop's tree: the asus hwmon that reads the fans beside the one that takes the curves, two fans of eight
+# points each on the factory curve, RAPL's three constraints and the charger plugged in.
+fresh_tree() {
+    rm -rf "$sys" "$calls"
+    mkdir -p "$sys/class/hwmon/hwmon6" "$fans" "$rapl" "$sys/firmware/acpi" \
+             "$sys/class/power_supply/AC0" "$sys/class/power_supply/BAT0"
+    echo asus > "$sys/class/hwmon/hwmon6/name"
+    echo asus_custom_fan_curve > "$fans/name"
+    factory_curve
+    local i name
+    i=0
+    for name in long_term short_term peak_power; do
+        echo $name > "$rapl/constraint_${i}_name"
+        echo 125000000 > "$rapl/constraint_${i}_power_limit_uw"
+        i=$((i + 1))
+    done
+    echo 1 > "$rapl/enabled"
+    echo balanced > "$sys/firmware/acpi/platform_profile"
+    echo Mains > "$sys/class/power_supply/AC0/type"; echo 1 > "$sys/class/power_supply/AC0/online"
+    echo Battery > "$sys/class/power_supply/BAT0/type"
+}
+
+# What a profile switch does to the curves, and a boot to RAPL.
+factory_curve() {
+    local f p
+    for f in 1 2; do
+        for p in 1 2 3 4 5 6 7 8; do
+            echo $((30 + p * 8)) > "$fans/pwm${f}_auto_point${p}_temp"
+            echo $((p * 32 - 1)) > "$fans/pwm${f}_auto_point${p}_pwm"
+        done
+        echo 2 > "$fans/pwm${f}_enable"
+    done
+}
+firmware_caps() { echo 60000000 > "$rapl/constraint_0_power_limit_uw"; echo 135000000 > "$rapl/constraint_1_power_limit_uw"; }
+
+run() { PATH="$stubs:$PATH" MODE_SYSFS="$sys" MODE_ROOT="$fake" "$script" "$@"; }
+# What the unit runs: the installed copy.
+reapply() { PATH="$stubs:$PATH" MODE_SYSFS="$sys" MODE_ROOT="$fake" "$fake/usr/local/sbin/laptop-mode" reapply; }
+plug() { echo "$1" > "$sys/class/power_supply/AC0/online"; }
+fan_key() { echo "$1" > "$sys/firmware/acpi/platform_profile"; factory_curve; }
+
+watts() { echo $(( $(cat "$rapl/constraint_${1}_power_limit_uw") / 1000000 )); }
+in_force() { echo "$(cat "$sys/firmware/acpi/platform_profile") $(watts 0)/$(watts 1)"; }
+
+# "<ceiling> <shape>" for one fan's curve, the shape being what the brief asks of it: temperatures rising, duty never
+# falling, and the ceiling only at 85 °C and up.
+curve() { # fan
+    local p t d last_t=-1 last_d=-1 max=0 shape=ok
+    [ "$(cat "$fans/pwm${1}_enable")" = 1 ] || shape="enable $(cat "$fans/pwm${1}_enable")"
+    for p in 1 2 3 4 5 6 7 8; do
+        t=$(cat "$fans/pwm${1}_auto_point${p}_temp") d=$(cat "$fans/pwm${1}_auto_point${p}_pwm")
+        [ "$t" -gt "$last_t" ] && [ "$d" -ge "$last_d" ] || shape="point $p falls"
+        [ "$d" -gt "$max" ] && max=$d
+        last_t=$t last_d=$d
+    done
+    for p in 1 2 3 4 5 6 7 8; do
+        t=$(cat "$fans/pwm${1}_auto_point${p}_temp") d=$(cat "$fans/pwm${1}_auto_point${p}_pwm")
+        if [ "$d" = "$max" ] && [ "$t" -lt 85 ]; then shape="ceiling at $t °C"; break; fi
+    done
+    echo "$max $shape"
+}
+
+fresh_tree
+
+out=$(run install 2>&1); rc=$?
+check "install succeeds" 0 "$rc"
+check "install reapplies, and the firmware's balanced profile picks balanced" "balanced" "$(cat "$fake/run/laptop-mode" 2>&1)"
+for f in usr/local/sbin/laptop-mode etc/systemd/system/laptop-mode.service etc/udev/rules.d/99-laptop-mode.rules \
+         usr/share/polkit-1/actions/dev.mwolf.laptop-mode.policy etc/polkit-1/rules.d/10-laptop-mode.rules; do
+    check "install puts $f in place" yes "$([ -e "$fake/$f" ] && echo yes || echo no)"
+done
+
+# The parent's table: mode, profile, AC caps, battery caps, fan ceiling. A cap is one figure, so its burst is the
+# same, but for performance's 90 W bursts; on battery performance runs under the firmware's 30-40 W, so it sets
+# nothing under 40.
+while read -r name profile ac bat ceiling; do
+    for source in AC battery; do
+        fresh_tree
+        if [ $source = AC ]; then plug 1; want=$ac; else plug 0; want=$bat; fi
+        run "$name" >/dev/null 2>&1
+        check "$name on $source: profile and CPU cap" "$profile $want" "$(in_force)"
+        check "$name on $source: CPU fan curve" "$ceiling ok" "$(curve 1)"
+        check "$name on $source: GPU fan curve" "$ceiling ok" "$(curve 2)"
+        check "$name on $source: mode prints it" "$name" "$(run 2>&1)"
+        check "$name on $source: /run/laptop-mode holds it" "$name" "$(cat "$fake/run/laptop-mode")"
+    done
+done <<'EOF'
+silent       quiet        15/15  10/10  110
+quiet        balanced     30/30  20/20  175
+balanced     balanced     30/30  20/20  210
+performance  performance  45/90  40/40  255
+EOF
+
+# The events. Each starts from a mode applied on AC, then plays what the firmware does.
+fresh_tree
+run quiet >/dev/null 2>&1
+factory_curve; firmware_caps
+reapply
+check "a reset that leaves quiet's own profile keeps quiet" "quiet balanced 30/30" "$(cat "$fake/run/laptop-mode") $(in_force)"
+check "and puts quiet's curve back" "175 ok" "$(curve 1)"
+
+fan_key performance
+reapply
+check "the fan key landing on performance picks performance" "performance performance 45/90" "$(cat "$fake/run/laptop-mode") $(in_force)"
+check "with performance's curve" "255 ok" "$(curve 2)"
+fan_key quiet
+reapply
+check "the fan key landing on the firmware's quiet picks silent" "silent quiet 15/15" "$(cat "$fake/run/laptop-mode") $(in_force)"
+fan_key balanced
+reapply
+check "the fan key landing on balanced picks balanced" "balanced balanced 30/30" "$(cat "$fake/run/laptop-mode") $(in_force)"
+
+run quiet >/dev/null 2>&1
+plug 0
+reapply
+check "unplugging the charger puts quiet's battery cap in force" "quiet balanced 20/20" "$(cat "$fake/run/laptop-mode") $(in_force)"
+plug 1
+reapply
+check "plugging it in puts the AC cap back" "quiet balanced 30/30" "$(cat "$fake/run/laptop-mode") $(in_force)"
+
+rm "$fake/run/laptop-mode"; factory_curve; firmware_caps
+reapply
+check "a boot applies the mode saved before it" "quiet balanced 30/30" "$(cat "$fake/run/laptop-mode") $(in_force)"
+check "and its curve" "175 ok" "$(curve 1)"
+
+unit="$fake/etc/systemd/system/laptop-mode.service" rule="$fake/etc/udev/rules.d/99-laptop-mode.rules"
+check "the unit runs reapply" "ExecStart=$fake/usr/local/sbin/laptop-mode reapply" "$(grep ^ExecStart= "$unit")"
+check "the unit starts at boot and after each wake" \
+    "multi-user.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target" \
+    "$(sed -n 's/^WantedBy=//p' "$unit")"
+check "a profile switch starts the unit" 1 \
+    "$(grep -c 'SUBSYSTEM=="platform-profile".*ENV{SYSTEMD_WANTS}="laptop-mode.service"' "$rule")"
+check "a charger plug starts the unit, a battery tick does not" 1 \
+    "$(grep -c 'SUBSYSTEM=="power_supply", ENV{POWER_SUPPLY_TYPE}=="Mains".*ENV{SYSTEMD_WANTS}="laptop-mode.service"' "$rule")"
+check "pkexec may run the installed copy" "<annotate key=\"org.freedesktop.policykit.exec.path\">/usr/local/sbin/laptop-mode</annotate>" \
+    "$(grep -o '<annotate.*</annotate>' "$fake/usr/share/polkit-1/actions/dev.mwolf.laptop-mode.policy")"
+
+# A write the driver refuses fails the run, names the file, and the rest is still written.
+fresh_tree
+chmod 444 "$fans/pwm2_auto_point1_pwm"
+out=$(run performance 2>&1); rc=$?
+check "a refused write fails the run" 1 "$rc"
+check "and names the file" 1 "$(grep -c "pwm2_auto_point1_pwm: wanted 40, got 31" <<<"$out")"
+check "and the cap is still written" "performance 45/90" "$(in_force)"
+chmod 644 "$fans/pwm2_auto_point1_pwm"
+
+out=$(run turbo 2>&1); rc=$?
+check "an unknown mode is refused, naming the modes" "1 mode: no mode 'turbo'; the modes: silent quiet balanced performance" "$rc $out"
+
+# The parent's "your case" column.
+help=$(run --help)
+while IFS='|' read -r name case; do
+    check "--help says what $name is for" yes "$(grep -qE "^  $name +.*$case" <<<"$help" && echo yes || echo no)"
+done <<'EOF'
+silent|not being noticed
+quiet|café, a class, a conversation
+balanced|at home
+performance|when the power is needed
+EOF
+
+out=$(run uninstall 2>&1); rc=$?
+check "uninstall succeeds" 0 "$rc"
+left=$(cd "$fake" && find . -type f ! -name laptop-mode.lock | sort)
+check "uninstall removes what install put in place" "" "$left"
+check "uninstall puts the firmware's curve back" "2 2" "$(cat "$fans/pwm1_enable") $(cat "$fans/pwm2_enable")"
+
+finish
