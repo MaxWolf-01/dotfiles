@@ -20,6 +20,10 @@ let
     bash coreutils jq uv sops curl
   ]);
 
+  # github-traffic: gh reads the traffic with max's gh login; jq builds
+  # bin/run-log's line.
+  githubTrafficPath = lib.makeBinPath (with pkgs; [ bash coreutils jq uv gh ]);
+
   # systemd for journalctl: the watchdog asks it when units without a run log
   # last finished cleanly, here and (over ssh) on the laptop; uv runs
   # bin/hosts, which says which host runs each backup.
@@ -419,8 +423,7 @@ in
     };
     Service = {
       Type = "oneshot";
-      # gh reads the traffic with max's gh login; jq builds bin/run-log's line.
-      Environment = [ "PATH=${lib.makeBinPath (with pkgs; [ bash coreutils jq uv gh ])}" ];
+      Environment = [ "PATH=${githubTrafficPath}" ];
       ExecStart = "${dotfiles}/bin/github-traffic yapit-tts/yapit";
     };
   };
