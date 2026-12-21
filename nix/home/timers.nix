@@ -114,6 +114,12 @@ let
     bash coreutils uv openssh rsync jq
   ]);
 
+  # locations-collect is a uv script; with-secrets runs sops exec-env for the endpoint's
+  # read token; jq for bin/run-log.
+  locationsPath = lib.makeBinPath (with pkgs; [
+    bash coreutils uv sops jq
+  ]);
+
   # sops for the Bridge password, uv for lifelog's header index, jq for bin/run-log.
   mailPath = lib.makeBinPath (with pkgs; [
     bash coreutils isync notmuch sops uv jq
@@ -1073,6 +1079,38 @@ in
     Unit.Description = "Phone usage collection (hourly)";
     Timer = {
       OnCalendar = "*:55:00";
+      Persistent = true;
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
+  # --- Location fixes → the lifelog record ---
+  # Every fix the location endpoint (secrets/location-endpoint) stored since the last
+  # pull. What a run records, and what counts as a skip or a fail:
+  # `locations-collect --help`. Fifty-two past: ahead of jarvis-sync's :05, and on a
+  # minute no other job takes.
+
+  systemd.user.services.locations-collect = {
+    Unit = {
+      Description = "Record the location endpoint's new fixes into the lifelog store";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      Environment = [ "PATH=${locationsPath}" ];
+      ExecStart = "${dotfiles}/bin/with-secrets location ${secrets}/scripts/locations-collect pull --record";
+      # A pull is a page per thousand fixes, each answered in seconds; a run this long has hung.
+      TimeoutStartSec = "10min";
+      Nice = 10;
+      IOSchedulingClass = "idle";
+    };
+  };
+
+  systemd.user.timers.locations-collect = {
+    Unit.Description = "Location fixes collection (hourly)";
+    Timer = {
+      OnCalendar = "*:52:00";
       Persistent = true;
     };
     Install.WantedBy = [ "timers.target" ];
