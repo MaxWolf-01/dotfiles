@@ -1,0 +1,197 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["tyro"]
+# ///
+"""Keep a GitHub repository's traffic past the 14 days GitHub holds it.
+
+Reads each repository's traffic through `gh api`: clones and views per day, and the top 10 referrers and paths,
+which GitHub gives only as totals over its window. Merges what it reads into <data>/<owner>/<repo>.json, a file
+that only grows.
+
+GitHub's window spans parts of 15 UTC days, so the day at its newest end is still running and the day at its
+oldest end has partly slid out of it. A day read again is therefore stored once, with the larger of its stored
+and read count, and the larger of its uniques: the most of it any run has seen.
+The referrers and paths are stored as read, under the UTC date of the run; a second run that day replaces them.
+Reading the same answer twice leaves the file as it was, byte for byte.
+
+The traffic API needs a gh login with push access to the repository.
+
+The file:
+
+    {"clones":    {"2026-12-20": {"count": 3, "uniques": 2}, ...},
+     "views":     {"2026-12-20": {"count": 41, "uniques": 9}, ...},
+     "referrers": {"2026-12-21": [{"referrer": "github.com", "count": 12, "uniques": 4}, ...]},
+     "paths":     {"2026-12-21": [{"path": "/o/r", "title": "str", "count": 30, "uniques": 8}, ...]}}
+
+Every run leaves one line in ~/logs/runs/github-traffic.jsonl (bin/run-log): ok when every repository was read
+and stored, fail naming each one that was not.
+Exits 0 on ok, 1 on fail, 2 on an argument that is no owner/repo, or none.
+
+JSON schema (--json):
+
+    [{"repo": "owner/repo", "file": "str", "clones": int, "views": int, "days": int, "error": "str|null"}]
+
+clones and views are the totals over GitHub's current window; days is how many days the file holds.
+
+Examples:
+
+    github-traffic yapit-tts/yapit
+    github-traffic yapit-tts/yapit owner/other --json | jq '.[] | select(.error)'
+    jq '.clones | to_entries | map(.value.count) | add' ~/data/github-traffic/yapit-tts/yapit.json
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Annotated, Any
+
+import tyro
+
+UNIT = "github-traffic"
+BIN = Path(__file__).resolve().parent
+REPO = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+")
+
+
+@dataclass
+class Args:
+    repos: Annotated[tyro.conf.Positional[tuple[str, ...]], tyro.conf.arg(metavar="OWNER/REPO")]
+    """Repositories to read, as owner/repo."""
+    data: Path = Path.home() / "data/github-traffic"
+    """Directory holding a <owner>/<repo>.json per repository."""
+    json: bool = False
+    """Print the results as JSON (schema above)."""
+
+
+# --- reaching GitHub
+
+Fetch = Callable[[str], Any]
+"""An API path to its parsed JSON answer; raises Unreadable."""
+
+
+class Unreadable(Exception):
+    pass
+
+
+def gh_api(path: str) -> Any:
+    try:
+        r = subprocess.run(["gh", "api", path], capture_output=True, text=True, check=False)
+    except OSError as e:
+        raise Unreadable(f"gh could not be run ({e}): it reads the traffic with its login") from None
+    if r.returncode != 0:
+        said = " ".join(r.stderr.split()) or f"exit {r.returncode}"
+        raise Unreadable(f"gh api {path}: {said} (it needs a gh login, `gh auth status`, with push access)")
+    try:
+        return json.loads(r.stdout)
+    except json.JSONDecodeError as e:
+        raise Unreadable(f"gh api {path}: not JSON: {e}") from None
+
+
+# --- the history
+
+
+def empty() -> dict:
+    return {"clones": {}, "views": {}, "referrers": {}, "paths": {}}
+
+
+def merge(history: dict, clones: dict, views: dict, referrers: list, paths: list, today: dt.date) -> dict:
+    """history with one read of the traffic API merged in."""
+    merged = {k: dict(v) for k, v in history.items()}
+    for kind, answer in (("clones", clones), ("views", views)):
+        for day in answer[kind]:
+            date = day["timestamp"][:10]
+            seen = merged[kind].get(date, {"count": 0, "uniques": 0})
+            merged[kind][date] = {k: max(seen[k], day[k]) for k in ("count", "uniques")}
+    merged["referrers"][today.isoformat()] = referrers
+    merged["paths"][today.isoformat()] = paths
+    return merged
+
+
+def load(file: Path) -> dict:
+    return json.loads(file.read_text()) if file.exists() else empty()
+
+
+def save(file: Path, history: dict) -> None:
+    """Writes history whole, so a run cut short leaves the previous file."""
+    file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = file.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(history, indent=1, sort_keys=True, ensure_ascii=False) + "\n")
+    os.replace(tmp, file)
+
+
+# --- one run
+
+
+@dataclass
+class Result:
+    repo: str
+    file: str
+    clones: int | None = None
+    views: int | None = None
+    days: int | None = None
+    error: str | None = None
+
+
+def collect(repo: str, data: Path, fetch: Fetch, today: dt.date) -> Result:
+    file = data / f"{repo}.json"
+    result = Result(repo, str(file))
+    try:
+        base = f"repos/{repo}/traffic"
+        clones, views = fetch(f"{base}/clones?per=day"), fetch(f"{base}/views?per=day")
+        referrers, paths = fetch(f"{base}/popular/referrers"), fetch(f"{base}/popular/paths")
+        history = merge(load(file), clones, views, referrers, paths, today)
+        save(file, history)
+    except Unreadable as e:
+        result.error = str(e)
+        return result
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        result.error = f"{file}: {type(e).__name__}: {e}"
+        return result
+    result.clones, result.views = clones["count"], views["count"]
+    result.days = len(history["clones"].keys() | history["views"].keys())
+    return result
+
+
+def show(results: list[Result]) -> str:
+    width = max(len(r.repo) for r in results)
+    return "\n".join(
+        f"{r.repo:<{width}}  failed: {r.error}"
+        if r.error
+        else f"{r.repo:<{width}}  {r.clones} clones, {r.views} views in GitHub's window; {r.days} days in {r.file}"
+        for r in results
+    )
+
+
+def run_log(results: list[Result]) -> None:
+    failed = [r for r in results if r.error]
+    stats = {"read": [r.repo for r in results if not r.error], "failed": [r.repo for r in failed]}
+    argv = [str(BIN / "run-log"), UNIT, "fail" if failed else "ok", "--stats", json.dumps(stats)]
+    if failed:
+        argv += ["--reason", "; ".join(f"{r.repo}: {r.error}" for r in failed)]
+    subprocess.run(argv, check=False)
+
+
+def main(args: Args) -> int:
+    if not args.repos:
+        print(f"{UNIT}: name at least one owner/repo", file=sys.stderr)
+        return 2
+    if bad := [r for r in args.repos if not REPO.fullmatch(r)]:
+        print(f"{UNIT}: not owner/repo: {', '.join(bad)}", file=sys.stderr)
+        return 2
+    today = dt.datetime.now(dt.UTC).date()
+    results = [collect(repo, args.data, gh_api, today) for repo in args.repos]
+    print(json.dumps([asdict(r) for r in results]) if args.json else show(results))
+    run_log(results)
+    return 1 if any(r.error for r in results) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(tyro.cli(Args, description=__doc__)))
