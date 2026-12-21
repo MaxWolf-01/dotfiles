@@ -7,10 +7,12 @@
 # say only "as low as the heat allows, the ceiling only when hot", so a curve is checked for that shape, not for its
 # points.
 #
-# No hardware, udev, systemd or polkit is involved. sudo and pkexec are stubs that run their command, systemctl and
-# udevadm stubs that log. The firmware's resets are played by the test: a profile switch puts the factory curve back,
-# which is what `reapply` has to undo. So what goes untested here, and only the laptop shows: that the driver takes
-# these values, that the events start the unit, and that the polkit rule lets max through.
+# No hardware, udev, systemd or polkit is involved. sudo and pkexec are stubs that run their command, systemctl,
+# udevadm and asus-power-cap stubs that log. The firmware's resets are played by the test between runs: a profile
+# switch puts the factory curve back, which is what `reapply` has to undo. So what goes untested here, and only the
+# laptop shows: that the driver takes these values, that a profile written during a run resets the curve written
+# before it, that an event during a run is caught by the run's own second look, that the events start the unit, and
+# that the polkit rule lets max through.
 
 set -uo pipefail
 
@@ -20,12 +22,22 @@ trap 'rm -rf "$root"' EXIT
 
 . "$(dirname "${BASH_SOURCE[0]}")/check.sh"
 
+# Who may write the profile is what sends `mode <name>` through pkexec, and root may write all of it.
+[ "$(id -u)" != 0 ] || skip "run as root, the fake tree's read-only files take every write"
+
 stubs="$root/stubs" calls="$root/calls"
 mkdir "$stubs"
 printf '#!/bin/sh\nexec "$@"\n' > "$stubs/sudo"
-cp "$stubs/sudo" "$stubs/pkexec"
 printf '#!/bin/sh\necho "$(basename "$0") $*" >> "%s"\n' "$calls" > "$stubs/systemctl"
 cp "$stubs/systemctl" "$stubs/udevadm"
+cp "$stubs/systemctl" "$stubs/asus-power-cap"
+# pkexec runs its command as root, who may write the profile.
+cat > "$stubs/pkexec" <<STUB
+#!/bin/sh
+echo "pkexec \$*" >> "$calls"
+chmod 644 "$root/sys/firmware/acpi/platform_profile"
+exec "\$@"
+STUB
 chmod +x "$stubs"/*
 
 sys="$root/sys" fake="$root/fake"
@@ -95,7 +107,22 @@ curve() { # fan
 
 fresh_tree
 
+chmod 444 "$sys/firmware/acpi/platform_profile"
+check "before install, mode <name> says it is not installed" "mode: not installed: mode install puts the helper in place" \
+    "$(run quiet 2>&1)"
+chmod 644 "$sys/firmware/acpi/platform_profile"
+
+mkdir -p "$fake/etc/udev/rules.d"; : > "$fake/etc/udev/rules.d/99-asus-power-cap.rules"
+plug 0
 out=$(run install 2>&1); rc=$?
+check "install on battery over asus-power-cap's rule refuses, since its reset takes AC" \
+    "1 mode: asus-power-cap's helper is installed, and its reset writes the EC limits, which takes AC: plug in and retry" \
+    "$rc $(tail -1 <<<"$out")"
+check "and installs nothing" no "$([ -e "$fake/usr/local/sbin/laptop-mode" ] && echo yes || echo no)"
+plug 1
+out=$(run install 2>&1); rc=$?
+check "install over asus-power-cap's rule runs its reset" 1 "$(grep -c '^asus-power-cap reset$' "$calls")"
+rm "$fake/etc/udev/rules.d/99-asus-power-cap.rules"
 check "install succeeds" 0 "$rc"
 check "install reapplies, and the firmware's balanced profile picks balanced" "balanced" "$(cat "$fake/run/laptop-mode" 2>&1)"
 for f in usr/local/sbin/laptop-mode etc/systemd/system/laptop-mode.service etc/udev/rules.d/99-laptop-mode.rules \
@@ -114,7 +141,6 @@ while read -r name profile ac bat ceiling; do
         check "$name on $source: profile and CPU cap" "$profile $want" "$(in_force)"
         check "$name on $source: CPU fan curve" "$ceiling ok" "$(curve 1)"
         check "$name on $source: GPU fan curve" "$ceiling ok" "$(curve 2)"
-        check "$name on $source: mode prints it" "$name" "$(run 2>&1)"
         check "$name on $source: /run/laptop-mode holds it" "$name" "$(cat "$fake/run/laptop-mode")"
     done
 done <<'EOF'
@@ -123,6 +149,16 @@ quiet        balanced     30/30  20/20  175
 balanced     balanced     30/30  20/20  210
 performance  performance  45/90  40/40  255
 EOF
+
+check "mode prints the current mode" performance "$(run 2>&1)"
+
+# The user's path: max may not write the profile, so the installed copy runs through pkexec.
+fresh_tree
+chmod 444 "$sys/firmware/acpi/platform_profile"
+run silent >/dev/null 2>&1
+check "mode <name> run by a user runs the installed copy through pkexec" 1 \
+    "$(grep -cx "pkexec $fake/usr/local/sbin/laptop-mode silent" "$calls")"
+check "which applies it" "silent quiet 15/15" "$(cat "$fake/run/laptop-mode") $(in_force)"
 
 # The events. Each starts from a mode applied on AC, then plays what the firmware does.
 fresh_tree
@@ -176,6 +212,12 @@ check "a refused write fails the run" 1 "$rc"
 check "and names the file" 1 "$(grep -c "pwm2_auto_point1_pwm: wanted 40, got 31" <<<"$out")"
 check "and the cap is still written" "performance 45/90" "$(in_force)"
 chmod 644 "$fans/pwm2_auto_point1_pwm"
+
+# A refused profile switch fails the run, rather than reading the old profile as the fan key choosing another mode.
+fresh_tree
+rm "$sys/firmware/acpi/platform_profile"; mkdir "$sys/firmware/acpi/platform_profile"
+out=$(run performance 2>&1); rc=$?
+check "a refused profile switch fails the run, naming it" "1 1" "$rc $(grep -c "platform_profile: wanted performance" <<<"$out")"
 
 out=$(run turbo 2>&1); rc=$?
 check "an unknown mode is refused, naming the modes" "1 mode: no mode 'turbo'; the modes: silent quiet balanced performance" "$rc $out"
