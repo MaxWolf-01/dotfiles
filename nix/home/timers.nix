@@ -1118,14 +1118,15 @@ in
   };
 
   # --- The flat's air → the lifelog record ---
-  # The frames pc's broker received from the air monitors (../nixos/pc/qingping.nix),
+  # The air monitor's readings pc holds, the broker's frames (../nixos/pc/qingping.nix)
+  # and what qingping-cloud-collect read from Qingping's cloud (qingping-cloud.nix),
   # copied whole; what a run records, and what counts as a skip or a fail:
   # `qingping-pull --help`. Forty-eight past: ahead of jarvis-sync's :05, and on a
   # minute no other job takes.
 
   systemd.user.services.qingping-pull = {
     Unit = {
-      Description = "Copy the air monitors' frames from pc";
+      Description = "Copy the air monitor's readings from pc";
       After = [ "network-online.target" ];
       Wants = [ "network-online.target" ];
     };
@@ -1144,7 +1145,7 @@ in
   };
 
   systemd.user.timers.qingping-pull = {
-    Unit.Description = "Air monitor frames from pc (hourly)";
+    Unit.Description = "Air monitor readings from pc (hourly)";
     Timer = {
       OnCalendar = "*:48:00";
       Persistent = true;
