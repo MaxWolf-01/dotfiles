@@ -1,0 +1,198 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: full-path (nix, a headless Firefox)
+# /// script
+# requires-python = ">=3.11"
+# ///
+"""Drive bin/firefox-tabs against throwaway headless Firefoxes: the package Home Manager installs, built from this
+checkout, each with a home and a profile of its own and pages of known titles. Run it directly; no framework.
+
+One Firefox serves the commands. A second starts with its socket's directory taken by a file, so the channel cannot
+start, and still records its tab map for proc-load.
+
+Example:
+
+    tests/firefox-tabs/live.test
+"""
+
+import json
+import os
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from check import check, finish, needs, settles
+
+REPO = Path(__file__).resolve().parents[2]
+CLI = REPO / "bin" / "firefox-tabs"
+PACKAGE = ".#homeConfigurations.zephyrus.config.programs.firefox.finalPackage"
+PAGES = ["Alpha", "Beta [draft]", "Gamma", "Délta"]
+
+
+def build_firefox(scratch: Path) -> Path:
+    """The wrapped Firefox, its launcher copied with the one line that names max's profile directory pointed into
+    scratch: the launcher exports it whatever the environment says."""
+    out = subprocess.run(["nix", "build", "--no-link", "--print-out-paths", PACKAGE], cwd=REPO, check=True,
+                         capture_output=True, text=True).stdout.strip()
+    launcher = (Path(out) / "bin/firefox").read_text().splitlines()
+    copy = scratch / "firefox"
+    copy.write_text("\n".join(f"export MOZ_APP_DATA='{scratch}/mozilla'" if line.startswith("export MOZ_APP_DATA=")
+                              else line for line in launcher) + "\n")
+    copy.chmod(0o755)
+    return copy
+
+
+def start(firefox: Path, home: Path, urls: list[str]) -> subprocess.Popen:
+    profile = home / "profile"
+    profile.mkdir(parents=True, exist_ok=True)
+    log = (home / "firefox.log").open("w")
+    return subprocess.Popen([str(firefox), "--headless", "--profile", str(profile), *urls], env={**os.environ,
+                            "HOME": str(home)}, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                            start_new_session=True)
+
+
+def stop(firefox: subprocess.Popen) -> None:
+    if firefox.poll() is None:
+        os.killpg(firefox.pid, signal.SIGKILL)
+        firefox.wait()
+
+
+def listening_tcp_inodes() -> set[str]:
+    inodes = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        for row in Path(table).read_text().splitlines()[1:]:
+            fields = row.split()
+            if fields[3] == "0A":  # LISTEN
+                inodes.add(fields[9])
+    return inodes
+
+
+def socket_inodes(pid: int) -> set[str]:
+    inodes = set()
+    for fd in Path(f"/proc/{pid}/fd").iterdir():
+        target = os.readlink(fd) if fd.is_symlink() else ""
+        if target.startswith("socket:["):
+            inodes.add(target[8:-1])
+    return inodes
+
+
+needs("nix")
+with tempfile.TemporaryDirectory() as tmp:
+    scratch = Path(tmp)
+    firefox = build_firefox(scratch)
+    pages = scratch / "pages"
+    pages.mkdir()
+    urls = []
+    for i, title in enumerate(PAGES):
+        (pages / f"page{i}.html").write_text(f"<meta charset=utf-8><title>{title}</title>{title}")
+        urls.append((pages / f"page{i}.html").as_uri())
+    urls[1] += "#part(1)"  # markdown needs a URL with parentheses wrapped in <>
+
+    home, broken = scratch / "home", scratch / "broken"
+    (broken / ".local/state/proc-load/firefox").mkdir(parents=True)
+    (broken / ".local/state/firefox-tabs").write_text("taken")
+    served = start(firefox, home, urls)
+    unserved = start(firefox, broken, urls[:1])
+    try:
+        # The CLI under test runs as max runs it; its own uv state stays the caller's, not the scratch home's.
+        env = {**os.environ, "HOME": str(home),
+               "UV_CACHE_DIR": os.environ.get("UV_CACHE_DIR") or str(Path.home() / ".cache/uv"),
+               "UV_PYTHON_INSTALL_DIR": os.environ.get("UV_PYTHON_INSTALL_DIR")
+               or str(Path.home() / ".local/share/uv/python")}
+
+        def tabs_cli(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run([str(CLI), *args], env=env, capture_output=True, text=True, timeout=60)
+
+        def tabs() -> list[dict]:
+            return json.loads(tabs_cli("list", "--json").stdout or "[]")
+
+        def titles() -> list[str]:
+            return [t["title"] for t in tabs()]
+
+        sock = home / ".local/state/firefox-tabs/socket"
+        settles("the socket appears once Firefox has started", True, sock.exists, within=60)
+        settles("every page opened is listed, in order", PAGES, titles, within=30)
+
+        mode = sock.stat().st_mode
+        check("P2: the channel is a Unix socket only its owner can open", (True, 0o600),
+              (stat.S_ISSOCK(mode), stat.S_IMODE(mode)))
+        check("P2: its directory is its owner's alone", 0o700, stat.S_IMODE(sock.parent.stat().st_mode))
+        check("P2: Firefox listens on no TCP port", set(), listening_tcp_inodes() & socket_inodes(served.pid))
+
+        first = {t["title"]: t for t in tabs()}
+        ids = {title: first[title]["id"] for title in PAGES}
+        check("every tab has an id of its own", len(PAGES), len(set(ids.values())))
+        check("each tab lists its page's URL", urls, [first[t]["url"] for t in PAGES])
+        check("the tabs share one window", 1, len({t["window"] for t in first.values()}))
+        alpha, beta, gamma, delta = (str(ids[t]) for t in PAGES)
+
+        moved = tabs_cli("move", gamma, beta, "--window", "new")
+        new_window = int(moved.stdout)
+        now = tabs()
+        check("move --window new puts the tabs in a new window, in the order named",
+              ["Gamma", "Beta [draft]"], [t["title"] for t in now if t["window"] == new_window])
+        check("P4: a tab keeps its id across a move", ids, {t["title"]: t["id"] for t in now})
+
+        tabs_cli("group", beta, gamma, "--name", "later")
+        check("group puts the tabs in a native tab group of that name", {"Alpha": None, "Beta [draft]": "later",
+              "Gamma": "later", "Délta": None}, {t["title"]: t["group"] for t in tabs()})
+
+        tabs_cli("move", delta, "--window", str(new_window))
+        tabs_cli("unload", delta)
+        now = {t["title"]: t for t in tabs()}
+        check("move into a window appends the tab there", (new_window, 2),
+              (now["Délta"]["window"], now["Délta"]["index"]))
+        check("unload leaves the tab open and unloaded", True, now["Délta"]["unloaded"])
+        tabs_cli("focus", delta)
+        now = {t["title"]: t for t in tabs()}
+        check("focus selects the tab", True, now["Délta"]["selected"])
+        check("P4: a tab keeps its id across an unload and a reload", ids, {t: now[t]["id"] for t in PAGES})
+
+        gone = 1 + max(ids.values())
+        refused = tabs_cli("close", str(gone), alpha)
+        check("P4: an id no open tab has is refused and named", (1, True),
+              (refused.returncode, f"no open tab has id {gone}" in refused.stderr))
+        check("P4: a refused command acts on none of the tabs it names", PAGES, sorted(titles(), key=PAGES.index))
+
+        notes = scratch / "later.md"
+        notes.write_text("# later\n")
+        refused = tabs_cli("save", "--to", str(notes), "--close")
+        check("P5: save --close without ids is refused, and writes and closes nothing", (1, "# later\n", PAGES),
+              (refused.returncode, notes.read_text(), sorted(titles(), key=PAGES.index)))
+        dry = tabs_cli("close", alpha, "--dry-run")
+        check("P5: close --dry-run names the tabs and closes none", (True, 4),
+              ("Alpha" in dry.stdout, len(tabs())))
+
+        tabs_cli("save", beta, delta, "--to", str(notes), "--close")
+        check("save appends the tabs as markdown links, in the order named",
+              f"# later\n- [Beta \\[draft\\]](<{urls[1]}>)\n- [Délta]({urls[3]})\n", notes.read_text())
+        check("save --close closes the tabs once written", ["Alpha", "Gamma"], sorted(titles()))
+
+        tabs_cli("close", alpha)
+        check("close closes the tabs named", ["Gamma"], titles())
+
+        stop(served)
+        refused = tabs_cli("close", gamma)
+        check("with Firefox stopped, a command that acts refuses", (1, True),
+              (refused.returncode, "Firefox is not running" in refused.stderr))
+
+        served = start(firefox, home, urls)
+        settles("a Firefox started again serves again", True, lambda: len(tabs()) >= len(PAGES), within=60)
+        check("P4: after a restart no tab has an id from before it", set(),
+              {t["id"] for t in tabs()} & set(ids.values()))
+        refused = tabs_cli("close", gamma)
+        check("P4: an id from before the restart is refused", (1, True),
+              (refused.returncode, f"no open tab has id {gamma}" in refused.stderr))
+
+        tab_map = broken / ".local/state/proc-load/firefox"
+        settles("P3: with the channel unable to start, the tab map for proc-load is still recorded", True,
+                lambda: any(tab_map.glob("*.jsonl")), within=90)
+        check("P3: and that Firefox is still running", None, unserved.poll())
+    finally:
+        stop(served)
+        stop(unserved)
+
+finish()

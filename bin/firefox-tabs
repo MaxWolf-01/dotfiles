@@ -1,0 +1,364 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["tyro>=1.0.14"]
+# ///
+"""List the open Firefox tabs, and close, focus, move, group, unload or save the ones named by id.
+
+Firefox's startup script (desktop/firefox-tabs.js) answers on the Unix socket
+~/.local/state/firefox-tabs/socket. A tab's id lasts as long as the tab, across
+moves and unloads, and is new each time Firefox starts. A command that names an
+id no open tab has acts on none of them and names the missing ids.
+
+When Firefox is not running, `list` reads the profile's session file instead,
+says so on stderr, and gives every tab the id null; every other command refuses.
+
+JSON schema (list --json):
+
+    [{"id": "int|null", "window": "int", "index": "int", "title": "str", "url": "str",
+      "pinned": "bool", "unloaded": "bool", "selected": "bool", "group": "str|null",
+      "lastAccessed": "int (ms since the epoch)"}]
+
+Examples:
+
+    firefox-tabs list
+    firefox-tabs list --json | jq '.[] | select(.url | test("youtube"))'
+    firefox-tabs close 12 40 41 --dry-run
+    firefox-tabs close 12 40 41
+    firefox-tabs move 3 7 --window new
+    firefox-tabs group 3 7 --name reading
+    firefox-tabs save 12 40 --to ~/notes/later.md --close
+"""
+
+import json
+import os
+import shutil
+import socket
+import sys
+from configparser import ConfigParser
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Annotated, Literal
+
+import tyro
+
+SOCKET = Path.home() / ".local/state/firefox-tabs/socket"
+PROFILES = Path.home() / ".mozilla/firefox"
+REPLY_WITHIN = 120
+"""Seconds to wait for Firefox's answer: closing a page with unsaved input waits on max's answer to its prompt."""
+
+Ids = Annotated[tuple[int, ...], tyro.conf.Positional, tyro.conf.arg(metavar="ID...", help="Tab ids, as `list` shows them; at least one.")]
+
+
+class Refused(Exception):
+    """What the user reads on stderr before the command exits 1."""
+
+
+class NotRunning(Refused):
+    pass
+
+
+# --- commands
+
+
+@dataclass
+class List:
+    """Every open tab, by window."""
+
+    json: bool = False
+    """Print JSON (schema above)."""
+    plain: bool = False
+    """Tab-separated id, window, group, title, url; no colour."""
+    profile: Path | None = None
+    """Profile directory whose session file is read when Firefox is not running; the default profile otherwise."""
+
+    def run(self) -> None:
+        try:
+            tabs = request("list")["tabs"]
+        except NotRunning:
+            file = session_file(self.profile or default_profile())
+            print(f"Firefox is not running: read from {file}, ids are null", file=sys.stderr)
+            tabs = tabs_from_session(read_jsonlz4(file))
+        if self.json:
+            print(json.dumps(tabs, ensure_ascii=False))
+        else:
+            show(tabs, self.plain)
+
+
+@dataclass
+class Close:
+    """Close the tabs named. They stay in Firefox's recently closed tabs."""
+
+    ids: Ids
+    dry_run: bool = False
+    """List the tabs the ids name and close none."""
+
+    def run(self) -> None:
+        if self.dry_run:
+            return show(named(self.ids))
+        request("close", ids=list(self.ids))
+
+
+@dataclass
+class Focus:
+    """Select the tab and raise its window."""
+
+    id: Annotated[int, tyro.conf.Positional, tyro.conf.arg(metavar="ID", help="A tab id, as `list` shows it.")]
+
+    def run(self) -> None:
+        request("focus", ids=[self.id])
+
+
+@dataclass
+class Move:
+    """Move the tabs, in the order named, to the end of a window, or into a new one."""
+
+    ids: Ids
+    window: int | Literal["new"]
+    """The window's id, as `list` shows it, or `new`."""
+
+    def run(self) -> None:
+        print(request("move", ids=list(self.ids), window=self.window)["window"])
+
+
+@dataclass
+class Group:
+    """Put the tabs into a new tab group. They must share a window."""
+
+    ids: Ids
+    name: str
+    """The group's label."""
+
+    def run(self) -> None:
+        request("group", ids=list(self.ids), name=self.name)
+
+
+@dataclass
+class Unload:
+    """Unload the tabs: they stay open and reload when selected."""
+
+    ids: Ids
+
+    def run(self) -> None:
+        request("unload", ids=list(self.ids))
+
+
+@dataclass
+class Save:
+    """Append the tabs to a markdown file as a list of links, creating it if missing."""
+
+    ids: Ids
+    to: Path
+    """The markdown file."""
+    close: bool = False
+    """Close the tabs once they are written."""
+
+    def run(self) -> None:
+        lines = "".join(markdown_link(t) for t in named(self.ids))
+        try:
+            with self.to.expanduser().open("a") as f:
+                f.write(lines)
+        except OSError as e:
+            raise Refused(f"cannot write {self.to}: {e.strerror}") from None
+        if self.close:
+            request("close", ids=list(self.ids))
+
+
+Command = (
+    Annotated[List, tyro.conf.subcommand("list")]
+    | Annotated[Close, tyro.conf.subcommand("close")]
+    | Annotated[Focus, tyro.conf.subcommand("focus")]
+    | Annotated[Move, tyro.conf.subcommand("move")]
+    | Annotated[Group, tyro.conf.subcommand("group")]
+    | Annotated[Unload, tyro.conf.subcommand("unload")]
+    | Annotated[Save, tyro.conf.subcommand("save")]
+)
+
+
+def main() -> None:
+    command = tyro.cli(Command, description=__doc__)
+    try:
+        if getattr(command, "ids", None) == ():
+            raise Refused("name at least one tab id (`firefox-tabs list` shows them)")
+        command.run()
+    except Refused as e:
+        sys.exit(f"firefox-tabs: {e}")
+
+
+# --- the channel
+
+
+def request(cmd: str, **args) -> dict:
+    """Firefox's answer to one command; raises Refused with Firefox's reason when it refuses."""
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(REPLY_WITHIN)
+            s.connect(str(SOCKET))
+            s.sendall((json.dumps({"cmd": cmd, **args}) + "\n").encode())
+            line = s.makefile(encoding="utf-8").readline()
+    except (FileNotFoundError, ConnectionRefusedError):
+        raise NotRunning(
+            f"Firefox is not running: nothing answers on {SOCKET}. A Firefox started before desktop/firefox-tabs.js "
+            "was installed has to be restarted."
+        ) from None
+    except TimeoutError:
+        raise Refused(f"Firefox did not answer within {REPLY_WITHIN} s; is a dialog waiting in it?") from None
+    if not line:
+        raise Refused("Firefox closed the connection without answering")
+    reply = json.loads(line)
+    if not reply["ok"]:
+        hint = " (`firefox-tabs list` shows the open tabs)" if "missing" in reply else ""
+        raise Refused(reply["error"] + hint)
+    return reply
+
+
+def named(ids: tuple[int, ...]) -> list[dict]:
+    """The open tabs the ids name, in their order; refuses all of them when one names no open tab."""
+    by_id = {t["id"]: t for t in request("list")["tabs"]}
+    missing = [i for i in ids if i not in by_id]
+    if missing:
+        raise Refused(f"no open tab has id {', '.join(map(str, missing))} (`firefox-tabs list` shows the open tabs)")
+    return [by_id[i] for i in ids]
+
+
+# --- the session file, when Firefox is not running
+
+
+def default_profile() -> Path:
+    """The profile profiles.ini marks as the one this installation starts with."""
+    ini = ConfigParser()
+    if not ini.read(PROFILES / "profiles.ini"):
+        raise Refused(f"no {PROFILES / 'profiles.ini'}: name the profile with --profile")
+    sections = [ini[s] for s in ini.sections()]
+    chosen = next((s["Default"] for s in sections if s.name.startswith("Install") and "Default" in s), None)
+    if chosen is None:
+        chosen = next((s["Path"] for s in sections if s.get("Default") == "1" and "Path" in s), None)
+    if chosen is None:
+        raise Refused(f"{PROFILES / 'profiles.ini'} marks no default profile: name it with --profile")
+    path = Path(chosen)
+    return path if path.is_absolute() else PROFILES / path
+
+
+def session_file(profile: Path) -> Path:
+    """The newer of the file Firefox writes as it quits and the one it keeps current while it runs."""
+    candidates = [p for p in (profile / "sessionstore.jsonlz4", profile / "sessionstore-backups/recovery.jsonlz4")
+                  if p.exists()]
+    if not candidates:
+        raise Refused(f"Firefox is not running, and {profile} holds no session file")
+    return max(candidates, key=lambda p: p.stat().st_mtime)
+
+
+def read_jsonlz4(file: Path):
+    """Mozilla's LZ4 framing: the magic `mozLz40\\0`, the decompressed size as 4 bytes little-endian, one LZ4 block."""
+    data = file.read_bytes()
+    if not data.startswith(b"mozLz40\0"):
+        raise Refused(f"{file} is not a mozLz4 file")
+    return json.loads(lz4_block(data[12:]))
+
+
+def lz4_block(src: bytes) -> bytes:
+    """An LZ4 block decoded, as https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md lays it out."""
+    out = bytearray()
+    i = 0
+
+    def length(n: int) -> int:
+        nonlocal i
+        if n == 15:
+            while True:
+                n += src[i]
+                i += 1
+                if src[i - 1] != 255:
+                    break
+        return n
+
+    while i < len(src):
+        token = src[i]
+        i += 1
+        literals = length(token >> 4)
+        out += src[i : i + literals]
+        i += literals
+        if i >= len(src):
+            break
+        start = len(out) - (src[i] | src[i + 1] << 8)
+        i += 2
+        todo = length(token & 15) + 4
+        while todo:  # the match may overlap what it copies
+            chunk = out[start : start + todo]
+            out += chunk
+            start += len(chunk)
+            todo -= len(chunk)
+    return bytes(out)
+
+
+def tabs_from_session(session: dict) -> list[dict]:
+    tabs = []
+    for w, window in enumerate(session.get("windows", []), 1):
+        groups = {g["id"]: g.get("name") or "" for g in window.get("groups", [])}
+        selected = window.get("selected", 1) - 1
+        for i, tab in enumerate(window.get("tabs", [])):
+            entries = tab.get("entries") or [{}]
+            entry = entries[min(max(tab.get("index", len(entries)), 1), len(entries)) - 1]
+            tabs.append({
+                "id": None,
+                "window": w,
+                "index": i,
+                "title": entry.get("title") or entry.get("url", ""),
+                "url": entry.get("url", ""),
+                "pinned": bool(tab.get("pinned")),
+                "unloaded": True,
+                "selected": i == selected,
+                "group": groups.get(tab.get("groupId")),
+                "lastAccessed": tab.get("lastAccessed", 0),
+            })
+    return tabs
+
+
+# --- output
+
+
+def markdown_link(tab: dict) -> str:
+    title = (tab["title"] or tab["url"]).replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+    url = tab["url"]
+    if any(c in url for c in " ()<>"):
+        url = "<" + url.replace("<", "%3C").replace(">", "%3E") + ">"
+    return f"- [{title}]({url})\n"
+
+
+def person_reads() -> bool:
+    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def paint(text: str, *codes: str) -> str:
+    return f"\033[{';'.join(codes)}m{text}\033[0m"
+
+
+def table(tabs: list[dict]) -> str:
+    width = shutil.get_terminal_size().columns
+    shown_id = lambda t: "-" if t["id"] is None else str(t["id"])
+    id_width = max((len(shown_id(t)) for t in tabs), default=1)
+    out = []
+    for window in dict.fromkeys(t["window"] for t in tabs):
+        in_window = [t for t in tabs if t["window"] == window]
+        out.append(paint(f"window {window}", "1", "36") + paint(f"  {len(in_window)} tabs", "2"))
+        for t in in_window:
+            marks = "".join(m for m, on in (("*", t["selected"]), ("p", t["pinned"]), ("z", t["unloaded"])) if on)
+            group = f"[{t['group']}] " if t["group"] else ""
+            head = f"  {shown_id(t):>{id_width}} {marks:<3} {group}{t['title']}"
+            room = width - len(head) - 2
+            url = t["url"] if len(t["url"]) <= room else t["url"][: max(room - 1, 0)] + "…"
+            out.append(head + (paint("  " + url, "2") if room > 10 else ""))
+    windows = len({t["window"] for t in tabs})
+    out.append(paint(f"{len(tabs)} tabs in {windows} windows   * selected  p pinned  z unloaded", "2"))
+    return "\n".join(out)
+
+
+def show(tabs: list[dict], plain: bool = False) -> None:
+    """A table for a person; otherwise a line per tab: id, window, group, title and url, tab-separated."""
+    if person_reads() and not plain:
+        return print(table(tabs))
+    for t in tabs:
+        print("\t".join("" if v is None else str(v) for v in (t["id"], t["window"], t["group"], t["title"], t["url"])))
+
+
+if __name__ == "__main__":
+    main()
