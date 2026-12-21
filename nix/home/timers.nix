@@ -1120,7 +1120,8 @@ in
   # --- The flat's air → the lifelog record ---
   # The frames pc's broker received from the air monitors (../nixos/pc/qingping.nix),
   # copied whole; what a run records, and what counts as a skip or a fail:
-  # `qingping-pull --help`. A quarter to the hour: ahead of jarvis-sync's :05.
+  # `qingping-pull --help`. Forty-eight past: ahead of jarvis-sync's :05, and on a
+  # minute no other job takes.
 
   systemd.user.services.qingping-pull = {
     Unit = {
@@ -1145,7 +1146,7 @@ in
   systemd.user.timers.qingping-pull = {
     Unit.Description = "Air monitor frames from pc (hourly)";
     Timer = {
-      OnCalendar = "*:45:00";
+      OnCalendar = "*:48:00";
       Persistent = true;
     };
     Install.WantedBy = [ "timers.target" ];
