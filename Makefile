@@ -53,6 +53,8 @@ KILL_AFTER = 10
 # Bytes past which no file a test writes grows.
 FILE_LIMIT = 2147483648
 
+NO_USER_BUS = --setenv DBUS_SESSION_BUS_ADDRESS unix:path=/dev/null
+
 # Each file runs in a PID namespace of its own (bubblewrap), so nothing it started outlives it, whatever session it
 # moved that to, and however the file or the make running it ends. Its TMPDIR is a directory of its own, removed once
 # the file has ended, with a path short enough for the unix sockets the tests make under it.
@@ -61,6 +63,8 @@ FILE_LIMIT = 2147483648
 # that drives either says so on a line `# runs outside the namespace: <why>` among its first five, and runs in a systemd
 # scope of its own instead, killed whole once the file ends. The scope's own deadline kills it where the make running it
 # was killed first. A tmux pane runs in a scope of tmux's own, and ends on the hangup its server's death sends it.
+# The namespace has no user bus: a tmux asks systemd over it to move its pane, by pid, into a scope, and systemd takes
+# the namespace's pid for the host's process of that number, which then dies with the test's scope.
 # A sub-make given no files would run the default goal instead.
 run-files = $(if $(2),$(NICE) $(MAKE) --no-print-directory -k $(1) RESULTS=$$results TIMEOUT=$(TIMEOUT) KILL_AFTER=$(KILL_AFTER) FILE_LIMIT=$(FILE_LIMIT) $(patsubst %,run/%,$(2));)
 
@@ -77,7 +81,7 @@ run/%:
 			prlimit --fsize=$(FILE_LIMIT) timeout -k $(KILL_AFTER) $(TIMEOUT) ./$* < /dev/null 2>&1; rc=$$?; \
 		systemctl --user kill --signal=SIGKILL "$$unit.scope" 2>/dev/null; \
 	  else \
-		TMPDIR=$$scratch prlimit --fsize=$(FILE_LIMIT) bwrap --unshare-pid --die-with-parent --dev-bind / / --proc /proc \
+		TMPDIR=$$scratch prlimit --fsize=$(FILE_LIMIT) bwrap --unshare-pid --die-with-parent --dev-bind / / --proc /proc $(NO_USER_BUS) \
 			timeout -k $(KILL_AFTER) $(TIMEOUT) ./$* < /dev/null 2>&1; rc=$$?; \
 	  fi; rm -rf "$$scratch"; exit $$rc ) | tee "$$log"; rc=$${PIPESTATUS[0]}; \
 	case $$rc in \
