@@ -41,6 +41,17 @@ for db in "${mdsr_dbs[@]}"; do
     sqlite3 "$db" ".backup '$mdsr_stage/$(basename "$db")'"
 done
 
+# --- github-traffic (GitHub's traffic history) ------------------------------
+# GitHub keeps a repository's traffic for 14 days; past that, bin/github-traffic's
+# files are the only copy. It replaces each file whole by a rename, so a plain
+# copy is consistent.
+gh_traffic_stage="$stage/github-traffic"
+rm -rf "$gh_traffic_stage"
+mkdir -p "$gh_traffic_stage"
+if [ -d "$HOME/data/github-traffic" ]; then
+    cp -a "$HOME/data/github-traffic/." "$gh_traffic_stage/"
+fi
+
 # --- sftpgo (file drop) ----------------------------------------------------
 # Accounts, quotas, shares and event rules — none of it reproducible from the
 # Nix config. SFTPGo's own dump is the right unit: it is exactly what `loaddata`

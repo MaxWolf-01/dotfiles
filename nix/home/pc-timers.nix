@@ -20,6 +20,10 @@ let
     bash coreutils jq uv sops curl
   ]);
 
+  # github-traffic: gh reads the traffic with max's gh login; jq builds
+  # bin/run-log's line.
+  githubTrafficPath = lib.makeBinPath (with pkgs; [ bash coreutils jq uv gh ]);
+
   # systemd for journalctl: the watchdog asks it when units without a run log
   # last finished cleanly, here and (over ssh) on the laptop; uv runs
   # bin/hosts, which says which host runs each backup.
@@ -401,6 +405,33 @@ in
     Unit.Description = "Daily Geizhals price check";
     Timer = {
       OnCalendar = "*-*-* 07:00:00";
+      Persistent = true;
+      RandomizedDelaySec = "1h";
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
+  # --- GitHub traffic history ---
+  # GitHub keeps a repository's traffic for 14 days; this keeps it from now on,
+  # in ~/data/github-traffic: `github-traffic --help`.
+
+  systemd.user.services.github-traffic = {
+    Unit = {
+      Description = "Keep GitHub traffic past the 14 days GitHub holds it";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      Environment = [ "PATH=${githubTrafficPath}" ];
+      ExecStart = "${dotfiles}/bin/github-traffic yapit-tts/yapit";
+    };
+  };
+
+  systemd.user.timers.github-traffic = {
+    Unit.Description = "Daily read of GitHub traffic";
+    Timer = {
+      OnCalendar = "daily";
       Persistent = true;
       RandomizedDelaySec = "1h";
     };
