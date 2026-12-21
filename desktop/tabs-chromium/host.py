@@ -38,7 +38,6 @@ def main() -> None:
     server = socket.socket(socket.AF_UNIX)
     os.umask(0o177)
     server.bind(str(path))
-    ours = path.stat().st_ino
     server.listen()
 
     waiting: dict[int, queue.Queue] = {}
@@ -82,8 +81,7 @@ def main() -> None:
             if answer:
                 answer.put(message["reply"])
     finally:
-        if path.exists() and path.stat().st_ino == ours:
-            path.unlink()
+        path.unlink(missing_ok=True)
 
 
 def messages(stream):
