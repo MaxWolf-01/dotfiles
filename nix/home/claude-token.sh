@@ -25,9 +25,9 @@
 # caller's environment first, so a session started from another account's shell
 # never runs on, or is named for, that account.
 #
-# No file claude or anything it starts writes grows past AGENT_FILE_LIMIT: a byte
-# count, or one with a K, M, G or T suffix in powers of 1024 (50G, the default),
-# or `unlimited`. Only the soft limit is set, below the hard one where that is lower,
+# No file claude or anything it starts writes grows past AGENT_FILE_LIMIT: a size
+# as `numfmt --from=iec` reads one (50G, the default, or a byte count), or
+# `unlimited`. Only the soft limit is set, below the hard one where that is lower,
 # so a command raises it for itself (`ulimit -S -f unlimited`, or
 # `prlimit --fsize=unlimited -- <command>`) and a runaway writer is killed by
 # SIGXFSZ ("File size limit exceeded", exit 153) instead of filling the disk.
@@ -94,14 +94,15 @@ want=${AGENT_FILE_LIMIT:-50G}
 hard=$(ulimit -H -f)
 if [ "$want" = unlimited ]; then
     blocks=$hard
-elif [[ $want =~ ^([0-9]+)([KMGT]?)$ ]]; then
-    case ${BASH_REMATCH[2]} in K) shift=10 ;; M) shift=20 ;; G) shift=30 ;; T) shift=40 ;; *) shift=0 ;; esac
-    blocks=$(((10#${BASH_REMATCH[1]} << shift) / 1024))
+elif bytes=$(numfmt --from=iec -- "$want" 2> /dev/null) && [[ $bytes =~ ^[0-9]{4,18}$ ]] && [ "$bytes" -ge 1024 ]; then
+    blocks=$((bytes / 1024))
     [ "$hard" = unlimited ] || [ "$blocks" -le "$hard" ] || blocks=$hard
 else
-    echo "claude: AGENT_FILE_LIMIT='$want' is neither a size (50G, 512M, a byte count) nor 'unlimited'" >&2
+    blocks=
+fi
+if [ -z "$blocks" ] || ! ulimit -S -f "$blocks" 2> /dev/null; then
+    echo "claude: AGENT_FILE_LIMIT='$want' is neither a size of 1K or more (50G, 512M, a byte count) nor 'unlimited'" >&2
     exit 2
 fi
-ulimit -S -f "$blocks"
 
 exec "$real" "$@"
