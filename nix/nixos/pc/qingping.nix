@@ -6,8 +6,9 @@
 # broker once, on Qingping's developer platform: bin/qingping-setup walks max
 # through it.
 #
-# A monitor speaks Qingping's binary CG protocol and needs no answer to an upload,
-# so the broker and mosquitto_sub are all that runs; lifelog decodes the frames.
+# A monitor speaks Qingping's binary CG protocol. Its protocol page documents no
+# answer to an upload, and no open-source reader of it sends one, so the broker and
+# mosquitto_sub are all that runs; lifelog decodes the frames.
 
 let
   store = "/home/max/data/qingping";
