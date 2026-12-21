@@ -109,7 +109,7 @@ let
     bash coreutils uv openssh rsync sops jq
   ]);
 
-  # phone-usage-collect and qingping-pull are uv scripts; ssh and rsync reach the
+  # phone-usage-collect and qingping-pull are uv scripts, picture-index-pull a bash one; ssh and rsync reach the
   # phone and pc; jq for bin/run-log.
   phoneUsagePath = lib.makeBinPath (with pkgs; [
     bash coreutils uv openssh rsync jq
@@ -1148,6 +1148,41 @@ in
     Unit.Description = "Air monitor readings from pc (hourly)";
     Timer = {
       OnCalendar = "*:48:00";
+      Persistent = true;
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
+  # --- The pictures lifelog source, from pc ---
+  # The copy of the picture store picture-index-ship takes on pc, copied whole;
+  # what a run records, and what counts as a skip or a fail: the head of
+  # secrets/scripts/picture-index-pull. Twenty-eight past, ten minutes after
+  # pc's :18 ship, on a minute no other job takes.
+
+  systemd.user.services.picture-index-pull = {
+    Unit = {
+      Description = "Copy the picture store's copy from pc";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      Environment = [
+        "PATH=${phoneUsagePath}"
+        "SSH_AUTH_SOCK=${sshAuthSock}"
+      ];
+      ExecStart = "${secrets}/scripts/picture-index-pull --record";
+      # A hung oneshot would make every later firing a silent no-op.
+      TimeoutStartSec = "30min";
+      Nice = 10;
+      IOSchedulingClass = "idle";
+    };
+  };
+
+  systemd.user.timers.picture-index-pull = {
+    Unit.Description = "Picture store's copy from pc (hourly)";
+    Timer = {
+      OnCalendar = "*:28:00";
       Persistent = true;
     };
     Install.WantedBy = [ "timers.target" ];
