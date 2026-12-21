@@ -93,7 +93,7 @@ gh auth login -w
 ./setup secrets                # clones secrets repo, decrypts SSH key + secrets
 restore-working                # restore data from rsync.net backup
 ./setup get_claude             # after restore to avoid .claude/ conflicts
-./setup agy_rules              # links agy's rules to the agents repo
+./setup agy_rules              # writes agy's rules from the agents repo; again after the core changes
 systemctl --user enable --now working-rsyncnet.timer working-pc.timer working-xmg19.timer # re-enable backups
 ```
 
