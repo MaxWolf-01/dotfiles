@@ -111,6 +111,8 @@
       sleep-inactive-battery-timeout = 1800;
       idle-dim = false;
       power-button-action = "interactive";
+      # On, it switches the firmware profile at low battery, which `mode` reads as the fan key choosing silent.
+      power-saver-profile-on-low-battery = false;
     };
 
     # gsd-housekeeping notifies about a filesystem only once it is under both
