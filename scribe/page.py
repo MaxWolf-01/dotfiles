@@ -446,6 +446,7 @@ def to_html(conv: dict, an: dict, st: dict, figs: list[dict], md: str, audio: st
         "md": md,
         "audio": audio,
         "clock": [[st["at"], clock_seconds(st["clock"])] for st in conv.get("stretches") or []],
+        "recordings": list({st["recording"]: [st["recording"], st["clock"]] for st in reversed(conv.get("stretches") or []) if st.get("recording")}.values())[::-1],
         "built": dt.datetime.now().isoformat(timespec="seconds"),
     }
     blob = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
