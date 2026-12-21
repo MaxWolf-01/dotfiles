@@ -22,6 +22,7 @@ page saves by, container-hub open and diffview handing it pages, a hub with no p
 import contextlib
 import fcntl
 import gzip
+import io
 import http.client
 import http.server
 import json
@@ -64,6 +65,8 @@ UNKNOWN = "dcdcdcdc-0000-4000-8000-000000000015"  # of no transcript on this hos
 FORKED = "fefefefe-0000-4000-8000-000000000016"  # a session of pc's, forked here from its copy
 RELEASED = "17171717-0000-4000-8000-000000000017"  # idle in a tmux pane, released to another host
 SPENT = "18181818-0000-4000-8000-000000000018"  # idle in a tmux pane, moved to another profile
+NESTING = "19191919-0000-4000-8000-000000000019"  # idle in a tmux pane, a `claude` running under its tool call
+NESTED = "1a1a1a1a-0000-4000-8000-00000000001a"  # that `claude`, which names its parent's pane
 
 w = fakes.World(port=free_port(), tmux=True)
 SCRATCH, HOME, TEMP, ENV, PORT, clock, hub = w.scratch, w.home, w.temp, w.env, w.port, w.clock, w.hub
@@ -267,6 +270,28 @@ while True:
         status_code, answer = typed("hello")
         check("a pane that does not hold the session's process is sent nothing", (409, True, b""),
               (status_code, "no longer holds" in answer.get("error", ""), arrives(b"")))
+        # A `claude` started from a session's Bash call inherits its $TMUX_PANE, and registers the pane as its own; here
+        # the pane's program stands in for the outer session, and a child it was started with for the nested one.
+        nest_got = SCRATCH / "received-nesting"
+        tmux("new-session", "-d", "-s", "nesting", "-x", "100", "-y", "20",
+             f"sleep 600 & exec {shlex.join([sys.executable, str(recorder), str(nest_got)])}")
+        outer_pid = tmux("display-message", "-p", "-t", "nesting:", "#{pane_pid}")
+        nest_pane = tmux("display-message", "-p", "-t", "nesting:", "#{pane_id}")
+        deadline = time.monotonic() + 10
+        while not nest_got.exists() and time.monotonic() < deadline:  # the recorder runs, so the shell started the sleep
+            time.sleep(0.05)
+        inner_pid = subprocess.run(["pgrep", "-P", outer_pid, "-x", "sleep"], capture_output=True, text=True).stdout.split()[0]
+        proc_start = lambda pid: Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        registered(NESTING, pid=int(outer_pid), started=proc_start(outer_pid), tmux=f"nesting:@1.{nest_pane}")
+        registered(NESTED, pid=int(inner_pid), started=proc_start(inner_pid), tmux=f"nesting:@1.{nest_pane}")
+        status_code, answer = hub.type_into({"unit": NESTED, "text": "meant for the nested session"})
+        nested_got = nest_got.read_bytes()
+        check("a session nested under another session's tool call is sent nothing in the pane it names, the outer "
+              "session's", (409, True, b""), (status_code, "no longer holds" in answer.get("error", ""), nested_got))
+        check("...and the outer session still is", 200, hub.type_into({"unit": NESTING, "text": "for the outer one"})[0])
+        settles("...its text arriving there", b"\x1b[200~for the outer one\x1b[201~\r", nest_got.read_bytes)
+        for gone in (NESTED, NESTING):
+            (HOME / ".claude/sessions" / f"{gone[:8]}.json").unlink()
         # --- hub-reloads-mx: /reload-plugins typed into a session whose input box is empty, and only there. Each pane
         # runs the recorder, its input box holding the draft given.
         page(HOME / ".claude" / "plugins" / "installed_plugins.json", json.dumps({"plugins": {"mx@MaxWolf-01": [{"version": "1.0.55"}]}}))
@@ -484,10 +509,16 @@ while data := os.read(0, 4096):
             shown = lambda key=CONTINUER: view(key).get("handoff")
             offered = lambda key=CONTINUER: (lambda h: h and {k: v for k, v in h.items() if k != "at"})(shown(key))
 
+            logged: list[str] = []  # what the hub's log said of the last click
+
             def asked(offer: str, box: dict | None = None):
                 """A click on what the box offers, as the box showed it: by default, as it shows it now."""
                 box = box or shown() or {}
-                return hub.hand_off({"unit": CONTINUER, "offer": offer, **{k: box.get(k) for k in ("path", "at", "behind")}})
+                with contextlib.redirect_stderr(io.StringIO()) as log:
+                    answer = hub.hand_off({"unit": CONTINUER, "offer": offer, **{k: box.get(k) for k in ("path", "at", "behind")}})
+                sys.stderr.write(log.getvalue())
+                logged[:] = [line for line in log.getvalue().splitlines() if line.startswith("hand-off ")]
+                return answer
 
             def got(expected: bytes = b"") -> bytes:
                 """What reached the pane, once it is what was expected or a few seconds have passed."""
@@ -510,10 +541,27 @@ while data := os.read(0, 4096):
                   {"offer": "write"}, offered())
             idle_in_pane(cwd=HOME)
             check("...and none in a working directory with no agent repo, where no handoff could go", None, offered())
+            plain = HOME / "repos" / "plain"  # a code repo with no agent repo in it
+            plain.mkdir(parents=True)
+            git(plain, "init", "-q")
+
+            def offered_said() -> tuple:
+                """What the box offers, and how many times the hook said it found no agent repo meanwhile."""
+                with contextlib.redirect_stderr(io.StringIO()) as log:
+                    got = offered()
+                sys.stderr.write(log.getvalue())
+                return got, log.getvalue().count("no agent repo found")
+            idle_in_pane(cwd=plain)
+            check("...nor in a code repo with none, the hook saying so once", (None, 1), offered_said())
+            git(plain, "commit", "-q", "--allow-empty", "-m", "work")
+            check("...and once only, whatever git does in the repo after", [(None, 0), (None, 0)], [offered_said(), offered_said()])
+            (plain / "agent" / "tickets").mkdir(parents=True)
+            check("...until an agent repo appears there, offered to write one then", ({"offer": "write"}, 0), offered_said())
             idle_in_pane()
             prompt(h0)  # the request, as the session receives it
             check("a click asks the session to write its handoff, and types nothing else",
                   ((200, {"asked": "write", "pane": pane}), True), (asked("write"), one_request(b"write", b"commit")))
+            check("...its log naming the request it typed, and where", [f"hand-off of {CONTINUER}, offered write: the write request into {pane}; done"], logged)
             typed_in.write_bytes(b"")
             commit_handoff(h0 + 10)
             check("once the handoff is committed after the last prompt, it is offered to "
@@ -580,11 +628,15 @@ while data := os.read(0, 4096):
                 status_code, answer = asked("hand-off")
                 check(f"a session {case} is refused before anything is typed, the hub saying why",
                       (409, True, b""), (status_code, why in answer.get("error", ""), got()))
+                check("...and its log saying, in one line, the unit, the offer, that nothing was typed, and the refusal",
+                      [f"hand-off of {CONTINUER}, offered hand-off: typed nothing; refused (409): {answer.get('error')}"], logged)
             idle_in_pane()
             then.write_text("{}")
             status_code, answer = asked("hand-off")
             check("no new session in the registry within the wait is refused, with only "
                   "the /clear typed", (409, True, pasted(b"/clear")), (status_code, "no new session" in answer.get("error", ""), got(pasted(b"/clear"))))
+            check("...its log naming the /clear it typed, and why it typed nothing more",
+                  [f"hand-off of {CONTINUER}, offered hand-off: /clear into {pane}; refused (409): {answer.get('error')}"], logged)
             typed_in.write_bytes(b"")
             then.write_text(json.dumps({"sessionId": STALLED, "status": "waiting", "waitingFor": "dialog open"}))
             status_code, answer = asked("hand-off")
@@ -598,6 +650,8 @@ while data := os.read(0, 4096):
             check("a click types /clear, then, once the registry names the new "
                   "session, the line that picks up its handoff by its path, and nothing else", (200, CONTINUED, f"/u/{CONTINUED}", pasted(b"/clear", first)),
                   (status_code, answer.get("unit"), answer.get("view"), got(pasted(b"/clear", first))))
+            check("...the hub's log saying, in one line, each step typed and where",
+                  [f"hand-off of {CONTINUER}, offered hand-off: /clear into {pane}, then the pickup line into {pane}, for session {CONTINUED}; done"], logged)
             new = view(CONTINUED)
             typed_in.write_bytes(b"")
             answered = hub.type_into({"unit": CONTINUED, "text": "and then"})[0]
