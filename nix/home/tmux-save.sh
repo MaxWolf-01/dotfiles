@@ -23,8 +23,9 @@
 #   pick an unrelated process and write several lines into the state file.
 # - a pane path keeps runs of spaces; save.sh word-splits it. Both escape only
 #   the first space.
-# - the panes of a `job` (sessions named job-<name>) are saved without their
-#   contents: the job's log holds its output whole (job --help).
+# - a `job`'s session (named job-<name>) is not saved: a restore cannot bring
+#   back its command, only an empty shell nothing would close, and the job's
+#   log holds its output whole (job --help).
 # - resurrect's save hooks are not run, and its old-save pruning is left to the
 #   caller.
 # - a pane running a Claude Code session is saved with the command that resumes
@@ -109,8 +110,9 @@ pane_keys=()
 declare -A fp=() hist_cy=()
 while IFS=$u read -r sess win wact wflags pidx title path pact pcmd ppid hist hbytes cx cy pw ph activity alt pane_id; do
     is_grouped "$sess" && continue
+    [[ $sess == job-* ]] && continue
     key="$sess:$win.$pidx"
-    [[ $sess == job-* ]] || pane_keys+=("$key")
+    pane_keys+=("$key")
     fp[$key]="$pane_id $hist $hbytes $cx $cy $pw $ph $alt $activity"
     hist_cy[$key]="$hist $cy"
     path=${path/ /\\ }
@@ -126,7 +128,7 @@ done < <("$tmux" list-panes -a -F "#{session_name}$u#{window_index}$u#{window_ac
 windows=()
 while IFS= read -r line; do
     IFS=$u read -r sess _ <<<"$line"
-    is_grouped "$sess" || windows+=("$line")
+    is_grouped "$sess" || [[ $sess == job-* ]] || windows+=("$line")
 done < <("$tmux" list-windows -a -F "#{session_name}$u#{window_index}$u:#{window_name}$u#{window_active}$u:#{window_flags}$u#{window_layout}")
 : >"$cmds"
 for line in "${windows[@]}"; do
