@@ -220,7 +220,7 @@ function limits({fan_rpm, fan_duty, ac_watts, battery_watts}) {
     };
     return [
         fan_rpm ? `fans at most about ${fan_rpm.toLocaleString('en')} rpm` : `fans at most duty ${fan_duty} of 255`,
-        `CPU on AC: ${ac_watts ? watts(ac_watts) : "the firmware profile's own limits"}`,
+        `CPU on AC: ${watts(ac_watts)}`,
         `CPU on battery: ${battery_watts ? watts(battery_watts) : "the firmware's 30-40 W"}`,
     ];
 }
