@@ -1,7 +1,7 @@
 """A fake Firefox on firefox-tabs' channel, and proposals to review, for the review tests.
 
 The fake holds tabs and answers list, close, move and group as desktop/firefox-tabs.js does, refusing a request that
-names an id no open tab has.
+names an id no open tab has, and a group whose name is in `refused_groups`, as Firefox refuses what it cannot do.
 """
 
 import json
@@ -17,6 +17,7 @@ class FakeFirefox:
 
     def __init__(self, path: Path, tabs: list[dict]):
         self.tabs, self.asked = tabs, []
+        self.refused_groups: set[str] = set()
         path.parent.mkdir(parents=True, mode=0o700)
         self.sock = socket.socket(socket.AF_UNIX)
         self.sock.bind(str(path))
@@ -41,6 +42,8 @@ class FakeFirefox:
         if missing:
             return {"ok": False, "error": f"no open tab has id {', '.join(map(str, missing))}", "missing": missing}
         named = [by_id[i] for i in ask["ids"]]
+        if cmd == "group" and ask["name"] in self.refused_groups:
+            return {"ok": False, "error": f"cannot make the group {ask['name']}"}
         if cmd == "close":
             self.tabs = [t for t in self.tabs if t not in named]
         elif cmd == "move":
