@@ -1,5 +1,5 @@
 ---
-description: Sort max's open Firefox tabs in one round, closing, grouping and saving them on his word given on one page. Use when max, or Jarvis through him, asks to sort, clean up or triage his tabs.
+description: Sort max's open Firefox tabs in one round, closing, grouping and handing them to Jarvis on his word given on one page. Use when max, or Jarvis through him, asks to sort, clean up or triage his tabs.
 ---
 
 `firefox-tabs` (`bin/`) does the work, and `firefox-tabs --help` and `firefox-tabs review --help` say what each command does and the schema of each file.
@@ -15,8 +15,8 @@ Nothing here acts on a tab before he applies the set, except writing a link down
    - `close`: a duplicate (two tabs on one URL are two ids: close all but one), a search, a page done with, a login or error page.
      Where the page holds something he still has to do, write its link into the todo file it belongs to before proposing, and name the file in the reason.
    - `group` under a `name`: tabs of one piece of work.
-   - `save` to a to-read list (`to`): an article, paper or video he means to read and is not reading now.
-     The list is `~/Documents/to-read.md` unless he names another.
+   - `jarvis`: hand the tab to Jarvis, which files it where it fits (a reminder, a calendar entry, one of the vault's reading lists): an article, paper or video he means to read and is not reading now, or a page tied to a date or a thing to do.
+     The reason is what Jarvis files it by, so say what it is for, not only what it is.
    - `keep`: only where he might expect another action, saying why not.
    Pinned tabs and the selected tab in each window stay as they are, with no proposal.
    Each proposal's `reason` says, in 80 to 300 characters, what the tab is and why this action, so he never has to open it to decide.
@@ -26,4 +26,4 @@ Nothing here acts on a tab before he applies the set, except writing a link down
    The page opens by itself; tell him it is open.
    Wait on the job, with no deadline shorter than his day.
 6. **Report** what was not applied as proposed, from its output: a `gone` or `changed` tab moved on after you read it, and a `failed` one says why.
-   Then push the sorted tabs to Jarvis: `jarvis-sync --tabs`.
+   Then push to Jarvis: `jarvis-sync` where he handed it a tab, since only the full push carries the handed tabs, else `jarvis-sync --tabs`.
