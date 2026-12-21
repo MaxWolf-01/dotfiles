@@ -20,4 +20,7 @@ in
   ];
 
   services.jarvis.enable = true;
+  # Logged for four days first; the calls it refuses (node's io_uring, DuckDB's
+  # and ffprobe's NUMA calls, runc's new mount API) all have fallbacks.
+  services.jarvis.seccomp = "refuse";
 }
