@@ -20,9 +20,15 @@ piece too short to tell, under 0.4 s.
 
 The model is the embedding model of pyannote's speaker-diarization-community-1, read from the
 Hugging Face cache; its first install takes some 1.4 GB.
+
+It runs at the lowest CPU and I/O priority Linux has, on half the machine's CPU threads, or on
+as many as $SCRIBE_EMBED_THREADS says.
 """
 
+import ctypes
 import json
+import os
+import platform
 import sys
 import warnings
 import wave
@@ -38,7 +44,13 @@ HELP = f"""the voice fingerprint model is not in the Hugging Face cache. Its pag
 then run scribe again."""
 
 
+IOPRIO_SET = {"x86_64": 251, "aarch64": 30}
+"""ioprio_set's syscall number by machine; Python's standard library has no call for it."""
+IOPRIO_IDLE = 3 << 13
+
+
 def main() -> None:
+    to_the_background()
     import numpy as np
     import torch
 
@@ -48,7 +60,7 @@ def main() -> None:
     if not weights:
         sys.exit(f"scribe voices: {HELP}")
     warnings.filterwarnings("ignore")
-    torch.set_num_threads(max(1, (torch.get_num_threads() or 2)))
+    torch.set_num_threads(threads())
     from pyannote.audio import Model
 
     model = Model.from_pretrained(str(weights[-1])).eval()
@@ -65,6 +77,24 @@ def main() -> None:
             v = model(y[None, None])[0].numpy()
         out.append(None if np.isnan(v).any() else [round(float(f), 6) for f in v])
     json.dump(out, sys.stdout)
+
+
+def to_the_background() -> None:
+    """This thread, and every thread it starts later, at nice 19, SCHED_IDLE and the idle I/O class. Linux
+    sets each per thread and a new thread inherits them, so this runs before any import that starts one."""
+    os.setpriority(os.PRIO_PROCESS, 0, 19)
+    os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+    if number := IOPRIO_SET.get(platform.machine()):
+        ctypes.CDLL(None, use_errno=True).syscall(number, 1, 0, IOPRIO_IDLE)
+
+
+def threads() -> int:
+    asked = os.environ.get("SCRIBE_EMBED_THREADS", "")
+    if not asked:
+        return max(1, (os.cpu_count() or 2) // 2)
+    if not asked.isdigit() or int(asked) < 1:
+        sys.exit(f"scribe voices: SCRIBE_EMBED_THREADS is {asked!r}; it takes a whole number of threads, 1 or more")
+    return int(asked)
 
 
 if __name__ == "__main__":
