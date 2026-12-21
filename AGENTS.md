@@ -213,6 +213,10 @@ reads from the copy `jarvis-sync` ships. The backup key stays on the laptop.
 
 `rec` records the best microphone plugged in; `rec --help` says how.
 
+## Location
+
+`locations-collect` (hourly, zephylux) pulls the phone's GPSLogger fixes from the endpoint in `secrets/location-endpoint/` into lifelog; its `--help` and `secrets/location-endpoint/setup` say how.
+
 ## Knowledge Base Publishing
 
 The Obsidian knowledge vault (`~/repos/obsidian/knowledge-base/`, separate repo with its own CLAUDE.md) publishes selectively to a Quartz site via:
