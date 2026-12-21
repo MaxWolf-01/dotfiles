@@ -3,51 +3,53 @@
 # requires-python = ">=3.11"
 # dependencies = ["tyro>=1.0.14"]
 # ///
-"""List the open Firefox tabs, and close, focus, move, group, unload or save the ones named by id, one by one, or close,
-group and hand them to Jarvis as a set of proposals reviewed on a page.
+"""List the tabs open in Firefox, Brave and Chromium, and close, focus, move, group, unload or save the ones named by
+id, one by one, or close, group and hand them to Jarvis as a set of proposals reviewed on a page.
 
-Firefox's startup script (desktop/firefox-tabs.js) answers on the Unix socket
-~/.local/state/firefox-tabs/socket. A tab's id lasts as long as the tab, across
-moves and unloads, and is new each time Firefox starts. A command that names an
-id no open tab has acts on none of them and names the missing ids; `review` applies the
-rest and reports those.
+Each browser answers on a Unix socket of its own, ~/.local/state/tabs/<browser>/socket: Firefox through its startup
+script (desktop/tabs-firefox.js), Brave and Chromium through an extension and its native messaging host
+(desktop/tabs-chromium/). A tab's id is the letter of its browser (f Firefox, b Brave, c Chromium) and a number. It
+lasts as long as the tab, across moves and unloads, and is new each time the browser starts. A command that names an
+id no open tab has acts on none of them and names the missing ids; `review` applies the rest and reports those.
+Moving and grouping take tabs of one browser.
 
-When Firefox is not running, `list` reads the profile's session file instead,
-says so on stderr, and gives every tab the id null; every other command refuses.
+A browser that is not running lists no tabs, except Firefox: `list` reads its profile's session file instead, says
+so on stderr, and gives each of its tabs the id null. A command naming a tab of a browser not running refuses.
 
 JSON schema (list --json):
 
-    [{"id": "int|null", "window": "int", "index": "int", "title": "str", "url": "str",
-      "pinned": "bool", "unloaded": "bool", "selected": "bool", "group": "str|null",
+    [{"id": "str|null (f12)", "browser": "firefox|brave|chromium", "window": "str (f3)", "index": "int",
+      "title": "str", "url": "str", "pinned": "bool", "unloaded": "bool", "selected": "bool", "group": "str|null",
       "lastAccessed": "int (ms since the epoch)"}]
 
 `review` reads a file of proposals, one per tab:
 
-    [{"tab": "int (its id)", "url": "str (the URL it showed when proposed)", "action": "close|group|jarvis|keep",
+    [{"tab": "str (its id)", "url": "str (the URL it showed when proposed)", "action": "close|group|jarvis|keep",
       "reason": "str, 80 to 300 characters", "name": "str (group: the group's label)"}]
 
 and prints what became of each (--json):
 
-    [{"tab": "int", "action": "str", "outcome": "done|taken out|kept|gone|changed|failed", "detail": "str|null"}]
+    [{"tab": "str", "action": "str", "outcome": "done|taken out|kept|gone|changed|failed", "detail": "str|null"}]
 
-A tab handed to Jarvis is a line appended to ~/data/firefox-tabs-handed.jsonl, which jarvis-sync ships to Jarvis:
+A tab handed to Jarvis is a line appended to ~/data/tabs-handed.jsonl, which jarvis-sync ships to Jarvis:
 
     {"handed": "str (ISO 8601, UTC)", "url": "str", "title": "str", "reason": "str"}
 
 Examples:
 
-    firefox-tabs list
-    firefox-tabs list --json | jq '.[] | select(.url | test("youtube"))'
-    firefox-tabs close 12 40 41 --dry-run
-    firefox-tabs close 12 40 41
-    firefox-tabs move 3 7 --window new
-    firefox-tabs group 3 7 --name reading
-    firefox-tabs save 12 40 --to ~/notes/later.md --close
-    firefox-tabs review proposals.json
+    tabs list
+    tabs list --json | jq '.[] | select(.url | test("youtube"))'
+    tabs close f12 f40 b7 --dry-run
+    tabs close f12 f40 b7
+    tabs move f3 f7 --window new
+    tabs group b3 b7 --name reading
+    tabs save f12 c40 --to ~/notes/later.md --close
+    tabs review proposals.json
 """
 
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -58,20 +60,22 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated
 
 import tyro
 
-SOCKET = Path.home() / ".local/state/firefox-tabs/socket"
+BROWSERS = {"f": "firefox", "b": "brave", "c": "chromium"}
+"""Each browser by the letter its tabs' and windows' ids start with."""
+STATE = Path.home() / ".local/state/tabs"
 PROFILES = Path.home() / ".mozilla/firefox"
-PAGE = Path(__file__).resolve().parent / "firefox-tabs-review.html"
+PAGE = Path(__file__).resolve().parent / "tabs-review.html"
 REASON_CHARS = (80, 300)
 ACTIONS = ("close", "group", "jarvis", "keep")
-HANDED = Path.home() / "data/firefox-tabs-handed.jsonl"
+HANDED = Path.home() / "data/tabs-handed.jsonl"
 REPLY_WITHIN = 120
-"""Seconds to wait for Firefox's answer: closing a page with unsaved input waits on max's answer to its prompt."""
+"""Seconds to wait for a browser's answer: closing a page with unsaved input waits on max's answer to its prompt."""
 
-Ids = Annotated[tuple[int, ...], tyro.conf.Positional, tyro.conf.arg(metavar="ID...", help="Tab ids, as `list` shows them; at least one.")]
+Ids = Annotated[tuple[str, ...], tyro.conf.Positional, tyro.conf.arg(metavar="ID...", help="Tab ids, as `list` shows them; at least one.")]
 
 
 class Refused(Exception):
@@ -80,6 +84,9 @@ class Refused(Exception):
 
 class NotRunning(Refused):
     pass
+
+
+ID = re.compile(rf"([{''.join(BROWSERS)}])([0-9]+)")
 
 
 # --- commands
@@ -97,12 +104,22 @@ class List:
     """Profile directory whose session file is read when Firefox is not running; the default profile otherwise."""
 
     def run(self) -> None:
-        try:
-            tabs = request("list")["tabs"]
-        except NotRunning:
-            file = session_file(self.profile or default_profile())
-            print(f"Firefox is not running: read from {file}, ids are null", file=sys.stderr)
-            tabs = tabs_from_session(read_jsonlz4(file))
+        tabs, unread = [], None
+        for browser in BROWSERS.values():
+            try:
+                tabs += listed(browser)
+            except NotRunning:
+                if browser == "firefox":
+                    try:
+                        file = session_file(self.profile or default_profile())
+                        tabs += tabs_from_session(read_jsonlz4(file))
+                        print(f"Firefox is not running: read from {file}, ids are null", file=sys.stderr)
+                    except Refused as e:
+                        unread = e
+        if unread and not tabs:
+            raise unread
+        if unread:
+            print(f"tabs: {unread}", file=sys.stderr)
         if self.json:
             print(json.dumps(tabs, ensure_ascii=False))
         else:
@@ -111,7 +128,7 @@ class List:
 
 @dataclass
 class Close:
-    """Close the tabs named. They stay in Firefox's recently closed tabs."""
+    """Close the tabs named. They stay in the browser's recently closed tabs."""
 
     ids: Ids
     dry_run: bool = False
@@ -120,17 +137,17 @@ class Close:
     def run(self) -> None:
         if self.dry_run:
             return show(named(self.ids))
-        request("close", ids=list(self.ids))
+        act("close", self.ids)
 
 
 @dataclass
 class Focus:
     """Select the tab and raise its window."""
 
-    id: Annotated[int, tyro.conf.Positional, tyro.conf.arg(metavar="ID", help="A tab id, as `list` shows it.")]
+    id: Annotated[str, tyro.conf.Positional, tyro.conf.arg(metavar="ID", help="A tab id, as `list` shows it.")]
 
     def run(self) -> None:
-        request("focus", ids=[self.id])
+        act("focus", (self.id,))
 
 
 @dataclass
@@ -138,11 +155,11 @@ class Move:
     """Move the tabs, in the order named, to the end of a window, or into a new one."""
 
     ids: Ids
-    window: int | Literal["new"]
+    window: str
     """The window's id, as `list` shows it, or `new`."""
 
     def run(self) -> None:
-        print(request("move", ids=list(self.ids), window=self.window)["window"])
+        print(move(self.ids, self.window))
 
 
 @dataclass
@@ -154,7 +171,7 @@ class Group:
     """The group's label."""
 
     def run(self) -> None:
-        request("group", ids=list(self.ids), name=self.name)
+        act("group", self.ids, name=self.name)
 
 
 @dataclass
@@ -164,7 +181,7 @@ class Unload:
     ids: Ids
 
     def run(self) -> None:
-        request("unload", ids=list(self.ids))
+        act("unload", self.ids)
 
 
 @dataclass
@@ -185,7 +202,7 @@ class Save:
         except OSError as e:
             raise Refused(f"cannot write {self.to}: {e.strerror}") from None
         if self.close:
-            request("close", ids=list(self.ids))
+            act("close", self.ids)
 
 
 @dataclass
@@ -195,23 +212,23 @@ class Review:
 
     A proposal whose tab has closed, or shows another URL than the one proposed, is shown but cannot be applied, and is
     checked again as the set is applied: no action reaches a tab other than the one its proposal names. Handing a tab to
-    Jarvis writes its URL, title and reason down for jarvis-sync to ship (schema in `firefox-tabs --help`) and closes
+    Jarvis writes its URL, title and reason down for jarvis-sync to ship (schema in `tabs --help`) and closes
     the tab. Grouping moves the group's tabs into the window of its first and puts
     them into a new tab group of that name. The page is served on 127.0.0.1 until it applies the set, then this exits.
     """
 
-    proposals: Annotated[Path, tyro.conf.Positional, tyro.conf.arg(metavar="FILE", help="The proposals (schema in `firefox-tabs --help`).")]
+    proposals: Annotated[Path, tyro.conf.Positional, tyro.conf.arg(metavar="FILE", help="The proposals (schema in `tabs --help`).")]
     open: bool = True
     """Open the page in the default browser; --no-open prints its address only."""
     json: bool = False
-    """Print what became of each proposal as JSON (schema in `firefox-tabs --help`)."""
+    """Print what became of each proposal as JSON (schema in `tabs --help`)."""
 
     def run(self) -> None:
         proposals = read_proposals(self.proposals)
-        shown = against(proposals, request("list")["tabs"])
+        shown = against(proposals, tabs_of([p["tab"] for p in proposals]))
         server = review_server(shown)
         address = f"http://127.0.0.1:{server.server_address[1]}{server.base}"
-        print(f"firefox-tabs: {len(shown)} proposals at {address}  (Ctrl-C stops, applying nothing)", file=sys.stderr)
+        print(f"tabs: {len(shown)} proposals at {address}  (Ctrl-C stops, applying nothing)", file=sys.stderr)
         if self.open:
             subprocess.Popen(["xdg-open", address], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
@@ -242,48 +259,108 @@ Command = (
 def main() -> None:
     command = tyro.cli(Command, description=__doc__)
     try:
-        if getattr(command, "ids", None) == ():
-            raise Refused("name at least one tab id (`firefox-tabs list` shows them)")
+        ids = getattr(command, "ids", None)
+        if ids == ():
+            raise Refused("name at least one tab id (`tabs list` shows them)")
+        given = (command.id,) if isinstance(command, Focus) else ids or ()
+        malformed = [i for i in given if not ID.fullmatch(i)]
+        if malformed:
+            raise Refused(f"{', '.join(malformed)}: a tab id is a browser's letter ({', '.join(BROWSERS)}) and a "
+                          "number (`tabs list` shows them)")
         command.run()
     except Refused as e:
-        sys.exit(f"firefox-tabs: {e}")
+        sys.exit(f"tabs: {e}")
 
 
 # --- the channel
 
 
-def request(cmd: str, **args) -> dict:
-    """Firefox's answer to one command; raises Refused with Firefox's reason when it refuses."""
+def request(browser: str, cmd: str, **args) -> dict:
+    """The browser's answer to one command; raises Refused with its reason when it refuses."""
+    sock = STATE / browser / "socket"
+    name = browser.capitalize()
+    adapter = "desktop/tabs-firefox.js" if browser == "firefox" else "the extension in desktop/tabs-chromium"
     try:
         with socket.socket(socket.AF_UNIX) as s:
             s.settimeout(REPLY_WITHIN)
-            s.connect(str(SOCKET))
+            s.connect(str(sock))
             s.sendall((json.dumps({"cmd": cmd, **args}) + "\n").encode())
             line = s.makefile(encoding="utf-8").readline()
     except (FileNotFoundError, ConnectionRefusedError):
         raise NotRunning(
-            f"Firefox is not running: nothing answers on {SOCKET}. A Firefox started before desktop/firefox-tabs.js "
-            "was installed has to be restarted."
+            f"{name} is not running: nothing answers on {sock}. A {name} started before {adapter} was installed has to "
+            "be restarted."
         ) from None
     except TimeoutError:
-        raise Refused(f"Firefox did not answer within {REPLY_WITHIN} s; is a dialog waiting in it?") from None
+        raise Refused(f"{name} did not answer within {REPLY_WITHIN} s; is a dialog waiting in it?") from None
     except OSError as e:
-        raise Refused(f"the channel to Firefox broke: {e.strerror or e}") from None
+        raise Refused(f"the channel to {name} broke: {e.strerror or e}") from None
     if not line:
-        raise Refused("Firefox closed the connection without answering")
+        raise Refused(f"{name} closed the connection without answering")
     reply = json.loads(line)
     if not reply["ok"]:
-        hint = " (`firefox-tabs list` shows the open tabs)" if "missing" in reply else ""
-        raise Refused(reply["error"] + hint)
+        if "missing" in reply:
+            ids = ", ".join(letter(browser) + str(n) for n in reply["missing"])
+            raise Refused(f"no open tab has id {ids} (`tabs list` shows the open tabs)")
+        raise Refused(reply["error"])
     return reply
 
 
-def named(ids: tuple[int, ...]) -> list[dict]:
+def letter(browser: str) -> str:
+    return next(k for k, v in BROWSERS.items() if v == browser)
+
+
+def listed(browser: str) -> list[dict]:
+    """The browser's open tabs, their ids and windows' ids starting with its letter."""
+    mark = letter(browser)
+    return [{**t, "id": f"{mark}{t['id']}", "browser": browser, "window": f"{mark}{t['window']}"}
+            for t in request(browser, "list")["tabs"]]
+
+
+def tabs_of(ids) -> list[dict]:
+    """The open tabs of the browsers the ids name; refuses where one of them is not running."""
+    return [t for browser in by_browser(ids) for t in listed(browser)]
+
+
+def by_browser(ids) -> dict[str, list[int]]:
+    """The ids' numbers by the browser they name, in the order named."""
+    split = {}
+    for i in ids:
+        mark, n = ID.fullmatch(i).groups()
+        split.setdefault(BROWSERS[mark], []).append(int(n))
+    return split
+
+
+def act(cmd: str, ids, **args) -> None:
+    """Run cmd on the tabs, in each browser they are in; refuses them all when one names no open tab."""
+    split = by_browser(ids)
+    if len(split) > 1:
+        if cmd == "group":
+            raise Refused("the tabs are in different browsers: a group takes tabs of one")
+        named(ids)
+    for browser, numbers in split.items():
+        request(browser, cmd, ids=numbers, **args)
+
+
+def move(ids, window: str) -> str:
+    """Move the tabs to the end of the window, or into a new one; the window's id."""
+    split = by_browser(ids)
+    if len(split) > 1:
+        raise Refused("the tabs are in different browsers: a move takes tabs of one")
+    [(browser, numbers)] = split.items()
+    mark = letter(browser)
+    if window != "new" and not re.fullmatch(rf"{mark}[0-9]+", window):
+        raise Refused(f"{window} is no {browser.capitalize()} window: name one `tabs list` shows, or `new`")
+    target = "new" if window == "new" else int(window[1:])
+    return mark + str(request(browser, "move", ids=numbers, window=target)["window"])
+
+
+def named(ids) -> list[dict]:
     """The open tabs the ids name, in their order; refuses all of them when one names no open tab."""
-    by_id = {t["id"]: t for t in request("list")["tabs"]}
+    by_id = {t["id"]: t for t in tabs_of(ids)}
     missing = [i for i in ids if i not in by_id]
     if missing:
-        raise Refused(f"no open tab has id {', '.join(map(str, missing))} (`firefox-tabs list` shows the open tabs)")
+        raise Refused(f"no open tab has id {', '.join(missing)} (`tabs list` shows the open tabs)")
     return [by_id[i] for i in ids]
 
 
@@ -299,7 +376,7 @@ def read_proposals(file: Path) -> list[dict]:
     except ValueError as e:
         raise Refused(f"{file} is not JSON: {e}") from None
     if not isinstance(proposals, list) or not proposals:
-        raise Refused(f"{file} holds no list of proposals (`firefox-tabs --help` has the schema)")
+        raise Refused(f"{file} holds no list of proposals (`tabs --help` has the schema)")
     faults, seen = [], set()
     for n, p in enumerate(proposals, 1):
         if not isinstance(p, dict):
@@ -307,7 +384,7 @@ def read_proposals(file: Path) -> list[dict]:
             continue
         tab, action, reason = p.get("tab"), p.get("action"), p.get("reason")
         where = f"proposal {n} (tab {tab})"
-        if type(tab) is not int:
+        if not (isinstance(tab, str) and ID.fullmatch(tab)):
             faults.append(f"proposal {n} names no tab id")
         elif tab in seen:
             faults.append(f"{where} names a tab another proposal names")
@@ -322,6 +399,12 @@ def read_proposals(file: Path) -> list[dict]:
             faults.append(f"{where} has a reason of {length} characters, not {REASON_CHARS[0]} to {REASON_CHARS[1]}")
         if action == "group" and not (isinstance(p.get("name"), str) and p["name"].strip()):
             faults.append(f"{where} groups under no name")
+    groups = {}
+    for p in proposals:
+        if isinstance(p, dict) and p.get("action") == "group" and isinstance(p.get("tab"), str) \
+                and isinstance(p.get("name"), str):
+            groups.setdefault(p.get("name"), set()).add(p["tab"][:1])
+    faults += [f"group {name!r} takes tabs of more than one browser" for name, marks in groups.items() if len(marks) > 1]
     if faults:
         raise Refused(f"{file} refused, nothing shown:\n  " + "\n  ".join(faults))
     return proposals
@@ -341,13 +424,20 @@ def against(proposals: list[dict], tabs: list[dict]) -> list[dict]:
 
 def apply(proposals: list[dict], accepted: set[int]) -> list[dict]:
     """Apply the accepted proposals whose tab still shows the URL proposed; what became of every proposal."""
-    by_id = {t["id"]: t for t in request("list")["tabs"]}
+    by_id, down = {}, {}
+    for browser in by_browser(p["tab"] for p in proposals):
+        try:
+            by_id.update((t["id"], t) for t in listed(browser))
+        except NotRunning as e:
+            down[letter(browser)] = str(e)
     outcomes = {}
     todo = []
     for p in proposals:
         tab = by_id.get(p["tab"])
         if p["action"] == "keep":
             outcomes[p["tab"]] = ("kept", None)
+        elif p["tab"][0] in down:
+            outcomes[p["tab"]] = ("failed", down[p["tab"][0]])
         elif tab is None:
             outcomes[p["tab"]] = ("gone", "no open tab has its id")
         elif tab["url"] != p["url"]:
@@ -357,9 +447,9 @@ def apply(proposals: list[dict], accepted: set[int]) -> list[dict]:
         else:
             todo.append(p)
 
-    def batch(ps: list[dict], act) -> None:
+    def batch(ps: list[dict], run) -> None:
         try:
-            act([p["tab"] for p in ps])
+            run([p["tab"] for p in ps])
         except Refused as e:
             outcomes.update({p["tab"]: ("failed", str(e)) for p in ps})
         else:
@@ -375,21 +465,21 @@ def apply(proposals: list[dict], accepted: set[int]) -> list[dict]:
                 f.write(lines)
         except OSError as e:
             raise Refused(f"cannot write {HANDED}: {e.strerror}") from None
-        request("close", ids=[p["tab"] for p in ps])
+        act("close", [p["tab"] for p in ps])
 
     def group(name: str, ids: list[int]) -> None:
         window = by_id[ids[0]]["window"]
         strays = [i for i in ids if by_id[i]["window"] != window]
         if strays:
-            request("move", ids=strays, window=window)
-        request("group", ids=ids, name=name)
+            move(strays, window)
+        act("group", ids, name=name)
 
     handing = [p for p in todo if p["action"] == "jarvis"]
     if handing:
         batch(handing, lambda ids: hand(handing))
     closing = [p for p in todo if p["action"] == "close"]
     if closing:
-        batch(closing, lambda ids: request("close", ids=ids))
+        batch(closing, lambda ids: act("close", ids))
     for name in dict.fromkeys(p["name"] for p in todo if p["action"] == "group"):
         batch([p for p in todo if p["action"] == "group" and p["name"] == name], lambda ids, name=name: group(name, ids))
     return [{"tab": p["tab"], "action": p["action"], "outcome": outcomes[p["tab"]][0], "detail": outcomes[p["tab"]][1]}
@@ -533,7 +623,8 @@ def tabs_from_session(session: dict) -> list[dict]:
             entry = entries[min(max(tab.get("index", len(entries)), 1), len(entries)) - 1]
             tabs.append({
                 "id": None,
-                "window": w,
+                "browser": "firefox",
+                "window": f"f{w}",
                 "index": i,
                 "title": entry.get("title") or entry.get("url", ""),
                 "url": entry.get("url", ""),
@@ -572,7 +663,8 @@ def table(tabs: list[dict]) -> str:
     out = []
     for window in dict.fromkeys(t["window"] for t in tabs):
         in_window = [t for t in tabs if t["window"] == window]
-        out.append(paint(f"window {window}", "1", "36") + paint(f"  {len(in_window)} tabs", "2"))
+        browser = in_window[0]["browser"].capitalize()
+        out.append(paint(f"{browser} window {window}", "1", "36") + paint(f"  {len(in_window)} tabs", "2"))
         for t in in_window:
             marks = "".join(m for m, on in (("*", t["selected"]), ("p", t["pinned"]), ("z", t["unloaded"])) if on)
             group = f"[{t['group']}] " if t["group"] else ""
