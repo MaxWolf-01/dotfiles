@@ -36,9 +36,11 @@
   outputs = { self, nixpkgs, home-manager, rime, disko, catppuccin, greyline, ... }@inputs:
     let
       system = "x86_64-linux";
+      overlay = import ./nix/pkgs/overlay.nix;
       pkgs = import nixpkgs {
         inherit system;
         config.allowUnfree = true;
+        overlays = [ overlay ];
       };
       mkHome = modules: home-manager.lib.homeManagerConfiguration {
         inherit pkgs;
@@ -51,6 +53,7 @@
         inherit system;
         specialArgs = { inherit self rime system; };
         modules = [
+          { nixpkgs.overlays = [ overlay ]; }
           ./nix/nixos/pc/configuration.nix
           home-manager.nixosModules.home-manager
           {
@@ -68,6 +71,7 @@
         inherit system;
         specialArgs = { inherit self rime system; };
         modules = [
+          { nixpkgs.overlays = [ overlay ]; }
           disko.nixosModules.disko
           ./nix/nixos/xmg19/configuration.nix
           home-manager.nixosModules.home-manager
