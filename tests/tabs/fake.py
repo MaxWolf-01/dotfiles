@@ -25,9 +25,17 @@ class FakeBrowser:
         self.sock.listen()
         threading.Thread(target=self.serve, daemon=True).start()
 
+    def stop(self):
+        """The browser quits: nothing answers on its socket any more."""
+        Path(self.sock.getsockname()).unlink()
+        self.sock.close()
+
     def serve(self):
         while True:
-            conn, _ = self.sock.accept()
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:  # stopped
+                return
             with conn:
                 ask = json.loads(conn.makefile(encoding="utf-8").readline())
                 conn.sendall((json.dumps(self.answer(ask)) + "\n").encode())

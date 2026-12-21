@@ -3,24 +3,34 @@
 // host serves bin/tabs on a Unix socket of mode 0600 and passes each request
 // on as {seq, request}, answered here as {seq, reply}, the reply shaped as
 // desktop/tabs-firefox.js shapes its own.
-//
-// A port to a native host keeps the service worker running for as long as it
-// stays open, so the ids below live as long as the browser does.
 
 // Chromium's own tab ids start again from scratch with every launch, so an id
 // of its own would name another tab after a restart. Ours count on from the
-// last launch's, and a tab Chromium swaps for another (onReplaced) keeps its.
-const ids = new Map();
+// last launch's, kept in local storage, and a tab Chromium swaps for another
+// (onReplaced) keeps its. Which tab holds which id is kept in session storage,
+// which lasts as long as the browser does: Chromium stops and restarts this
+// service worker whenever its port to the host closes.
+let ids = {};
 let lastId = 0;
-const idOf = (tab) => {
-  if (!ids.has(tab.id)) ids.set(tab.id, ++lastId);
-  return ids.get(tab.id);
-};
-chrome.tabs.onReplaced.addListener((added, removed) => {
-  if (ids.has(removed)) ids.set(added, ids.get(removed));
-  ids.delete(removed);
+const ready = Promise.all([chrome.storage.local.get({ lastId: 0 }), chrome.storage.session.get({ ids: {} })]).then(
+  ([local, session]) => {
+    lastId = local.lastId;
+    ids = session.ids;
+  },
+);
+const save = () => Promise.all([chrome.storage.local.set({ lastId }), chrome.storage.session.set({ ids })]);
+const idOf = (tab) => (ids[tab.id] ??= ++lastId);
+chrome.tabs.onReplaced.addListener(async (added, removed) => {
+  await ready;
+  if (removed in ids) ids[added] = ids[removed];
+  delete ids[removed];
+  await save();
 });
-chrome.tabs.onRemoved.addListener((tab) => ids.delete(tab));
+chrome.tabs.onRemoved.addListener(async (tab) => {
+  await ready;
+  delete ids[tab];
+  await save();
+});
 
 const normalTabs = () => chrome.tabs.query({ windowType: "normal" });
 
@@ -102,17 +112,30 @@ async function answer(request) {
   try {
     const run = commands[request.cmd];
     if (!run) throw new Error(`unknown command ${JSON.stringify(request.cmd)}`);
+    await ready;
     const before = lastId;
     const result = await run(request);
-    if (lastId !== before) await chrome.storage.local.set({ lastId }); // before the reply hands the new ids out
+    if (lastId !== before) await save(); // before the reply hands the new ids out
     return { ok: true, ...result };
   } catch (e) {
     return { ok: false, error: String(e.message ?? e), ...(e.missing ? { missing: e.missing } : {}) };
   }
 }
 
-chrome.storage.local.get({ lastId: 0 }).then((stored) => {
-  lastId = stored.lastId;
+// A host that exits (it crashed, or another profile's host already serves the
+// socket) says nothing of when one could serve again, so the port is opened
+// again after a wait that doubles from a second up to ten minutes, and starts
+// from a second again once a host answers.
+let wait = 1000;
+function connect() {
   const host = chrome.runtime.connectNative("dev.mwolf.tabs");
-  host.onMessage.addListener(async ({ seq, request }) => host.postMessage({ seq, reply: await answer(request) }));
-});
+  host.onMessage.addListener(async ({ seq, request }) => {
+    wait = 1000;
+    host.postMessage({ seq, reply: await answer(request) });
+  });
+  host.onDisconnect.addListener(() => {
+    setTimeout(connect, wait);
+    wait = Math.min(2 * wait, 600_000);
+  });
+}
+connect();
