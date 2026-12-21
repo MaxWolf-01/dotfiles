@@ -29,10 +29,11 @@ let
   # bin/hosts, which says which host runs each backup.
   watchdogPath = "${backupPath}:${lib.makeBinPath [ pkgs.systemd pkgs.uv ]}";
 
-  # picture-index-ship: uv runs picture-store, rsync and ssh push its copy to
-  # the VPS, jq builds bin/run-log's line.
+  # picture-index-ship: util-linux's mountpoint tells a locked phone dataset,
+  # uv runs picture-store, rsync and ssh push its copy to the VPS, jq builds
+  # bin/run-log's line.
   pictureShipPath = lib.makeBinPath (with pkgs; [
-    bash coreutils uv rsync openssh jq
+    bash coreutils util-linux uv rsync openssh jq
   ]);
 
   # The quota spender: uv runs it, bash and sops read each drained account's

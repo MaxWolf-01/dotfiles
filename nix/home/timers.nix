@@ -109,8 +109,8 @@ let
     bash coreutils uv openssh rsync sops jq
   ]);
 
-  # phone-usage-collect and qingping-pull are uv scripts, picture-index-pull a bash one; ssh and rsync reach the
-  # phone and pc; jq for bin/run-log.
+  # phone-usage-collect and qingping-pull are uv scripts, picture-index-pull a
+  # bash one; ssh and rsync reach the phone and pc; jq for bin/run-log.
   phoneUsagePath = lib.makeBinPath (with pkgs; [
     bash coreutils uv openssh rsync jq
   ]);
