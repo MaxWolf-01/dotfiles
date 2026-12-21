@@ -44,8 +44,8 @@ HELP = f"""the voice fingerprint model is not in the Hugging Face cache. Its pag
 then run scribe again."""
 
 
-IOPRIO_SET = {"x86_64": 251, "aarch64": 30}
-"""ioprio_set's syscall number by machine; Python's standard library has no call for it."""
+IOPRIO_SET = 251
+"""ioprio_set's syscall number on x86_64; Python's standard library has no call for it."""
 IOPRIO_IDLE = 3 << 13
 
 
@@ -84,8 +84,8 @@ def to_the_background() -> None:
     sets each per thread and a new thread inherits them, so this runs before any import that starts one."""
     os.setpriority(os.PRIO_PROCESS, 0, 19)
     os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
-    if number := IOPRIO_SET.get(platform.machine()):
-        ctypes.CDLL(None, use_errno=True).syscall(number, 1, 0, IOPRIO_IDLE)
+    if platform.machine() == "x86_64":
+        ctypes.CDLL(None).syscall(IOPRIO_SET, 1, 0, IOPRIO_IDLE)
 
 
 def threads() -> int:
