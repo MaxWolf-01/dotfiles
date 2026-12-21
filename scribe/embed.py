@@ -47,6 +47,7 @@ then run scribe again."""
 IOPRIO_SET = 251
 """ioprio_set's syscall number on x86_64; Python's standard library has no call for it."""
 IOPRIO_IDLE = 3 << 13
+"""The idle I/O class, IOPRIO_CLASS_IDLE (3), shifted by IOPRIO_CLASS_SHIFT (13), as ioprio_set takes it."""
 
 
 def main() -> None:
@@ -85,7 +86,9 @@ def to_the_background() -> None:
     os.setpriority(os.PRIO_PROCESS, 0, 19)
     os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
     if platform.machine() == "x86_64":
-        ctypes.CDLL(None).syscall(IOPRIO_SET, 1, 0, IOPRIO_IDLE)
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.syscall(IOPRIO_SET, 1, 0, IOPRIO_IDLE):
+            raise OSError(ctypes.get_errno(), "ioprio_set to the idle I/O class failed")
 
 
 def threads() -> int:
