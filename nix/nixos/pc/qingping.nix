@@ -42,9 +42,13 @@ in
     ];
   };
 
-  # The flat's network, where the monitors are. tailscale0 is trusted, so the
-  # tailnet reaches it too, behind the same passwords.
+  # The flat's network, where the monitors are, and nowhere else: tailscale0 is
+  # trusted on pc, so the broker is refused there ahead of that trust. The
+  # firewall rebuilds nixos-fw on every start, so the insert never doubles.
   networking.firewall.interfaces.enp4s0.allowedTCPPorts = [ 1883 ];
+  networking.firewall.extraCommands = ''
+    ip46tables -I nixos-fw 1 -i tailscale0 -p tcp --dport 1883 -j nixos-fw-refuse
+  '';
 
   systemd.services.qingping-store-key = {
     description = "Make the password qingping-store logs in to the broker with";

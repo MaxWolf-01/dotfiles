@@ -21,12 +21,18 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "qingping";
-  # pc's first interface stands for the flat's network, where the module opens the broker on enp4s0, and its second
-  # for any other.
-  nodes.pc = { config, pkgs, ... }: {
+  # pc's interfaces carry its real names: enp4s0 on the flat's network, and
+  # tailscale0, trusted as pc's configuration.nix trusts it, on the tailnet's;
+  # a third, other0, stands for any other network.
+  nodes.pc = { pkgs, ... }: {
     imports = [ ../nix/nixos/pc/qingping.nix ];
-    virtualisation.vlans = [ 1 2 ];
-    networking.firewall.interfaces.eth1.allowedTCPPorts = config.networking.firewall.interfaces.enp4s0.allowedTCPPorts;
+    virtualisation.vlans = [ ];
+    virtualisation.interfaces = {
+      enp4s0 = { vlan = 1; assignIP = true; };
+      tailscale0 = { vlan = 2; assignIP = true; };
+      other0 = { vlan = 3; assignIP = true; };
+    };
+    networking.firewall.trustedInterfaces = [ "tailscale0" ];
     users.users.max = { isNormalUser = true; uid = 1000; };
     environment.systemPackages = [ pkgs.mosquitto ];
     # The hash max's secrets checkout holds on pc, of the VM's own password, and
@@ -43,8 +49,12 @@ pkgs.testers.runNixOSTest {
     virtualisation.vlans = [ 1 ];
     environment.systemPackages = [ pkgs.mosquitto ];
   };
-  nodes.elsewhere = { pkgs, ... }: {
+  nodes.tailnet = { pkgs, ... }: {
     virtualisation.vlans = [ 2 ];
+    environment.systemPackages = [ pkgs.mosquitto ];
+  };
+  nodes.elsewhere = { pkgs, ... }: {
+    virtualisation.vlans = [ 3 ];
     environment.systemPackages = [ pkgs.mosquitto ];
   };
   testScript = { nodes, ... }: let
@@ -109,10 +119,11 @@ pkgs.testers.runNixOSTest {
         assert made.strip() not in pc.succeed("ps -eo args")
         assert pc.succeed("stat -c %a /var/lib/qingping-store-key").strip() == "700"
 
-    with subtest("the broker answers on the flat's network and is not there off it"):
-        # The firewall drops what it refuses, so that attempt times out.
-        flat.succeed("timeout 10 mosquitto_pub -h ${on "eth1"} -u qingping -P ${password} -t qingping/x/up -m x")
-        elsewhere.succeed("ping -c 1 -W 5 ${on "eth2"}")
-        elsewhere.fail("timeout 10 mosquitto_pub -h ${on "eth2"} -u qingping -P ${password} -t qingping/x/up -m x")
+    with subtest("the broker answers on the flat's network, and neither on the tailnet nor off both"):
+        # The firewall drops what it refuses, so those attempts time out.
+        flat.succeed("timeout 10 mosquitto_pub -h ${on "enp4s0"} -u qingping -P ${password} -t qingping/x/up -m x")
+        for node, interface in ((tailnet, "${on "tailscale0"}"), (elsewhere, "${on "other0"}")):
+            node.succeed(f"ping -c 1 -W 5 {interface}")
+            node.fail(f"timeout 10 mosquitto_pub -h {interface} -u qingping -P ${password} -t qingping/x/up -m x")
   '';
 }
