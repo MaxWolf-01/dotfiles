@@ -538,15 +538,14 @@ in
 
   # --- Pictures Jarvis asks for ---
   # Always on: it follows Jarvis's requests over one ssh connection and ends with it, so any exit (jarvis rebooted,
-  # the tailnet gone, pc's data still locked) is one to come back from; StartLimitIntervalSec=0 keeps it trying
-  # through a long outage. uv runs it (PEP 723 shebang), ssh reaches jarvis.
+  # the tailnet gone, pc's data still locked) is one to come back from. uv runs it (PEP 723 shebang), ssh reaches
+  # jarvis.
 
   systemd.user.services.picture-feed = {
     Unit = {
       Description = "Send Jarvis the original pictures he asks for";
       After = [ "network-online.target" ];
       Wants = [ "network-online.target" ];
-      StartLimitIntervalSec = 0;
     };
     Service = {
       Environment = [ "PATH=${lib.makeBinPath (with pkgs; [ coreutils uv openssh ])}" ];
