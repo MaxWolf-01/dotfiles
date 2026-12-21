@@ -67,7 +67,7 @@
   # read_file rules allow, nothing else. A nix-built agy re-executes itself inside it through
   # its /nix/store loader, and every nix-installed command resolves through the profiles, so
   # without these rules no sandboxed command starts (google-antigravity/antigravity-cli#1753).
-  # agy writes this file itself, so the rules are merged in, never linked.
+  # agy rewrites this file itself, so the step merges the rules in.
   home.activation.agySandboxSeesNix = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
     settings=$HOME/.gemini/antigravity-cli/settings.json
     mkdir -p "''${settings%/*}"
