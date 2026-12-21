@@ -63,6 +63,24 @@
     mkdir -p ~/tmp ~/logs
   '';
 
+  # agy's terminal sandbox mounts the system directories, the workspace and the paths its
+  # read_file rules allow, nothing else. A nix-built agy re-executes itself inside it through
+  # its /nix/store loader, and every nix-installed command resolves through the profiles, so
+  # without these rules no sandboxed command starts (google-antigravity/antigravity-cli#1753).
+  # agy writes this file itself, so the rules are merged in, never linked.
+  home.activation.agySandboxSeesNix = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+    settings=$HOME/.gemini/antigravity-cli/settings.json
+    mkdir -p "''${settings%/*}"
+    [ -s "$settings" ] || echo '{}' > "$settings"
+    ${pkgs.jq}/bin/jq --argjson mounts '${builtins.toJSON [
+      "read_file(/nix/store)"
+      "read_file(/run/current-system)"
+      "read_file(${config.home.homeDirectory}/.nix-profile)"
+    ]}' '(.permissions.allow // []) as $allow | .permissions.allow = $allow + ($mounts - $allow)' \
+      "$settings" > "$settings.new"
+    run mv "$settings.new" "$settings"
+  '';
+
   # Home Manager loads its session variables once per login, and every process
   # the login starts inherits the guard that says so. A GNOME session that began
   # before a switch therefore hands each new terminal the guard but not the
