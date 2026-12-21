@@ -30,8 +30,8 @@ let
   watchdogPath = "${backupPath}:${lib.makeBinPath [ pkgs.systemd pkgs.uv ]}";
 
   # picture-index-ship: util-linux's mountpoint tells a locked phone dataset,
-  # uv runs picture-store, rsync and ssh push its copy to the VPS, jq builds
-  # bin/run-log's line.
+  # uv runs picture-store, rsync and ssh push its copy to the VPS with the
+  # ship's own key (no agent), jq builds bin/run-log's line.
   pictureShipPath = lib.makeBinPath (with pkgs; [
     bash coreutils util-linux uv rsync openssh jq
   ]);
@@ -573,15 +573,12 @@ in
   systemd.user.services.picture-index-ship = {
     Unit = {
       Description = "Walk the phone's mirror into the picture store and ship a copy to Jarvis";
-      After = [ "network-online.target" "ssh-agent.service" ];
+      After = [ "network-online.target" ];
       Wants = [ "network-online.target" ];
     };
     Service = {
       Type = "oneshot";
-      Environment = [
-        "PATH=${pictureShipPath}"
-        "SSH_AUTH_SOCK=${sshAuthSock}"
-      ];
+      Environment = [ "PATH=${pictureShipPath}" ];
       ExecStart = "${secrets}/scripts/picture-index-ship --record";
       # The first walk hashes the whole mirror; every later one stats it and
       # hashes what is new. A run this long has hung.
