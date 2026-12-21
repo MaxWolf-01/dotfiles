@@ -2,14 +2,13 @@
 final: prev:
 let
   agy = prev.lib.importJSON ./antigravity-cli-sources.json;
-  platform = prev.stdenvNoCC.hostPlatform;
 in
 {
   antigravity-cli =
     if prev.lib.versionOlder prev.antigravity-cli.version agy.version then
       prev.antigravity-cli.overrideAttrs {
         inherit (agy) version;
-        src = prev.fetchurl agy.platforms.${platform.system}.${platform.libc};
+        src = prev.fetchurl { inherit (agy) url hash; };
       }
     else
       prev.antigravity-cli;

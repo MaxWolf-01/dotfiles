@@ -68,17 +68,31 @@
   # its /nix/store loader, and every nix-installed command resolves through the profiles, so
   # without these rules no sandboxed command starts (google-antigravity/antigravity-cli#1753).
   # agy rewrites this file itself, so the step merges the rules in.
-  home.activation.agySandboxSeesNix = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
-    settings=$HOME/.gemini/antigravity-cli/settings.json
-    mkdir -p "''${settings%/*}"
-    [ -s "$settings" ] || echo '{}' > "$settings"
-    ${pkgs.jq}/bin/jq --argjson mounts '${builtins.toJSON [
+  home.activation.agySandboxSeesNix = let
+    jq = "${pkgs.jq}/bin/jq";
+    mounts = builtins.toJSON [
       "read_file(/nix/store)"
       "read_file(/run/current-system)"
       "read_file(${config.home.homeDirectory}/.nix-profile)"
-    ]}' '(.permissions.allow // []) as $allow | .permissions.allow = $allow + ($mounts - $allow)' \
-      "$settings" > "$settings.new"
-    run mv "$settings.new" "$settings"
+    ];
+  in lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+    settings="$HOME/.gemini/antigravity-cli/settings.json"
+    if ! ${jq} -e --argjson mounts '${mounts}' '$mounts - (.permissions.allow // []) == []' "$settings" > /dev/null 2>&1; then
+      if [[ -v DRY_RUN ]]; then
+        echo "would add agy's sandbox rules to $settings"
+      else
+        mkdir -p "$(dirname "$settings")"
+        [[ -s $settings ]] || echo '{}' > "$settings"
+        tmp=$(mktemp "$settings.hm-XXXXXX")
+        if ${jq} --argjson mounts '${mounts}' \
+          '(.permissions.allow // []) as $allow | .permissions.allow = $allow + ($mounts - $allow)' "$settings" > "$tmp"; then
+          mv "$tmp" "$settings"
+        else
+          rm -f "$tmp"
+          echo "agy: $settings is not JSON jq can read, so agy's sandboxed commands may not start" >&2
+        fi
+      fi
+    fi
   '';
 
   # Home Manager loads its session variables once per login, and every process
