@@ -17,6 +17,8 @@ Examples:
     clawd push agent@pc
 """
 
+import importlib.machinery
+import importlib.util
 import json
 import math
 import os
@@ -39,10 +41,6 @@ from tyro.conf import Positional, arg, subcommand
 REPO = Path(__file__).resolve().parents[1]
 CORE = REPO / "nix/home/claude-accounts.sh"
 
-# The cheapest claude round trip, which push tries a new token with: haiku, so it never eats the weekly Opus budget, and no MCP servers, saved session or skills.
-CHEAPEST_PING = ["timeout", "120", "claude", "-p", "ping", "--model", "haiku", "--strict-mcp-config", "--mcp-config",
-                 '{"mcpServers":{}}', "--no-session-persistence", "--disable-slash-commands"]
-
 
 # --- the commands
 
@@ -63,7 +61,7 @@ class Status:
                 else:
                     says = paint(f"switched to {switched}, which has no token: claude refuses to start", RED) + \
                         " (`clawd use personal` goes back)"
-            elif mode == "profile" and minted(account):
+            elif (mode == "profile" or account != "personal") and minted(account):
                 says = f"{paint(account, BOLD)}, on its token"
             else:
                 says = f"{paint(account, BOLD)}, its own login"
@@ -75,7 +73,7 @@ class Use:
     """Put the personal profile's new sessions on ACCOUNT's token; `clawd use personal` brings them back to its
     own login. Only on a host whose claude has the switch (zephylux).
 
-    Only the personal profile is ever switched; ~/.claude-helferline always runs on its own login. Sessions already
+    Only the personal profile is ever switched; every other profile runs on its account's token. Sessions already
     running keep the login they started on, and the scheduled units that run claude (the retros) are
     never switched. pc's wrapper ignores the switch: there every profile always runs on its account's token.
     """
@@ -110,16 +108,20 @@ class Use:
         switch_file.parent.mkdir(parents=True, exist_ok=True)
         switch_file.write_text(f"{self.account}\n")
         print(f"{self.account}: new sessions on ~/.claude run on its token; running sessions keep theirs, and "
-              "~/.claude-helferline keeps its own login")
+              "~/.claude-helferline keeps its account's token")
 
 
 @dataclass(frozen=True)
 class Quota:
     """Every plan's quota and Console org's spend.
 
-    For every profile that holds a login: how much of its plan's quota is used and when it resets, read from
-    Anthropic's OAuth usage endpoint with the profile's current access token, never refreshed: a refresh rotates
-    the token Claude Code holds. An expired one is reported, and opening claude in that profile renews it.
+    For every profile: how much of its account's quota is used and when it resets. Where the account has a minted
+    setup-token, its week is read from that token, from the rate-limit headers of a one-token Messages call (one
+    haiku token), and the rest of its buckets from the profile's login only where that login is the same account;
+    otherwise the profile reports its week alone, and says why. The setup-token cannot read the usage endpoint.
+    Where the account has no token, every bucket comes from the profile's login. A login is read from Anthropic's
+    OAuth usage endpoint with the profile's current access token, never refreshed: a refresh rotates the token
+    Claude Code holds. An expired one is reported, and opening claude in that profile renews it.
 
     Then each Console org that receives a Max plan's monthly API credits: what it has spent since the day of the
     month the grant arrives, CC_QUOTA_GRANT_DAY (default 10). No public API reads a grant or the balance left, so
@@ -132,7 +134,8 @@ class Quota:
     so it never reads as no org.
 
     JSON (--json): the same report as one line, for a history to append it to: at (UTC); profiles, each with name,
-    plan and buckets (name, used in %, resets_at, dollars_left, dollars_limit), or with name and error; and
+    plan ("?" where no login of its account says), buckets (name, used in %, resets_at, dollars_left, dollars_limit)
+    and, where buckets the login gives are left out, note saying why; or with name and error; and
     consoles, each with entry, org, since and spent in dollars, counted through yesterday, or with entry and error.
     """
 
@@ -229,29 +232,7 @@ def wrapper_mode() -> str:
 
 def quota(now: int) -> dict:
     api = os.environ.get("CLAWD_QUOTA_API") or "https://api.anthropic.com"
-    profiles = []
-    for profile in core("claude_profiles").stdout.splitlines():
-        creds = Path(profile) / ".credentials.json"
-        if not creds.is_file():
-            continue
-        name = core('claude_profile_account "$1"', profile).stdout.strip()
-        oauth = json.loads(creds.read_text()).get("claudeAiOauth") or {}
-        if (oauth.get("expiresAt") or 0) < now * 1000:
-            profiles.append({"name": name, "error": "token expired; open claude in this profile to renew it"})
-            continue
-        try:
-            usage = get(f"{api}/api/oauth/usage", {"Authorization": f"Bearer {oauth.get('accessToken')}",
-                                                  "anthropic-beta": "oauth-2025-04-20"})
-        except (OSError, ValueError):
-            profiles.append({"name": name, "error": "the usage endpoint refused the request"})
-            continue
-        # Every bucket the reply fills in, so one Anthropic adds later shows up under its own name.
-        profiles.append({"name": name, "plan": oauth.get("subscriptionType") or "?", "buckets": [
-            {"name": key, "used": half_up(bucket["utilization"]), "resets_at": minute(bucket["resets_at"]),
-             "dollars_left": bucket.get("remaining_dollars"), "dollars_limit": bucket.get("limit_dollars")}
-            for key, bucket in usage.items()
-            if isinstance(bucket, dict) and bucket.get("utilization") is not None
-            and bucket.get("resets_at") is not None]})
+    profiles = [p for profile in core("claude_profiles").stdout.splitlines() if (p := profile_quota(api, now, profile))]
 
     consoles = []
     if "CC_QUOTA_ORG_KEY" in os.environ:
@@ -261,6 +242,68 @@ def quota(now: int) -> dict:
         consoles = org_consoles(api, now)
     at = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return {"at": at, "profiles": profiles, "consoles": consoles}
+
+
+def profile_quota(api: str, now: int, profile: str) -> dict | None:
+    """The profile's report: its account's week from the account's token where one is minted, the rest from the
+    profile's login where that is the same account. None for a profile with neither."""
+    name = core('claude_profile_account "$1"', profile).stdout.strip()
+    creds = Path(profile) / ".credentials.json"
+    oauth = (json.loads(creds.read_text()).get("claudeAiOauth") or {}) if creds.is_file() else None
+
+    if not minted(name):
+        if oauth is None:
+            return None
+        login = {"Authorization": f"Bearer {oauth.get('accessToken')}", "anthropic-beta": "oauth-2025-04-20"}
+        if (oauth.get("expiresAt") or 0) < now * 1000:
+            return {"name": name, "error": "token expired; open claude in this profile to renew it"}
+        try:
+            usage = get(f"{api}/api/oauth/usage", login)
+        except (OSError, ValueError):
+            return {"name": name, "error": "the usage endpoint refused the request"}
+        return {"name": name, "plan": oauth.get("subscriptionType") or "?", "buckets": buckets(usage)}
+
+    token = core('claude_account_token "$1"', name).stdout.strip()
+    if not token:
+        return {"name": name, "error": "its setup-token did not decrypt"}
+    try:
+        week = quota_spender().read_week(token, api)
+    except quota_spender().UsageUnread as e:
+        return {"name": name, "error": f"its setup-token's week is unread: {e}"}
+    report = {"name": name, "plan": "?", "buckets": [{"name": "seven_day", "used": half_up(week["used"]),
+                                                      "resets_at": week["resets_at"], "dollars_left": None,
+                                                      "dollars_limit": None}]}
+    if oauth is None:
+        return report | {"note": "no login here to read its other buckets from"}
+    login = {"Authorization": f"Bearer {oauth.get('accessToken')}", "anthropic-beta": "oauth-2025-04-20"}
+    try:
+        if get(f"{api}/api/oauth/profile", login)["organization"]["uuid"] != week["org"]:
+            return report | {"note": "its login is another account's, so only its token's week is shown"}
+        usage = get(f"{api}/api/oauth/usage", login)
+    except (OSError, ValueError, KeyError, TypeError):
+        return report | {"note": "the usage endpoint refused its login, so only its token's week is shown"}
+    return report | {"plan": oauth.get("subscriptionType") or "?",
+                     "buckets": report["buckets"] + [b for b in buckets(usage) if b["name"] != "seven_day"]}
+
+
+def buckets(usage: dict) -> list[dict]:
+    """Every bucket the usage endpoint's reply fills in, so one Anthropic adds later shows up under its own name."""
+    return [{"name": key, "used": half_up(bucket["utilization"]), "resets_at": minute(bucket["resets_at"]),
+             "dollars_left": bucket.get("remaining_dollars"), "dollars_limit": bucket.get("limit_dollars")}
+            for key, bucket in usage.items()
+            if isinstance(bucket, dict) and bucket.get("utilization") is not None
+            and bucket.get("resets_at") is not None]
+
+
+def quota_spender():
+    """bin/quota-spender as a module: the one reader of a token's week."""
+    if "quota_spender" not in sys.modules:
+        loader = importlib.machinery.SourceFileLoader("quota_spender", str(REPO / "bin/quota-spender"))
+        module = sys.modules["quota_spender"] = importlib.util.module_from_spec(
+            importlib.util.spec_from_loader("quota_spender", loader))
+        sys.dont_write_bytecode = True  # its cache would land in bin/, which is on PATH
+        loader.exec_module(module)
+    return sys.modules["quota_spender"]
 
 
 def get(url: str, headers: dict[str, str]):
@@ -370,6 +413,8 @@ def quota_text(report: dict, now: int) -> str:
             out += f"{paint(p['name'], BOLD)} {paint(p['error'], RED)}\n"
             continue
         out += f"{paint(p['name'], BOLD)} {paint(p['plan'], DIM)}\n"
+        if "note" in p:
+            out += f"  {paint(p['note'], DIM)}\n"
         for b in p["buckets"]:
             resets = int(datetime.fromisoformat(b["resets_at"].replace("Z", "+00:00")).timestamp())
             if b["dollars_left"] is not None:
@@ -464,6 +509,7 @@ def push(named: tuple[str, ...]) -> None:
         if target not in workers:
             die(f"no worker user with an account: {target} (have: {' '.join(workers)})")
 
+    ping = cheapest_ping()
     tokens: dict[str, str] = {}
     failed = 0
     for target in named or tuple(workers):
@@ -478,7 +524,7 @@ def push(named: tuple[str, ...]) -> None:
         if not tokens[account]:
             print(f"skipped: {target}: the {account} token is not minted yet, so it stays on its browser login")
             continue
-        ok, said = install(target, account, tokens[account])
+        ok, said = install(target, account, tokens[account], ping)
         if ok:
             print(f"ok: {target} ({account}): {said}")
         else:
@@ -489,7 +535,19 @@ def push(named: tuple[str, ...]) -> None:
         sys.exit(1)
 
 
-def install(target: str, account: str, token: str) -> tuple[bool, str]:
+def cheapest_ping() -> list[str]:
+    """The cheapest claude round trip, which push tries a new token with: haiku, so it never eats the weekly Opus
+    budget, and a bare call whose session is not kept. The bare flags come from mx's `model-runs bare`, run here,
+    since a worker user has no model-runs on its PATH."""
+    try:
+        bare = subprocess.run(["model-runs", "bare"], capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError) as e:
+        die(f"`model-runs bare`, from the mx plugin's bin/, gives the flags a token is tried with, and it failed: {e}")
+    return ["timeout", "120", "claude", "-p", "ping", "--model", "haiku", "--system-prompt", "Answer in one word.",
+            "--no-session-persistence", *bare.removesuffix("\n").split("\n")]
+
+
+def install(target: str, account: str, token: str, ping: list[str]) -> tuple[bool, str]:
     """Whether target ended on the token with its browser login gone, and what it said."""
     def ssh(script: str, given: str | None) -> tuple[int, str]:
         done = subprocess.run(["ssh", *SSH_OPTS, target, script], input=given, stdout=subprocess.PIPE,
@@ -498,7 +556,7 @@ def install(target: str, account: str, token: str) -> tuple[bool, str]:
         return done.returncode, done.stdout.rstrip("\n")
 
     set_account = f"account={shlex.quote(account)}; "
-    status, said = ssh(f"{set_account}ping=({shlex.join(CHEAPEST_PING)}); {INSTALL_TOKEN}", f"{token}\n")
+    status, said = ssh(f"{set_account}ping=({shlex.join(ping)}); {INSTALL_TOKEN}", f"{token}\n")
     if status == 255:
         return False, "could not reach it to write the token (host down, or its home locked?)"
     if status:

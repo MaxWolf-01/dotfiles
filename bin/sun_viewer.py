@@ -3,7 +3,7 @@
 # dependencies = [
 #   "requests",
 #   "pillow",
-#   "pygame",
+#   "pygame-ce",
 #   "numpy",
 # ]
 # requires-python = ">=3.10"

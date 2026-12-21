@@ -33,7 +33,7 @@ let
     exec ${pkgs.bash}/bin/bash ${./tmux-guard.sh} ${tmux} "$@"
   '');
 
-  # Saves in tmux-resurrect's format, for its restore; tmux-save.sh says why it
+  # Saves in tmux-resurrect's format, for tmux-restore.sh; tmux-save.sh says why it
   # replaces resurrect's own save. Tested by tests/tmux-save.test.
   tmuxSave = pkgs.writeShellScript "tmux-save" ''
     PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.procps pkgs.diffutils pkgs.gnused pkgs.gnutar pkgs.gzip pkgs.jq ]}
@@ -54,8 +54,8 @@ in
   options.tmuxServer.atBoot = lib.mkEnableOption "the tmux server at boot, restored from the last save (needs lingering)";
 
   # The server lives in this unit, so stopping or restarting it ends every
-  # session; keep-old stops a switch from doing either. restore.sh runs inside
-  # the server on this PATH, which every pane inherits; NixOS's zsh sets its own.
+  # session; keep-old stops a switch from doing either. The restore starts the
+  # server on this PATH, which every pane inherits; NixOS's zsh sets its own.
   config.systemd.user.services.tmux-server = lib.mkIf config.tmuxServer.atBoot {
     Unit = {
       Description = "tmux server, restored from the last save";
@@ -188,7 +188,6 @@ in
         plugin = resurrect;
         extraConfig = ''
           set -g @resurrect-capture-pane-contents 'on'
-          set -g @resurrect-strategy-nvim 'session'
           # tmux-save saves a Claude Code session's pane with the command that resumes it
           set -g @resurrect-processes '"~claude --resume "'
         '';

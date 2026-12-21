@@ -1,4 +1,11 @@
 { config, pkgs, lib, ... }:
+let
+  hostSlots = import ../../host-slots {
+    inherit pkgs lib;
+    slots = 4;
+    dir = "\${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/host-slots";
+  };
+in
 {
   home.username = "max";
   home.homeDirectory = "/home/max";
@@ -15,6 +22,13 @@
   # ../../../agent/tickets/hdmi-hotplug-crashes-gnome-shell.md
   home.sessionVariables.MUTTER_DEBUG_MULTI_GPU_FORCE_COPY_MODE = "primary-gpu-cpu";
 
+  # GTK 4's default Vulkan renderer stops drawing a long-lived window after the
+  # monitors change: the window goes fully transparent, only its outline left,
+  # its journal ending on VK_SUBOPTIMAL_KHR (gnome-text-editor, GTK 4.22,
+  # 2026-11-30). The GL renderer has no such swapchain to lose. A systemd user
+  # variable, so it reaches apps GNOME and D-Bus start, not only shells.
+  systemd.user.sessionVariables.GSK_RENDERER = "gl";
+
   claudeToken.mode = "switch";
 
   # This machine's capability record, read by a worker running locally and by
@@ -27,13 +41,8 @@
   # The slots dispatch's workers here take (`host-slots --help`). Every worker
   # here runs as max, so the slots are his own, in his runtime directory, which
   # these tmpfiles rules make at login and at each switch.
-  home.packages = [
-    (import ../../host-slots {
-      inherit pkgs lib;
-      slots = 4;
-      dir = "\${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/host-slots";
-    })
-  ];
+  home.packages = [ hostSlots ];
+  containerHub.tools = [ hostSlots ]; # the slots the hub tab shows for a move here
   systemd.user.tmpfiles.rules = [
     "d %t/host-slots 0700 - - -"
     "f %t/host-slots/lock 0600 - - -"
@@ -61,6 +70,7 @@
     ../gnome.nix
     ../greyline.nix
     ../helferline-mirror.nix
+    ../metered-wifi.nix
     ../proc-load.nix
     ../proton-mail.nix
     ../sudo-touch.nix

@@ -5,7 +5,7 @@ bin/container-hub reads the wall clock through its `time` module, and a test han
 module reads once, as it loads, so a test moves HOME before it loads one. The rest that main() sets from its flags
 before it serves, the test sets as it needs: `load` sets the state directory, and a test that types into tmux sets
 TMUX_SOCKET and CLEAR_WAIT. A module loaded anew on the same state is the hub restarted, as far as what it keeps on
-disk goes: main()'s own start-up (the old containers moved in, each unit repaired) runs only in a hub process.
+disk goes: main()'s own start-up (each unit's opened pages served again) runs only in a hub process.
 """
 
 import atexit
@@ -102,9 +102,11 @@ def uv_dirs() -> dict[str, str]:
 
 
 def scrubbed(home: Path, **extra: str) -> dict[str, str]:
-    """This environment with HOME moved, no session of its own, no tmux server, and no git or XDG configuration of
-    the user's: a global commit hook would stamp the fixture's commits with this run's session."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "MX_", "GIT_", "XDG_", "CONTAINER_HUB", "TMUX", "JOB_"))}
+    """This environment with HOME moved, no session or dispatched run of its own, no tmux server, and no git or XDG
+    configuration of the user's: a global commit hook would stamp the fixture's commits with this run's session, and
+    the hub takes a process whose environment names a DISPATCH_WORKLOG for a dispatched worker's."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("CLAUDE", "MX_", "GIT_", "XDG_", "CONTAINER_HUB", "TMUX", "JOB_", "DISPATCH_"))}
     return {**env, **{k: v for k, v in uv_dirs().items() if v}, "HOME": str(home), "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1", **extra}
 
@@ -151,10 +153,12 @@ served = lambda path: "/f" + urllib.parse.quote(str(path))
 """The address the hub serves a file at."""
 
 SELF_STARTED = started()
-RUN = Path(tempfile.mkdtemp(prefix="container-hub-test.", dir="/tmp"))
-"""Every world's scratch directory, gone when the test ends. In /tmp whatever $TMPDIR is: a world's HOME holds the
-hub's default socket, and under a deep TMPDIR such as the laptop devShell's (/var/tmp/nix-shell.XXXXXX) its path is
-too long for a unix socket."""
+SHORT_TMP = tempfile.gettempdir() if len(tempfile.gettempdir()) <= 19 else "/tmp"
+"""Where scratch holding a unix socket goes: $TMPDIR where it is at most 19 bytes, as short as the deepest sockets the hub
+tests make under it leave room for within a socket path's 107, else /tmp: the devShell's (~/.tmp/nix-shell.XXXXXX)
+is too deep."""
+RUN = Path(tempfile.mkdtemp(prefix="hub.", dir=SHORT_TMP))
+"""Every world's scratch directory, gone when the test ends; a world's HOME holds the hub's default socket."""
 atexit.register(shutil.rmtree, RUN, ignore_errors=True)
 WORLDS: list["World"] = []
 
@@ -199,7 +203,7 @@ class Hub:
     def running(self, session: str) -> subprocess.Popen:
         """A process of `session`, registered as Claude Code registers the one it runs, idle. Not this test's
         process, which a worker may run, and a hub leaves a dispatched worker's session off its rail."""
-        process = subprocess.Popen(["sleep", "600"], env={k: v for k, v in self.env.items() if k != "DISPATCH_WORKLOG"})
+        process = subprocess.Popen(["sleep", "600"], env=self.env)
         entry = self.home / ".claude" / "sessions" / f"{process.pid}.json"
         entry.parent.mkdir(parents=True, exist_ok=True)
         entry.write_text(json.dumps({"pid": process.pid, "procStart": started(process.pid), "sessionId": session,

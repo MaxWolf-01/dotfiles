@@ -23,6 +23,7 @@ let
 
   mirrorPath = lib.makeBinPath (with pkgs; [
     bash coreutils gnugrep git gh openssh jq # jq: bin/run-log builds its line with it
+    git-lfs # an LFS repo's git hooks call git-lfs by name, and fail a clone without it
   ]);
 
   recorderPath = lib.makeBinPath (with pkgs; [
@@ -108,6 +109,18 @@ let
     bash coreutils uv openssh rsync sops jq
   ]);
 
+  # phone-usage-collect and qingping-pull are uv scripts; ssh and rsync reach the
+  # phone and pc; jq for bin/run-log.
+  phoneUsagePath = lib.makeBinPath (with pkgs; [
+    bash coreutils uv openssh rsync jq
+  ]);
+
+  # locations-collect is a uv script; with-secrets runs sops exec-env for the endpoint's
+  # read token; jq for bin/run-log.
+  locationsPath = lib.makeBinPath (with pkgs; [
+    bash coreutils uv sops jq
+  ]);
+
   # sops for the Bridge password, uv for lifelog's header index, jq for bin/run-log.
   mailPath = lib.makeBinPath (with pkgs; [
     bash coreutils isync notmuch sops uv jq
@@ -120,6 +133,13 @@ let
     bash coreutils gnused uv notmuch poppler-utils curl sops jq
   ]);
 
+  # The instagram-saves unit: ssh and rsync carry its store to and from pc, uv
+  # runs the script, jq builds bin/run-log's line, sops, curl and sed are what
+  # bin/alert-send needs.
+  instagramPath = lib.makeBinPath (with pkgs; [
+    bash coreutils openssh rsync uv jq sops curl gnused
+  ]);
+
   # hv fetch is node running the hypervisor's own TypeScript, and ssh with the
   # hypervisor's mailbox key, so it needs no ssh agent.
   hvFetchPath = lib.makeBinPath (with pkgs; [
@@ -127,6 +147,13 @@ let
   ]);
 
   sshAuthSock = "/run/user/1000/ssh-agent";
+
+  # A running backup holds off GNOME's idle suspend (sleep-inactive-*-timeout in
+  # gnome.nix), which would otherwise cut it off half an hour into an idle
+  # session, the very time backup-wait-idle starts it. Closing the lid still
+  # suspends: logind's LidSwitchIgnoreInhibited is on by default. The host's own
+  # systemd-inhibit, since this module only runs on the laptop, which is Ubuntu.
+  inhibitSleep = who: "/usr/bin/systemd-inhibit --what=sleep:idle --mode=block --who=${who} --why=backup";
 in
 {
   # TimeoutStartSec on the restic services: Type=oneshot disables the start
@@ -141,14 +168,14 @@ in
     Unit = {
       Description = "Restic backup to rsync.net (working data)";
       X-SwitchMethod = "keep-old";
-      After = [ "network-online.target" "ssh-agent.service" ];
-      Wants = [ "network-online.target" "ssh-agent.service" ];
+      After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
     Service = {
       Type = "oneshot";
       TimeoutStartSec = "2h";
       Environment = [ "PATH=${backupPath}" "SSH_AUTH_SOCK=${sshAuthSock}" ];
-      ExecStart = "${dotfiles}/backup/restic_backup.sh ${secrets}/backup/restic/working/rsyncnet.conf";
+      ExecStart = "${inhibitSleep "working-rsyncnet"} ${dotfiles}/backup/restic_backup.sh ${secrets}/backup/restic/working/rsyncnet.conf";
     };
   };
 
@@ -166,14 +193,14 @@ in
     Unit = {
       Description = "Restic backup to PC (working data)";
       X-SwitchMethod = "keep-old";
-      After = [ "network-online.target" "ssh-agent.service" ];
-      Wants = [ "network-online.target" "ssh-agent.service" ];
+      After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
     Service = {
       Type = "oneshot";
       TimeoutStartSec = "2h";
       Environment = [ "PATH=${backupPath}" "SSH_AUTH_SOCK=${sshAuthSock}" ];
-      ExecStart = "${dotfiles}/backup/restic_backup.sh ${secrets}/backup/restic/working/pc.conf";
+      ExecStart = "${inhibitSleep "working-pc"} ${dotfiles}/backup/restic_backup.sh ${secrets}/backup/restic/working/pc.conf";
     };
   };
 
@@ -191,14 +218,14 @@ in
     Unit = {
       Description = "Restic backup to xmg19 (working data)";
       X-SwitchMethod = "keep-old";
-      After = [ "network-online.target" "ssh-agent.service" ];
-      Wants = [ "network-online.target" "ssh-agent.service" ];
+      After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
     Service = {
       Type = "oneshot";
       TimeoutStartSec = "2h";
       Environment = [ "PATH=${backupPath}" "SSH_AUTH_SOCK=${sshAuthSock}" ];
-      ExecStart = "${dotfiles}/backup/restic_backup.sh ${secrets}/backup/restic/working/xmg19.conf";
+      ExecStart = "${inhibitSleep "working-xmg19"} ${dotfiles}/backup/restic_backup.sh ${secrets}/backup/restic/working/xmg19.conf";
     };
   };
 
@@ -212,14 +239,44 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
+  # Every backup above and below waits on this, which returns once max has left
+  # the laptop alone (backup/wait_until_idle.py --help says what that is). The
+  # backups share the one wait a timer starts, as a start job joins a unit
+  # already starting; Wants rather than Requires, so a wait that fails lets
+  # them go ahead.
+  #
+  # Ten idle minutes: well inside GNOME's 30 on battery, after which it
+  # suspends and nothing would start. Four awake hours or a day at most, which
+  # keeps a daily backup inside every overdue bound (three days and up).
+  #
+  # On a metered connection, the phone's hotspot, it holds 36 hours at most:
+  # the next timer fires within 25 hours of a backup's last run, and that run
+  # takes 2 hours at most, so a backup held the whole time still lands within
+  # 63 hours of the one before, inside the shortest bound, yapit's three days.
+  # TimeoutStartSec is the backstop on a wait that never returns, past the
+  # hold's 36 hours, which counts suspended time and so outlasts any awake
+  # stretch inside it. keep-old as on the backups, so a switch never waits on it.
+  systemd.user.services.backup-wait-idle = {
+    Unit = {
+      Description = "Wait until the laptop is idle, for the backups";
+      X-SwitchMethod = "keep-old";
+    };
+    Service = {
+      Type = "oneshot";
+      TimeoutStartSec = "37h";
+      Environment = [ "PATH=${uvScriptPath}" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus" ];
+      ExecStart = "${dotfiles}/backup/wait_until_idle.py --idle 600 --deadline 14400 --latest 86400 --metered-limit 129600";
+    };
+  };
+
   # --- Jarvis VPS workspace → rsync.net (via SSHFS) ---
 
   systemd.user.services.jarvis-rsyncnet = {
     Unit = {
       Description = "Restic backup to rsync.net (jarvis workspace via SSHFS)";
       X-SwitchMethod = "keep-old";
-      After = [ "network-online.target" "ssh-agent.service" ];
-      Wants = [ "network-online.target" "ssh-agent.service" ];
+      After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
     Service = {
       Type = "oneshot";
@@ -228,7 +285,7 @@ in
         "PATH=${backupPath}:${lib.makeBinPath [ pkgs.sshfs ]}:/usr/bin"
         "SSH_AUTH_SOCK=${sshAuthSock}"
       ];
-      ExecStart = "${dotfiles}/backup/sshfs_backup.sh ${secrets}/backup/restic/jarvis/rsyncnet.conf";
+      ExecStart = "${inhibitSleep "jarvis-rsyncnet"} ${dotfiles}/backup/sshfs_backup.sh ${secrets}/backup/restic/jarvis/rsyncnet.conf";
     };
   };
 
@@ -251,8 +308,8 @@ in
     Unit = {
       Description = "Restic backup to PC (jarvis workspace via SSHFS)";
       X-SwitchMethod = "keep-old";
-      After = [ "network-online.target" "ssh-agent.service" ];
-      Wants = [ "network-online.target" "ssh-agent.service" ];
+      After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
     Service = {
       Type = "oneshot";
@@ -261,7 +318,7 @@ in
         "PATH=${backupPath}:${lib.makeBinPath [ pkgs.sshfs ]}:/usr/bin"
         "SSH_AUTH_SOCK=${sshAuthSock}"
       ];
-      ExecStart = "${dotfiles}/backup/sshfs_backup.sh ${secrets}/backup/restic/jarvis/pc.conf";
+      ExecStart = "${inhibitSleep "jarvis-pc"} ${dotfiles}/backup/sshfs_backup.sh ${secrets}/backup/restic/jarvis/pc.conf";
     };
   };
 
@@ -281,8 +338,8 @@ in
     Unit = {
       Description = "Restic backup to rsync.net (yapit prod via SSHFS)";
       X-SwitchMethod = "keep-old";
-      After = [ "network-online.target" "ssh-agent.service" ];
-      Wants = [ "network-online.target" "ssh-agent.service" ];
+      After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
     Service = {
       Type = "oneshot";
@@ -291,7 +348,7 @@ in
         "PATH=${backupPath}:${lib.makeBinPath [ pkgs.sshfs ]}:/usr/bin"
         "SSH_AUTH_SOCK=${sshAuthSock}"
       ];
-      ExecStart = "${dotfiles}/backup/sshfs_backup.sh ${secrets}/backup/restic/yapit/rsyncnet.conf";
+      ExecStart = "${inhibitSleep "yapit-rsyncnet"} ${dotfiles}/backup/sshfs_backup.sh ${secrets}/backup/restic/yapit/rsyncnet.conf";
     };
   };
 
@@ -383,9 +440,88 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
+  # --- Instagram saved posts that need a login ---
+  # The posts the logged-out pass found unavailable, requested logged in as the
+  # account whose Instagram session max's Firefox holds. From the laptop because
+  # that session is used from here: from another IP it looks stolen to Instagram.
+  # The ledger and the media stay in pc's store; each run copies the ledger here,
+  # and carries back the media it fetched and the ledger lines it appended. The
+  # pace is what keeps the account from being locked: a few minutes per post and
+  # a small cap per day. The job is finite and mails once nothing is left.
+
+  systemd.user.services.instagram-saves = {
+    Unit = {
+      Description = "Download saved Instagram posts that need a login, a few a day";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      # 2 is a refused session and 1 a post that will be retried; the script
+      # records the refusal itself, and a run that breaks outright exits 3.
+      SuccessExitStatus = "1 2";
+      Environment = [
+        "PATH=${instagramPath}"
+        "SSH_AUTH_SOCK=${sshAuthSock}"
+      ];
+      ExecStart = pkgs.writeShellScript "instagram-saves" ''
+        set -uo pipefail
+        store=data/encrypted/instagram-saves # on pc, from its home
+        # Kept until carried: a run killed partway leaves it for the next one to carry first.
+        work=${home}/.cache/instagram-saves
+        log() { ${dotfiles}/bin/run-log instagram-saves "$@"; }
+        # The media before the ledger lines pc lacks, so a line on pc never names a file
+        # it lacks; a line is unique by its timestamp, so carrying twice adds nothing.
+        carry() {
+          [ -e "$work/ledger.tsv" ] || return 0
+          rsync -a --ignore-existing --exclude=/ledger.tsv --exclude=/saved.tsv --exclude=/pc-ledger.tsv \
+              "$work/" "pc:$store/" &&
+            rsync -a "pc:$store/ledger.tsv" "$work/pc-ledger.tsv" &&
+            { grep -vxFf "$work/pc-ledger.tsv" "$work/ledger.tsv" || [ $? = 1 ]; } |
+              ssh pc "cat >> $store/ledger.tsv" &&
+            rm -rf "$work"
+        }
+
+        ssh -o BatchMode=yes pc mountpoint -q data/encrypted
+        case $? in
+          0) ;;
+          255) log skip --reason "pc is not reachable"; exit 0 ;;
+          *) log skip --reason "pc's ~/data/encrypted is not mounted"; exit 0 ;;
+        esac
+        if ! carry; then
+          log fail --reason "carrying an earlier run's downloads in $work to pc:$store failed"; exit 3
+        fi
+        mkdir -p "$work"
+        if ! rsync -a "pc:$store/saved.tsv" "pc:$store/ledger.tsv" "$work/"; then
+          log fail --reason "copying the ledger from pc:$store failed"; exit 3
+        fi
+
+        ${secrets}/scripts/instagram-saves fetch "$work/saved.tsv" --dest "$work" --record \
+          --logged-in ${home}/.mozilla/firefox/default --limit 60 --pause 180 360
+        status=$?
+
+        if ! carry; then
+          log fail --reason "carrying this run's downloads to pc:$store failed; the next run carries them from $work"
+          exit 3
+        fi
+        exit "$status"
+      '';
+    };
+  };
+
+  systemd.user.timers.instagram-saves = {
+    Unit.Description = "Daily batch of the logged-in saved-post download";
+    Timer = {
+      OnCalendar = "*-*-* 10:00";
+      Persistent = true;
+      RandomizedDelaySec = "2h";
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
   # --- Talks playlist → library ---
 
-  # bin/yoink-playlist hands each new video to yoink-talk, which needs with-secrets, uv,
+  # `yoink playlist` (bin/yoink) hands each new video to yoink, which needs with-secrets, uv,
   # ffmpeg and claude; the wrapper in .nix-profile picks claude's login (see ownLogin).
   # ssh reaches pc, where the download goes when YouTube refuses the VPN's address.
   systemd.user.services.yoink-playlist = {
@@ -403,7 +539,7 @@ in
         ownLogin
         "SSH_AUTH_SOCK=${sshAuthSock}"
       ];
-      ExecStart = "${dotfiles}/bin/yoink-playlist ${secrets}/backup/yoink-playlists.txt --record";
+      ExecStart = "${dotfiles}/bin/yoink playlist ${secrets}/backup/yoink-playlists.txt --record";
     };
   };
 
@@ -913,6 +1049,110 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
+  # --- Phone app usage → the lifelog record ---
+  # ActivityWatch's sync folder, pulled from the phone the way whatsapp-mirror
+  # pulls its backup. What a run records, and what counts as a skip or a fail:
+  # `phone-usage-collect --help`.
+  # Five to the hour: ahead of jarvis-sync's :05, and clear of the other hourly
+  # jobs' minutes.
+
+  systemd.user.services.phone-usage-collect = {
+    Unit = {
+      Description = "Record the phone's app sessions and unlocks from ActivityWatch";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      Environment = [
+        "PATH=${phoneUsagePath}"
+        "SSH_AUTH_SOCK=${sshAuthSock}"
+      ];
+      ExecStart = "${secrets}/scripts/phone-usage-collect pull --record";
+      # A hung oneshot would make every later firing a silent no-op.
+      TimeoutStartSec = "10min";
+      Nice = 10;
+      IOSchedulingClass = "idle";
+    };
+  };
+
+  systemd.user.timers.phone-usage-collect = {
+    Unit.Description = "Phone usage collection (hourly)";
+    Timer = {
+      OnCalendar = "*:55:00";
+      Persistent = true;
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
+  # --- Location fixes → the lifelog record ---
+  # Every fix the location endpoint (secrets/location-endpoint) stored since the last
+  # pull. What a run records, and what counts as a skip or a fail:
+  # `locations-collect --help`. Fifty-two past: ahead of jarvis-sync's :05, and on a
+  # minute no other job takes.
+
+  systemd.user.services.locations-collect = {
+    Unit = {
+      Description = "Record the location endpoint's new fixes into the lifelog store";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      Environment = [ "PATH=${locationsPath}" ];
+      ExecStart = "${dotfiles}/bin/with-secrets location ${secrets}/scripts/locations-collect pull --record";
+      # A pull is a page per thousand fixes, each answered in seconds; a run this long has hung.
+      TimeoutStartSec = "10min";
+      Nice = 10;
+      IOSchedulingClass = "idle";
+    };
+  };
+
+  systemd.user.timers.locations-collect = {
+    Unit.Description = "Location fixes collection (hourly)";
+    Timer = {
+      OnCalendar = "*:52:00";
+      Persistent = true;
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
+  # --- The flat's air → the lifelog record ---
+  # The air monitor's readings pc holds, the broker's frames (../nixos/pc/qingping.nix)
+  # and what qingping-cloud-collect read from Qingping's cloud (qingping-cloud.nix),
+  # copied whole; what a run records, and what counts as a skip or a fail:
+  # `qingping-pull --help`. Forty-eight past: ahead of jarvis-sync's :05, and on a
+  # minute no other job takes.
+
+  systemd.user.services.qingping-pull = {
+    Unit = {
+      Description = "Copy the air monitor's readings from pc";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      Environment = [
+        "PATH=${phoneUsagePath}"
+        "SSH_AUTH_SOCK=${sshAuthSock}"
+      ];
+      ExecStart = "${secrets}/scripts/qingping-pull --record";
+      # A hung oneshot would make every later firing a silent no-op.
+      TimeoutStartSec = "10min";
+      Nice = 10;
+      IOSchedulingClass = "idle";
+    };
+  };
+
+  systemd.user.timers.qingping-pull = {
+    Unit.Description = "Air monitor readings from pc (hourly)";
+    Timer = {
+      OnCalendar = "*:48:00";
+      Persistent = true;
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
   # --- Officebuddy invoices → a scan-to-pay mail each ---
   # Reads the mirror's copy (above); what it mails and when: bin/officebuddy-invoice.
   # Daily is plenty against a 14-day payment term.
@@ -1284,6 +1524,18 @@ Don't hibernate or suspend until then. The kernel logged: $line"
       ${pkgs.libnotify}/bin/notify-send -u critical "The dGPU has died" "$msg"
       ${dotfiles}/bin/alert-send "$(uname -n): the dGPU has died" <<<"$msg"
     '';
+    Install.WantedBy = [ "default.target" ];
+  };
+
+  # GNOME's own low-battery warning says neither that the laptop hibernates
+  # itself at UPower's action level nor when (docs/zephyrus.md, Battery).
+  systemd.user.services.battery-hibernate-warning = {
+    Unit.Description = "Warn at the low battery level when the laptop will hibernate";
+    Service.Environment = "PATH=${pkgs.glib.bin}/bin:${pkgs.libnotify}/bin:/usr/bin:/bin"; # busctl is Ubuntu's
+    Service.ExecStart = "${dotfiles}/bin/battery-hibernate-warning";
+    # Also retries a missing UPower config until `./setup critical_battery` writes it.
+    Service.Restart = "on-failure";
+    Service.RestartSec = 60;
     Install.WantedBy = [ "default.target" ];
   };
 

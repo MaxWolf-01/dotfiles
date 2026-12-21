@@ -9,10 +9,19 @@
     config.lib.file.mkOutOfStoreSymlink
       "${config.home.homeDirectory}/.nix-profile/share/gnome-shell/extensions/tilingshell@ferrarodomenico.com";
 
+  # systemd-oomd relieves memory pressure by killing one whole unit, and killing
+  # the shell ends every other program in the session with it.
+  xdg.configFile."systemd/user/org.gnome.Shell@.service.d/oomd.conf".text = ''
+    [Service]
+    ManagedOOMPreference=omit
+  '';
+
   # The VPN state dot. Wayland loads a changed extension only at the next login.
   xdg.dataFile."gnome-shell/extensions/vpn-dot@maxwolf-01".source = ../../desktop/vpn-dot;
   # The update dot: a reviewed flake lock bump waiting (bin/update-review).
   xdg.dataFile."gnome-shell/extensions/update-dot@maxwolf-01".source = ../../desktop/update-dot;
+  # The quota spender on pc (bin/quota-spender), followed over ssh.
+  xdg.dataFile."gnome-shell/extensions/spender-dot@maxwolf-01".source = ../../desktop/spender-dot;
 
   dconf.settings = {
     "org/gnome/shell/keybindings" = {
@@ -41,6 +50,7 @@
         "tilingshell@ferrarodomenico.com"
         "vpn-dot@maxwolf-01"
         "update-dot@maxwolf-01"
+        "spender-dot@maxwolf-01"
       ];
       # The order is what switch-to-application-N counts; Ghostty stays first.
       favorite-apps = [
@@ -101,6 +111,13 @@
       sleep-inactive-battery-timeout = 1800;
       idle-dim = false;
       power-button-action = "interactive";
+    };
+
+    # gsd-housekeeping notifies about a filesystem only once it is under both
+    # bounds: the default pair (5%, 1 GB) speaks when a large disk is all but full.
+    "org/gnome/settings-daemon/plugins/housekeeping" = {
+      free-percent-notify = 0.1;
+      free-size-gb-no-notify = 25;
     };
 
     # Window management keybindings

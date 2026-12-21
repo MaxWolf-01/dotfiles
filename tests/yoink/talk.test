@@ -1,0 +1,154 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["tyro>=1.0.14"]
+# ///
+# tier: fast
+"""Check what bin/yoink does with a talk: what it hands to `scribe make`, where it downloads, what it keeps.
+
+Run it directly; no framework. bin/yoink runs as a subprocess with stubs of yt-dlp, ssh, scp and scribe
+first on PATH, which log their arguments: yt-dlp gives the video's details from $META and writes a
+stand-in stream where it is told to, and scribe writes the transcript a finished talk has. Nothing
+downloads or pays.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from check import check, finish  # noqa: E402
+
+BIN = Path(__file__).resolve().parents[2] / "bin" / "yoink"
+LONGEST = 4000
+"""The ticket's limit on the description scribe is given."""
+
+YT_DLP = r"""#!/usr/bin/env bash
+if [ "$1" = -J ]; then echo "yt-dlp details" >> "$LOG"; cat "$META"; exit; fi
+case "$*" in *"-f ba"*) stem=audio ext=m4a ;; *) stem=video ext=mp4 ;; esac
+echo "yt-dlp $stem" >> "$LOG"
+[ -n "$REFUSE" ] && { echo "ERROR: Sign in to confirm you're not a bot" >&2; exit 1; }
+while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done
+file=${out%.%(ext)s}.$ext; echo stream > "$file"; echo "$file"
+"""
+SSH = r"""#!/usr/bin/env bash
+echo "ssh $2" | cut -d" " -f1-4 >> "$LOG"
+case "$2" in *" -J "*) cat "$META" ;; "yt-dlp "*) echo /var/tmp/yoink-x/audio.m4a ;; esac
+"""
+SCP = """#!/usr/bin/env bash
+echo "scp" >> "$LOG"; echo stream > "${@: -1}"
+"""
+SCRIBE = r"""#!/usr/bin/env bash
+echo "scribe $*" >> "$LOG"
+[ -n "$SCRIBE_FAIL" ] && { echo "scribe: it broke" >&2; exit 1; }
+url=$(sed -n 's/^url = "\(.*\)"$/\1/p' "$2/project.toml")
+printf -- '---\nurl: %s\n---\n' "$url" > "$2/$(basename "$2").md"
+"""
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    stubs, log, lib, meta = root / "stubs", root / "log", root / "lib", root / "meta.json"
+    stubs.mkdir()
+    for name, text in (("yt-dlp", YT_DLP), ("ssh", SSH), ("scp", SCP), ("scribe", SCRIBE)):
+        (stubs / name).write_text(text)
+        (stubs / name).chmod(0o755)
+
+    def video(vid: str, title: str, duration: int | None = 60) -> str:
+        meta.write_text(json.dumps({"id": vid, "title": title, "channel": "Chan", "upload_date": "20260102", "duration": duration,
+                                    "webpage_url": f"https://www.youtube.com/watch?v={vid}", "description": "d" * (LONGEST + 50)}))
+        return f"https://youtu.be/{vid}"
+
+    def yoink(*args: str, **env: str) -> tuple[subprocess.CompletedProcess, list[str]]:
+        log.write_text("")
+        full = {**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}", "LOG": str(log), "META": str(meta), **env}
+        r = subprocess.run([str(BIN), *args, "--output-dir", str(lib)], env=full, capture_output=True, text=True)
+        return r, log.read_text().splitlines()
+
+    A, B, C, D, E, F = (c * 11 for c in "ABCDEF")
+    talk = lib / "a-talk"
+    r, ran = yoink(video(A, "A talk"), "--no-slides")
+    project = tomllib.loads((talk / "project.toml").read_text())
+    check("the project names the video's link and gets no slides",
+          (f"https://www.youtube.com/watch?v={A}", ["transcript", "notes", "page"]), (project["url"], project["want"]))
+    check("with --no-slides only the audio is downloaded, and scribe make gets it",
+          ["yt-dlp details", "yt-dlp audio", f"scribe make {talk} --audio {talk / 'cache' / 'audio.m4a'}"], ran)
+    check("scribe gets the title and channel", True, "A talk" in project["context"] and "Chan" in project["context"])
+    check("and the description, cut to its limit", LONGEST, project["context"].split("Description:\n")[1].count("d"))
+    check("the audio is deleted once scribe is done", False, (talk / "cache" / "audio.m4a").exists())
+    check("and the folder is printed", str(talk), r.stdout.strip())
+
+    r, ran = yoink(video(B, "Slides"))
+    folder = lib / "slides"
+    check("a talk's video is downloaded too, and handed to scribe for the slides",
+          f"scribe make {folder} --audio {folder / 'cache' / 'audio.m4a'} --video {folder / 'cache' / 'video.mp4'}", ran[-1])
+    check("and deleted after", [], sorted(p.name for p in (folder / "cache").glob("*.m*")))
+
+    made = (talk / "project.toml").read_text()
+    r, ran = yoink(video(A, "Renamed since"))
+    check("a talk in the library already is made again in its folder, with nothing downloaded",
+          ["yt-dlp details", f"scribe make {talk}"], ran)
+    check("and its project is left as it was", made, (talk / "project.toml").read_text())
+
+    # a talk that broke off goes on where it stopped
+    resumed = lib / "broke-off"
+    (resumed / "cache").mkdir(parents=True)
+    (resumed / "cache" / "audio.m4a.part").write_text("half")
+    link = video(C, "Broke off")
+    (resumed / "cache" / "talk.json").write_text(meta.read_text())
+    r, ran = yoink(link, "--no-slides", SCRIBE_FAIL="1")
+    check("an interrupted download does not count as one", "yt-dlp audio", ran[1])
+    check("a talk scribe failed on fails", True, r.returncode != 0)
+    check("and keeps its download", True, (resumed / "cache" / "audio.m4a").exists())
+    r, ran = yoink(video(C, "Broke off"), "--no-slides")
+    check("typed again, it downloads nothing and hands scribe what it kept",
+          ["yt-dlp details", f"scribe make {resumed} --audio {resumed / 'cache' / 'audio.m4a'}"], ran)
+
+    # typed again under another title and with no --name, as `yoink playlist` types it, it is found by its video
+    r, ran = yoink(video(E, "First title"), "--no-slides", "--name", "named-by-hand", SCRIBE_FAIL="1")
+    r, ran = yoink(video(E, "Retitled"), "--no-slides")
+    check("a talk that broke off is found again by its video, whatever it is called now",
+          ["yt-dlp details", f"scribe make {lib / 'named-by-hand'} --audio {lib / 'named-by-hand' / 'cache' / 'audio.m4a'}"],
+          ran)
+    check("and no second folder is made for it", False, (lib / "retitled").exists())
+
+    article = lib / "an-article"
+    article.mkdir()
+    (article / "an-article.md").write_text("---\nurl: https://example.com/a\n---\nWords.\n")
+    r, ran = yoink(video(F, "An article"))
+    check("a library folder that is not a talk's is refused", (True, ["yt-dlp details"]), (r.returncode != 0, ran))
+    check("and its markdown is left as it was", "---\nurl: https://example.com/a\n---\nWords.\n",
+          (article / "an-article.md").read_text())
+    check("and nothing of a talk's is written into it", ["an-article.md"], sorted(p.name for p in article.iterdir()))
+
+    for length in (None, 0):
+        r, ran = yoink(video(F, "Still live", duration=length))
+        check(f"a video whose length is {length} is refused with a message, before anything is written",
+              (1, True, False), (r.returncode, r.stderr.startswith("yoink: ") and "no length" in r.stderr, (lib / "still-live").exists()))
+
+    (lib / "cut-short" / "cache").mkdir(parents=True)
+    (lib / "cut-short" / "cache" / "talk.json").write_text("{")
+    r, ran = yoink(video(F, "Another talk"), "--no-slides")
+    check("a talk record cut short in one folder stops no other talk", (0, f"scribe make {lib / 'another-talk'}"),
+          (r.returncode, ran[-1].split(" --audio")[0]))
+
+    before = (talk / "project.toml").read_text()
+    r, ran = yoink(video(D, "A talk"))
+    check("a folder holding another talk is refused", True, r.returncode != 0 and "another talk" in r.stderr)
+    check("and nothing is downloaded or made", ["yt-dlp details"], ran)
+    check("and its project is left as it was", before, (talk / "project.toml").read_text())
+
+    r, ran = yoink(video(D, "Refused"), "--no-slides", REFUSE="1")
+    check("a download refused here is tried on pc, copied back, and removed there",
+          ["yt-dlp details", "yt-dlp audio", "ssh yt-dlp -q --no-warnings", "scp", "ssh rm -r /var/tmp/yoink-" + D], ran[:5])
+    check("and handed to scribe", f"scribe make {lib / 'refused'} --audio {lib / 'refused' / 'cache' / 'audio.m4a'}", ran[-1])
+
+    recording = root / "talk.mp4"
+    recording.write_text("")
+    r, ran = yoink(str(recording), "--as", "talk")
+    check("a local file is never taken as a talk", (True, []), (r.returncode != 0, ran))
+
+finish()

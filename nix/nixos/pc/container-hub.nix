@@ -8,7 +8,7 @@
 # a dispatch worker (agent-user.nix) reaches max's hub through that address
 # and acts in his sessions. max's own processes reach it on the socket, or
 # through this address as the rule lets them.
-{ pkgs, ... }:
+{ pkgs, hostSlots, ... }:
 let
   # The hub's port and socket, as nix/home/container-hub.nix gives them.
   port = 8377;
@@ -19,6 +19,9 @@ let
   rule = "OUTPUT -p tcp --dport ${toString port} -m addrtype --dst-type LOCAL -m owner ! --uid-owner max -j REJECT --reject-with tcp-reset";
 in
 {
+  # The slots the hub tab shows for a move to pc.
+  home-manager.users.max.containerHub.tools = [ hostSlots ];
+
   # On the serve table tailscale-serve.nix owns. tailscale serve does not check
   # the socket exists, so the line holds from boot, before max's user service
   # makes it.

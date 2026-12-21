@@ -8,6 +8,7 @@ import importlib.util
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import time
 import traceback
@@ -39,6 +40,16 @@ def settles(what: str, expected, read: Callable[[], object], within: float = 10)
     while (actual := read()) != expected and time.monotonic() < deadline:
         time.sleep(0.05)
     check(what, expected, actual)
+
+
+def until(read: Callable[[], object], what: str, within: float = 30):
+    """What read() returns once it is truthy; a scenario that never gets there stops, saying what it waited for."""
+    deadline = time.monotonic() + within
+    while not (got := read()):
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"gave up waiting for {what}")
+        time.sleep(0.05)
+    return got
 
 
 def passed(what: str) -> None:
@@ -97,6 +108,14 @@ def bin_module(name: str, module: str = ""):
     finally:
         sys.dont_write_bytecode = writes
     return loaded
+
+
+def uv_homes() -> dict[str, str]:
+    """uv's cache and Python installs where they are now, for an environment that moves $XDG_DATA_HOME or $HOME:
+    without them, uv run downloads a Python into the scratch home before every script starts, or, offline, finds none
+    where uv is told to use only the Pythons it installed."""
+    return {k: subprocess.run(["uv", *a], capture_output=True, text=True, check=True).stdout.strip()
+            for k, a in (("UV_CACHE_DIR", ("cache", "dir")), ("UV_PYTHON_INSTALL_DIR", ("python", "dir")))}
 
 
 def free_port() -> int:
