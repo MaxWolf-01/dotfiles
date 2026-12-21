@@ -10,6 +10,7 @@
     ./tailscale-serve.nix
     ./tailnet-lock.nix
     ./hd-idle.nix
+    ./qingping.nix
     (import ../agent-user.nix {
       memoryMax = "10G";
       sessionsReserve = "2G";

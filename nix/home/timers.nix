@@ -109,7 +109,8 @@ let
     bash coreutils uv openssh rsync sops jq
   ]);
 
-  # phone-usage-collect is a uv script; ssh and rsync reach the phone; jq for bin/run-log.
+  # phone-usage-collect and qingping-pull are uv scripts; ssh and rsync reach the
+  # phone and pc; jq for bin/run-log.
   phoneUsagePath = lib.makeBinPath (with pkgs; [
     bash coreutils uv openssh rsync jq
   ]);
@@ -1111,6 +1112,41 @@ in
     Unit.Description = "Location fixes collection (hourly)";
     Timer = {
       OnCalendar = "*:52:00";
+      Persistent = true;
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
+  # --- The flat's air → the lifelog record ---
+  # The frames pc's broker received from the air monitors (../nixos/pc/qingping.nix),
+  # copied whole; what a run records, and what counts as a skip or a fail:
+  # `qingping-pull --help`. Forty-eight past: ahead of jarvis-sync's :05, and on a
+  # minute no other job takes.
+
+  systemd.user.services.qingping-pull = {
+    Unit = {
+      Description = "Copy the air monitors' frames from pc";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      Environment = [
+        "PATH=${phoneUsagePath}"
+        "SSH_AUTH_SOCK=${sshAuthSock}"
+      ];
+      ExecStart = "${secrets}/scripts/qingping-pull --record";
+      # A hung oneshot would make every later firing a silent no-op.
+      TimeoutStartSec = "10min";
+      Nice = 10;
+      IOSchedulingClass = "idle";
+    };
+  };
+
+  systemd.user.timers.qingping-pull = {
+    Unit.Description = "Air monitor frames from pc (hourly)";
+    Timer = {
+      OnCalendar = "*:48:00";
       Persistent = true;
     };
     Install.WantedBy = [ "timers.target" ];
