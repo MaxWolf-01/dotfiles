@@ -190,8 +190,9 @@ class Make:
         self.progress.say("made " + ", ".join(self.ran) if self.ran else "nothing to make: everything is up to date")
 
     def voices_key(self) -> str:
+        v = read_verdicts(self.folder)
         return digest(read_json(self.folder / "cache" / "words.json"), self.p.get("people", []), self.p.get("context", ""),
-                      *[v for v in [read_verdicts(self.folder)] if v])  # a project with none keeps the key it had before verdicts
+                      *([v] if v else []))  # a project with none keeps the key it had before verdicts
 
     def reckon(self) -> None:
         """After a rename: the conversation as it is now is what the notes and the clean-up are made from."""

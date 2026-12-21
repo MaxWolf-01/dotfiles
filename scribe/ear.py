@@ -8,7 +8,7 @@ where each comes from. `ratings serve FOLDER --scale swipe` plays them and logs 
 `verdicts` reads that log back. Each verdict goes into the project's verdicts.json, which the
 voices step follows: a confirmed stretch is that person's in its project, a rejected one goes into
 nobody's fingerprint. Every person a verdict touches has their fingerprint remade from the
-stretches it now rests on, which their record lists as its samples:
+stretches it is made from now, which their record lists as its samples:
 
     {"project": folder, "key": piece key, "a": seconds, "b": seconds, "fingerprint": [256 floats]}
 
@@ -40,19 +40,22 @@ def clips(out: Path, person_ids: list[str], places: list[Path]) -> list[str]:
     if out.exists() and any(out.iterdir()):
         raise Failed(f"{out} is not empty; clips go into a new folder, after `scribe verdicts` read the last one")
     persons = [p for p in chosen(person_ids) if p.get("fingerprint")]
+    everyone = [p for p in people_store.every() if p.get("fingerprint")]
     projects = Projects()
     for place in places:
         projects.find(place.expanduser())
-    for p in persons:
+    for p in everyone:
         projects.find(source(p))
         for s in p.get("samples", []):
             projects.find(Path(s["project"]))
-    made, said, taken = [], [], set()
+    made, said = [], []
+    # a stretch a fingerprint is made from is asked about as its own person only
+    taken = {(s["project"], s["key"]) for p in everyone for s in base_samples(p, projects)}
     for p in persons:
         unsure = nearest_the_line(p, projects, taken)
         sure = [s for s in base_samples(p, projects) if s["key"] not in read_verdicts(Path(s["project"]))][: SAMPLES_MOST - len(unsure)]
         mine = [{**s, "kind": "clean"} for s in sure] + unsure
-        taken |= {(c["project"], c["key"]) for c in mine}
+        taken |= {(c["project"], c["key"]) for c in unsure}
         for c in mine:
             if not (Path(c["project"]) / "audio.opus").exists():
                 continue
@@ -108,7 +111,7 @@ def remake(p: dict, projects: "Projects", asked: bool) -> str:
     base = base_samples(p, projects)
     for s in base:
         projects.find(Path(s["project"]))
-    kept = [s for s in base if read_verdicts(Path(s["project"])).get(s["key"], {}).get("confirmed", True)]
+    kept = [s for s in base if (v := read_verdicts(Path(s["project"])).get(s["key"])) is None or (v["confirmed"] and v["person"] == p["id"])]
     for project in projects.folders():
         for key, v in sorted(read_verdicts(project).items(), key=lambda kv: kv[1]["a"]):
             if v["confirmed"] and v["person"] == p["id"] and not any(s["project"] == str(project) and s["key"] == key for s in kept):
@@ -146,7 +149,6 @@ def nearest_the_line(p: dict, projects: "Projects", taken: set) -> list[dict]:
     import numpy as np
 
     known = {o["id"]: unit(np.array(o["fingerprint"])) for o in people_store.every() if o.get("fingerprint")}
-    mine = [(s["project"], s["key"]) for s in p.get("samples", [])] + [(s["project"], s["key"]) for s in base_samples(p, projects)]
     found = []
     for folder in projects.folders():
         got = projects.get(folder)
@@ -161,16 +163,14 @@ def nearest_the_line(p: dict, projects: "Projects", taken: set) -> list[dict]:
             continue
         for i, (piece, x) in enumerate(zip(got["pieces"], got["vectors"])):
             key = got["keys"][i]
-            if x is None or piece["b"] - piece["a"] < SAMPLE_SHORTEST or key in v or (str(folder), key) in mine or (str(folder), key) in taken:
+            if x is None or piece["b"] - piece["a"] < SAMPLE_SHORTEST or key in v or (str(folder), key) in taken:
                 continue
             sims = centres @ x
             top = np.argsort(-sims)[:2]
             clear = sims[top[0]] > CLEAR and sims[top[0]] - sims[top[1]] > MARGIN
             if p["id"] in (names[top[0]], names[top[1]]) and not clear:
-                found.append((float(sims[top[0]] - sims[top[1]]), str(folder), i))
-    found.sort()
-    return [{"project": f, "key": projects.get(Path(f))["keys"][i], "a": projects.get(Path(f))["pieces"][i]["a"],
-             "b": projects.get(Path(f))["pieces"][i]["b"], "kind": "ambiguous"} for _, f, i in found[:AMBIGUOUS]]
+                found.append((float(sims[top[0]] - sims[top[1]]), {"project": str(folder), "key": key, "a": piece["a"], "b": piece["b"], "kind": "ambiguous"}))
+    return [c for _, c in sorted(found, key=lambda t: t[0])[:AMBIGUOUS]]
 
 
 class Projects:

@@ -75,7 +75,8 @@ def hear(words_out: dict, cut: Callable[[float, float, Path], None], people: lis
     people are everyone known by voice: {"id", "name", "fingerprint"}. names are the people expected, for Claude.
     before is the conversation as heard before: a voice keeps its name, and Claude hears only of new ones.
     heard holds the fingerprints of pieces heard before, by piece; it is given the new ones and loses the gone.
-    verdicts are {piece key: {"person": id, "confirmed": bool}}, as a project's verdicts.json holds them."""
+    verdicts are {piece key: {"person": id, "confirmed": bool}}, as a project's verdicts.json holds them; a stretch
+    given one goes into no group's fingerprint."""
     import numpy as np
 
     progress = progress or Progress([])
@@ -83,10 +84,11 @@ def hear(words_out: dict, cut: Callable[[float, float, Path], None], people: lis
     pieces = pieces_of(words)
     vectors = fingerprints(pieces, words, cut, {} if heard is None else heard, progress)
     known = {p["id"]: {**p, "fp": unit(np.array(p["fingerprint"]))} for p in people if p.get("fingerprint")}
-    keys = [piece_key(p, words) for p in pieces]
-    said = {i: (verdicts or {}).get(k) for i, k in enumerate(keys) if (verdicts or {}).get(k)}
-    rejected = {i for i, v in said.items() if not v["confirmed"]}
-    pinned = {i: v["person"] for i, v in said.items() if v["confirmed"] and v["person"] in known}
+    everyone = {p["id"]: p for p in people}
+    verdicts = verdicts or {}
+    said = {i: verdicts[k] for i, k in enumerate(piece_key(p, words) for p in pieces) if k in verdicts}
+    pinned = {i: v["person"] for i, v in said.items() if v["confirmed"] and v["person"] in everyone}
+    rejected = set(said)  # a confirmed stretch counts only in its person's own fingerprint, which `scribe verdicts` keeps
     speakers = []
     for g in group(pieces, vectors):
         fp = fingerprint(g, pieces, vectors, rejected)
@@ -109,8 +111,8 @@ def hear(words_out: dict, cut: Callable[[float, float, Path], None], people: lis
     for i, pid in pinned.items():
         k = next((k for k, sp in enumerate(speakers) if sp["person"] == pid), None)
         if k is None:
-            p = known[pid]
-            speakers.append({"pieces": [], "centre": p["fp"], "fingerprint": None, "person": pid, "name": p["name"], "groupless": True})
+            p = known.get(pid) or everyone[pid]
+            speakers.append({"pieces": [], "centre": p.get("fp"), "fingerprint": None, "person": pid, "name": p["name"], "groupless": True})
             k = len(speakers) - 1
         owner[i] = k
     for v in sorted({p["voice"] for i, p in enumerate(pieces) if owner[i] is None}):  # heard too little to tell: a voice of its own
