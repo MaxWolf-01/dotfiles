@@ -3,7 +3,7 @@ let
   dotfiles = "${config.home.homeDirectory}/.dotfiles";
 in
 {
-  imports = [ ./firefox.nix ./ghostty.nix ./newsboat.nix ];
+  imports = [ ./firefox.nix ./ghostty.nix ./newsboat.nix ./tabs.nix ];
 
   home.file.".icons".source = ../../desktop/icons;
 
@@ -71,7 +71,6 @@ in
     slack
     slackdump # bin/slack-archive keeps a searchable copy of a workspace with it
     sshfs
-    chromium
     zathura
     texliveFull
     pandoc

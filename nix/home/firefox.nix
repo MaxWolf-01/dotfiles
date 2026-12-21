@@ -85,12 +85,12 @@ in
     # firejail whitelist + backup paths in dirs.txt), then drop this pin.
     configPath = ".mozilla/firefox";
 
-    # Scripts run at startup with full privileges: desktop/firefox-tabs.js
-    # serves bin/firefox-tabs, desktop/firefox-tab-map.js logs which process
+    # Scripts run at startup with full privileges: desktop/tabs-firefox.js
+    # serves bin/tabs, desktop/firefox-tab-map.js logs which process
     # serves which tabs, for bin/proc-load. Firefox's release builds sandbox
     # autoconfig unless this default pref turns it off.
     package = pkgs.firefox.override {
-      extraPrefsFiles = [ "${../../desktop/firefox-tabs.js}" "${../../desktop/firefox-tab-map.js}" ];
+      extraPrefsFiles = [ "${../../desktop/tabs-firefox.js}" "${../../desktop/firefox-tab-map.js}" ];
       extraAutoConfig = ''pref("general.config.sandbox_enabled", false);'';
     };
 

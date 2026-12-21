@@ -1,12 +1,12 @@
-// The command channel bin/firefox-tabs talks to: a Unix socket at
-// ~/.local/state/firefox-tabs/socket, mode 0600, that takes one JSON request
+// The command channel bin/tabs reaches Firefox through: a Unix socket at
+// ~/.local/state/tabs/firefox/socket, mode 0600, that takes one JSON request
 // line per connection and answers with one JSON line.
 //
 // Firefox runs this at startup with full privileges (autoconfig, appended to
 // mozilla.cfg by the Nix wrapper). Everything is caught: an exception escaping
 // here would put up an error dialog at every launch, and stop the scripts
 // appended after this one.
-(function firefoxTabs() {
+(function tabs() {
   try {
     const { classes: Cc, interfaces: Ci, utils: Cu } = Components;
     Cu.importGlobalProperties(["TextDecoder"]);
@@ -184,7 +184,7 @@
     }
 
     const socket = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
-    socket.initWithPath(home + "/.local/state/firefox-tabs");
+    socket.initWithPath(home + "/.local/state/tabs/firefox");
     if (!socket.exists()) socket.create(Ci.nsIFile.DIRECTORY_TYPE, 0o700);
     socket.permissions = 0o700; // firejail's mkdir may have made it, with a mode of its own
     socket.append("socket");
@@ -192,6 +192,6 @@
     const server = Cc["@mozilla.org/network/server-socket;1"].createInstance(Ci.nsIServerSocket);
     server.initWithFilename(socket, 0o600, -1);
     server.asyncListen({ onSocketAccepted: (_, transport) => serve(transport), onStopListening() {} });
-    globalThis.firefoxTabsServer = server;
+    globalThis.tabsServer = server;
   } catch (e) {}
 })();
