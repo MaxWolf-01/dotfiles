@@ -8,8 +8,13 @@
 #   performance   at home, when the power is needed; full speed, loud when hot,
 #                 quiet when cool
 #
-# A mode writes the fan curve of every fan (the asus_custom_fan_curve hwmon),
-# the CPU's sustained and burst power limits (RAPL) and the firmware profile.
+# A mode writes the firmware profile, the fan curve of every fan (the
+# asus_custom_fan_curve hwmon) and the CPU's sustained and burst power limits.
+# The CPU obeys the lower of two limits: the firmware's own (the EC's, through
+# asus-armoury), which can be set only on AC and which battery forces into
+# 30-40 W, and the CPU's own (RAPL), which only ever lowers the power and is
+# how `silent` goes below the firmware's floor. A mode that leaves a limit to
+# the other sets it out of the way.
 # A profile switch, a wake, a charger plug and a boot each reset some of that,
 # so after each the installed copy applies the current mode again.
 #
@@ -20,9 +25,8 @@
 # the curve says.
 #
 # The current mode is in /run/laptop-mode, and kept across boots in
-# /var/lib/laptop-mode/mode. asus-power-cap's EC limits are left at the
-# firmware's own values, the ceiling every mode's cap sits under; `install`
-# removes what asus-power-cap installed.
+# /var/lib/laptop-mode/mode. The firmware's limits on AC are the ones
+# asus-power-cap sets; `install` removes what asus-power-cap installed.
 #
 # Usage:
 #   mode                print the current mode
@@ -38,22 +42,25 @@
 # Examples:
 #   mode quiet
 #   mode                # quiet
-#   watch -n2 'cat /sys/class/powercap/intel-rapl:0/constraint_*_power_limit_uw'
+#   asus-power-cap status    # the firmware's limits in force
 
 set -euo pipefail
 
-# The modes. Caps in watts: sustained (RAPL long_term) and burst (short_term).
+# The modes. Limits in watts, <sustained>/<burst>: the firmware's on AC, and
+# RAPL's on AC and on battery; `-` leaves the firmware's limit as the profile
+# sets it, or sets RAPL's out of the way.
 # The curve is eight points of <°C>:<duty 0-255>, for every fan alike.
 # The numbers are placeholders until a load run measures them
-# (agent/tickets/laptop-modes-measured-under-load.md); on battery the EC
-# enforces 25-40 W of its own, so `performance`'s 40 W leaves its limit in force.
+# (agent/tickets/laptop-modes-measured-under-load.md).
 MODES='
-# name       profile      AC W    battery W  fan curve
-silent       quiet        15 15   10 10      50:40 60:40 65:50 70:60 75:70 80:85 85:100 90:110
-quiet        balanced     30 30   20 20      50:40 60:50 65:60 70:80 75:100 80:125 85:150 90:175
-balanced     balanced     30 30   20 20      50:40 60:55 65:70 70:90 75:115 80:145 85:180 90:210
-performance  performance  45 90   40 40      50:40 60:60 65:80 70:110 75:140 80:175 85:215 90:255
+# name       profile      firmware AC  RAPL AC  RAPL battery  fan curve
+silent       quiet        -            15/15    10/10         50:40 60:40 65:50 70:60 75:70 80:85 85:100 90:110
+quiet        balanced     30/90        -        -             50:40 60:50 65:60 70:80 75:100 80:125 85:150 90:175
+balanced     balanced     30/90        -        -             50:40 60:55 65:70 70:90 75:115 80:145 85:180 90:210
+performance  performance  45/135       -        -             50:40 60:60 65:80 70:110 75:140 80:175 85:215 90:255
 '
+# RAPL out of the way: the firmware's stock burst, the most it ever allows.
+RAPL_OFF=135/135
 # The mode each firmware profile picks when the fan key lands on it.
 PROFILE_MODE='quiet=silent balanced=balanced performance=performance'
 
@@ -76,6 +83,7 @@ SLEEP_TARGETS="suspend.target hibernate.target hybrid-sleep.target suspend-then-
 SLEEP_SERVICES="systemd-suspend.service systemd-hibernate.service systemd-hybrid-sleep.service systemd-suspend-then-hibernate.service"
 PROFILE=$SYS/firmware/acpi/platform_profile
 RAPL=$SYS/class/powercap/intel-rapl:0
+FIRMWARE=$SYS/class/firmware-attributes/asus-armoury/attributes
 
 die() {
     echo "mode: $*" >&2
@@ -85,10 +93,13 @@ die() {
 usage() {
     awk 'NR>1 && !/^#/{exit} NR>1{sub(/^# ?/,""); print}' "$0"
     echo
-    echo "Values (watts sustained/burst; fan ceiling as duty of 255):"
-    printf '  %-12s %-12s %-8s %-10s %s\n' mode profile AC battery "fan ceiling"
-    while read -r name profile ac1 ac2 bat1 bat2 curve; do
-        printf '  %-12s %-12s %-8s %-10s %s\n' "$name" "$profile" "$ac1/$ac2" "$bat1/$bat2" "${curve##*:}"
+    echo "Values (CPU watts sustained/burst; fan ceiling as duty of 255):"
+    printf '  %-12s %-12s %-12s %-12s %s\n' mode profile "on AC" "on battery" "fan ceiling"
+    local name profile firmware rapl_ac rapl_bat curve ac bat
+    while read -r name profile firmware rapl_ac rapl_bat curve; do
+        ac=$firmware; [ "$rapl_ac" = - ] || ac=$rapl_ac
+        bat="firmware's"; [ "$rapl_bat" = - ] || bat=$rapl_bat
+        printf '  %-12s %-12s %-12s %-12s %s\n' "$name" "$profile" "$ac" "$bat" "${curve##*:}"
     done < <(modes)
 }
 
@@ -142,13 +153,25 @@ put() { # file value
 
 # Writes one mode: the profile first, since switching it resets the fan curve.
 write_mode() { # name
-    local name profile ac1 ac2 bat1 bat2 curve sustained burst fans long short en f i point
-    read -r name profile ac1 ac2 bat1 bat2 curve < <(row "$1")
+    local name profile firmware rapl_ac rapl_bat curve rapl fans long short en f i point
+    read -r name profile firmware rapl_ac rapl_bat curve < <(row "$1")
     fans=$(fan_curve_dir)
     long=$(constraint long_term)
     short=$(constraint short_term)
-    if on_ac; then sustained=$ac1 burst=$ac2; else sustained=$bat1 burst=$bat2; fi
     [ "$(cat "$PROFILE")" = "$profile" ] || put "$PROFILE" "$profile"
+    if on_ac; then
+        rapl=$rapl_ac
+        # The profile switch above drops these while current_value still
+        # reports them (asus-power-cap's header), so they are written always.
+        if [ "$firmware" != - ]; then
+            [ -d "$FIRMWARE/ppt_pl1_spl" ] || die "no $FIRMWARE/ppt_pl1_spl (asus-armoury not loaded?)"
+            put "$FIRMWARE/ppt_pl1_spl/current_value" "${firmware%/*}"
+            put "$FIRMWARE/ppt_pl2_sppt/current_value" "${firmware#*/}"
+        fi
+    else
+        rapl=$rapl_bat
+    fi
+    [ "$rapl" != - ] || rapl=$RAPL_OFF
     for en in "$fans"/pwm*_enable; do
         f=${en##*/}; f=${f%_enable}
         i=0
@@ -160,8 +183,8 @@ write_mode() { # name
         put "$en" 1
     done
     put "$RAPL/enabled" 1
-    put "$long" $((sustained * 1000000))
-    put "$short" $((burst * 1000000))
+    put "$long" $((${rapl%/*} * 1000000))
+    put "$short" $((${rapl#*/} * 1000000))
 }
 
 # The mode to apply now: the saved one, unless the firmware profile has moved
