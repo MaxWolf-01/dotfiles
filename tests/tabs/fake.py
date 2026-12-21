@@ -1,7 +1,8 @@
-"""A fake Firefox on firefox-tabs' channel, and proposals to review, for the review tests.
+"""A fake browser on the tabs channel, and proposals to review, for the review tests.
 
-The fake holds tabs and answers list, close, move and group as desktop/firefox-tabs.js does, refusing a request that
-names an id no open tab has, and a group whose name is in `refused_groups`, as Firefox refuses what it cannot do.
+The fake holds tabs and answers list, close, move and group as desktop/tabs-firefox.js and desktop/tabs-chromium do,
+refusing a request that names an id no open tab has, and a group whose name is in `refused_groups`, as a browser
+refuses what it cannot do.
 """
 
 import json
@@ -12,8 +13,8 @@ from pathlib import Path
 WHY = "A reason long enough for the page: it says what the tab is, why this action suits it, and where its link went."
 
 
-class FakeFirefox:
-    """The channel's other end: one JSON request a line, one reply, as firefox-tabs.js answers it."""
+class FakeBrowser:
+    """The channel's other end: one JSON request a line, one reply, as tabs-firefox.js answers it."""
 
     def __init__(self, path: Path, tabs: list[dict]):
         self.tabs, self.asked = tabs, []
@@ -47,8 +48,10 @@ class FakeFirefox:
         if cmd == "close":
             self.tabs = [t for t in self.tabs if t not in named]
         elif cmd == "move":
+            window = 1 + max(t["window"] for t in self.tabs) if ask["window"] == "new" else ask["window"]
             for t in named:
-                t["window"] = ask["window"]
+                t["window"] = window
+            return {"ok": True, "window": window}
         elif cmd == "group":
             if len({t["window"] for t in named}) > 1:
                 return {"ok": False, "error": "the tabs are in different windows: move them into one first"}
@@ -62,5 +65,8 @@ def tab(id: int, url: str, window: int = 1, title: str | None = None) -> dict:
             "unloaded": False, "selected": False, "group": None, "lastAccessed": 0}
 
 
-def propose(tab_id: int, url: str, action: str, **more) -> dict:
-    return {"tab": tab_id, "url": url, "action": action, "reason": WHY, **more}
+def propose(tab_id, url: str, action: str, browser: str = "f", **more) -> dict:
+    """A proposal for the tab the fake knows by tab_id, in the browser of that letter; a tab_id no int is passed as
+    it is."""
+    tab = f"{browser}{tab_id}" if type(tab_id) is int else tab_id
+    return {"tab": tab, "url": url, "action": action, "reason": WHY, **more}
