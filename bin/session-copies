@@ -3,13 +3,13 @@
 # requires-python = ">=3.11"
 # dependencies = ["tyro"]
 # ///
-"""Pull other hosts' Claude Code sessions into this host's session copies.
+"""Pull other hosts' sessions into this host's session copies.
 
 Each source is an ssh destination, `[user@]host`, optionally named: `NAME=DEST` pulls DEST into a copy under NAME,
 the machine's name in nix/home/machines.nix, where an unnamed one lands under DEST's host. From every account
-directory in the home the login lands in (`~/.claude*/`), the pull copies the transcripts (`projects/`), the session
-pages (`session-pages/`) and the registry entry of each session whose process runs (`sessions/<pid>.json`), into
-`<root>/<name>/<user>/`, laid out as they are in the source's home. Nothing else of the account comes along: no
+directory in the home the login lands in, the pull copies the transcripts, the session pages and the registry entry of
+each session whose process runs, into `<root>/<name>/<user>/`, laid out as they are in the source's home. Which those
+are, mx's adapters say (`mx-adapters`); the sessions of a base harness whose adapter names none are not copied. Nothing else of the account comes along: no
 credentials, settings, plugins or registry keys, and no `.git` directory anywhere. A copy mirrors its source: what
 the source deleted, the next pull deletes. Each pull that finishes records beside the copy, in
 `<root>/<name>/<user>.pulled.json`, when it read the source and where the source's home is there: {"at", "home"},
@@ -27,6 +27,7 @@ Examples:
 """
 
 import fcntl
+import importlib
 import json
 import os
 import re
@@ -35,6 +36,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import ModuleType
 
 import tyro
 
@@ -48,34 +50,18 @@ SSH = ["ssh", "-oBatchMode=yes", "-oConnectTimeout=10", "-oServerAliveInterval=1
 # user, whose rsync is whatever binary it put on its own PATH, and a copy is data for reading, nothing else.
 RSYNC = ["rsync", "--recursive", "--times", "--delete", "--delete-excluded", "--prune-empty-dirs",
          "--filter=. -", f"--rsh={' '.join(SSH)}"]
-# The account directories and the parts of each that are copied. A trailing slash matches a directory alone, so an
-# account directory that is a link to another is not copied twice.
-FILTER = """\
-- .git
-+ /.claude*/
-+ /.claude*/projects/***
-+ /.claude*/session-pages/***
-+ /.claude*/sessions/
-+ /.claude*/sessions/*.json
-- *
-"""
 
 # Run on the source, by sh whatever the login shell is (zsh fails a glob that matches nothing). It names the user
-# the login landed as (sshd sets USER) and its home, the account directories, then each registry entry with the start
-# time of the process its pid has now, in clock ticks as /proc has it, empty where no such process runs. The start
-# time is the 22nd field of /proc/<pid>/stat, the 20th after the command's name, which may hold spaces and
-# parentheses, so the line is cut at its last ")".
+# the login landed as (sshd sets USER) and its home, the account directories (the patterns it is handed), then every
+# process with its start time, in clock ticks as /proc has it. The start time is the 22nd field of /proc/<pid>/stat,
+# the 20th after the command's name, which may hold spaces and parentheses, so the line is cut at its last ")".
 PROBE = r"""
 echo "user ${USER:-$(id -un)}"
 echo "home $HOME"
-for d in .claude*/; do
+for d in HOMES; do
   [ -d "$d" ] && [ ! -L "${d%/}" ] && echo "account ${d%/}"
 done
-for f in .claude*/sessions/*.json; do
-  [ -f "$f" ] || continue
-  pid=${f##*/}; pid=${pid%.json}
-  echo "entry $f $(sed 's/.*)//' "/proc/$pid/stat" 2>/dev/null | awk '{print $20}')"
-done
+cat /proc/[0-9]*/stat 2>/dev/null | sed -n 's/^\([0-9][0-9]*\) (.*) /\1 /p' | awk '{print "process", $1, $21}'
 """
 
 
@@ -97,6 +83,7 @@ class Skipped(Exception):
 
 
 def main(args: Args) -> int:
+    front_end = load_front_end()
     root = args.root.expanduser()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     with open(root / ".lock", "w") as lock:
@@ -109,8 +96,18 @@ def main(args: Args) -> int:
             sources = peers(args.sources + (worker_targets() if args.worker_hosts else []))
         except Exception as e:
             return report(args.record, "fail", str(e), {})
-        results = {dest: pull_one(name, dest, root) for name, dest in sources}
+        results = {dest: pull_one(name, dest, root, front_end) for name, dest in sources}
     return summarise(results, args.record)
+
+
+def load_front_end() -> ModuleType:
+    """mx's interface to the base harnesses."""
+    found = subprocess.run([str(BIN / "mx-adapters")], stdout=subprocess.PIPE, text=True, check=False)
+    if found.returncode != 0:
+        sys.exit(f"{UNIT}: what to copy of a session is said by mx's adapters, and none are here")
+    sys.dont_write_bytecode = True  # its cache would land in mx's directory
+    sys.path.insert(0, found.stdout.strip())
+    return importlib.import_module("front_end")
 
 
 def peers(targets: list[str]) -> list[tuple[str, str]]:
@@ -133,19 +130,21 @@ def worker_targets() -> list[str]:
     return run.stdout.split()
 
 
-def pull_one(name: str, source: str, root: Path) -> tuple[str, str]:
+def pull_one(name: str, source: str, root: Path, front_end: ModuleType) -> tuple[str, str]:
     """(outcome, reason) of pulling one source into its copy."""
     try:
         at = time.time()
-        user, home, accounts, entries = probe(source)
+        copied = [adapter.COPIED for adapter in front_end.SHOWN.values() if adapter.COPIED]
+        user, home, accounts, processes = probe(source, " ".join(f"{c.homes}/" for c in copied))
         if not accounts:
-            raise Skipped(f"{source} has no ~/.claude*/ directory")
+            raise Skipped(f"{source} has no account directory, {' or '.join(f'~/{c.homes}/' for c in copied)}")
         if not re.fullmatch(r"[a-z_][a-z0-9_-]*", user):
             raise RuntimeError(f"{source} names its user {user!r}, which is no user name")
         copy = root / name / user
         copy.mkdir(parents=True, exist_ok=True)
-        rsync(source, copy)
-        prune(copy, entries)
+        rsync(source, copy, rsync_filter(copied))
+        # an entry in a copy names a session that was running when the source was probed
+        front_end.drop_ended(copy, lambda pid, began: pid in processes and began in ("", processes[pid]))
         pulled = copy.with_name(f"{user}.pulled.json")  # beside the copy, where rsync --delete never reaches
         tmp = pulled.with_name(f".{pulled.name}.tmp")
         tmp.write_text(json.dumps({"at": at, "home": home}) + "\n")
@@ -157,18 +156,18 @@ def pull_one(name: str, source: str, root: Path) -> tuple[str, str]:
     return "ok", ""
 
 
-def probe(source: str) -> tuple[str, str, list[str], dict[str, str]]:
-    """The user the source's login lands as, its home, its account directories, and its registry entries by their
-    path, each with the start time of the process its pid names now, empty where none runs."""
+def probe(source: str, homes: str) -> tuple[str, str, list[str], dict[int, str]]:
+    """The user the source's login lands as, its home, its account directories (those matching `homes`), and the start
+    time of each process that runs there, by its pid."""
     try:
-        run = subprocess.run([*SSH, source, "sh -s"], input=PROBE, capture_output=True, text=True, timeout=120,
+        run = subprocess.run([*SSH, source, "sh -s"], input=PROBE.replace("HOMES", homes), capture_output=True, text=True, timeout=120,
                              check=False)
     except subprocess.TimeoutExpired:
         raise Skipped(f"{source} did not answer within 120s") from None
     if run.returncode != 0:
         raise unreachable(source, run.returncode, run.stderr) or RuntimeError(
             f"probing {source} exited {run.returncode}: {run.stderr.strip()[-300:]}")
-    user, home, accounts, entries = "", "", [], {}
+    user, home, accounts, processes = "", "", [], {}
     for line in run.stdout.splitlines():
         kind, _, rest = line.partition(" ")
         if kind == "user":
@@ -177,10 +176,10 @@ def probe(source: str) -> tuple[str, str, list[str], dict[str, str]]:
             home = rest
         elif kind == "account":
             accounts.append(rest)
-        elif kind == "entry":
-            path, _, started = rest.partition(" ")
-            entries[path] = started.strip()
-    return user, home, accounts, entries
+        elif kind == "process":
+            pid, _, started = rest.partition(" ")
+            processes[int(pid)] = started
+    return user, home, accounts, processes
 
 
 def unreachable(source: str, code: int, stderr: str) -> Skipped | None:
@@ -195,32 +194,23 @@ def unreachable(source: str, code: int, stderr: str) -> Skipped | None:
     return Skipped(f"{source} does not answer: {stderr.strip()[-200:]}")
 
 
-def rsync(source: str, copy: Path) -> None:
-    run = subprocess.run([*RSYNC, f"{source}:", f"{copy}/"], input=FILTER, capture_output=True, text=True,
+def rsync_filter(copied: list) -> str:
+    """The account directories and the parts of each that are copied. A trailing slash matches a directory alone, so an
+    account directory that is a link to another is not copied twice."""
+    rules = ["- .git"]
+    for homes, whole, registry in copied:
+        rules += [f"+ /{homes}/", *(f"+ /{homes}/{part}/***" for part in whole),
+                  f"+ /{homes}/{registry.partition('/')[0]}/", f"+ /{homes}/{registry}"]
+    return "\n".join([*rules, "- *", ""])
+
+
+def rsync(source: str, copy: Path, rules: str) -> None:
+    run = subprocess.run([*RSYNC, f"{source}:", f"{copy}/"], input=rules, capture_output=True, text=True,
                          check=False)
     if run.returncode == 255:
         raise Skipped(f"{source} stopped answering mid-pull: {run.stderr.strip()[-200:]}")
     if run.returncode not in (0, 24):  # 24: a file vanished while it was being copied, which the next pull settles
         raise RuntimeError(f"rsync from {source} exited {run.returncode}: {run.stderr.strip()[-300:]}")
-
-
-def prune(copy: Path, entries: dict[str, str]) -> None:
-    """Remove each copied registry entry whose process did not run when the source was probed, so an entry in a
-    copy names a session that was running. Claude Code leaves the entry of a process that was killed behind."""
-    for path in copy.glob(".claude*/sessions/*.json"):
-        started = entries.get(str(path.relative_to(copy)), "")
-        if not started or not alive_as(path, started):
-            path.unlink(missing_ok=True)
-
-
-def alive_as(entry: Path, started: str) -> bool:
-    """The entry names the process that runs under its pid: the one that started when the entry says, where it
-    says, as the container hub's registry reads it."""
-    try:
-        recorded = json.loads(entry.read_text()).get("procStart")
-    except (OSError, ValueError, AttributeError):
-        return False
-    return recorded is None or str(recorded) == started
 
 
 def summarise(results: dict[str, tuple[str, str]], record: bool) -> int:
