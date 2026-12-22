@@ -17,10 +17,11 @@
 #
 # The hub is a uv PEP 723 script, so uv resolves its deps at run. git reads the
 # sessions' commits; curl fetches trellis on first use, and asks a page on
-# another origin whether it allows framing; the tracker it reads
-# comes from the mx plugin under ~/.claude*/plugins, found by the hub itself,
-# and is a uv script too. diffview, which renders a ticket's recorded ranges,
-# sits beside the hub in bin/.
+# another origin whether it allows framing; the tracker it reads comes from the
+# newest mx plugin a base harness installed, and is a uv script too. mx's
+# adapters, which it reads every session through, come from where
+# bin/mx-adapters finds them. diffview, which renders a ticket's recorded
+# ranges, sits beside the hub in bin/.
 #
 # The hub types the user's answers into a session's tmux pane. It needs the
 # tmux package the sessions' server runs, since a client speaks only its own
@@ -108,7 +109,7 @@ in
         options = {
           dir = lib.mkOption {
             type = lib.types.str;
-            description = "Its Claude Code config dir, `~` the home directory. One this host lacks is not offered here.";
+            description = "Its directory, `~` the home directory. One this host lacks is not offered here.";
           };
           paths = lib.mkOption {
             type = lib.types.listOf lib.types.str;

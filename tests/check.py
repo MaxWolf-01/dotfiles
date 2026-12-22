@@ -84,7 +84,7 @@ def mx_adapters() -> Path:
     named = os.environ.get("MX_ADAPTERS")
     places = [Path(named)] if named else [here.parent / here.name.replace("dotfiles-", "agents-", 1) / "mx/adapters",
                                           Path.home() / "repos/github/MaxWolf-01/agents/mx/adapters"]
-    return next((p for p in places if (p / "base_harness.py").is_file()), None) or skip("no agents checkout to read a plan through")
+    return next((p for p in places if (p / "front_end.py").is_file()), None) or skip("no agents checkout with mx/adapters/front_end.py")
 
 
 def skipped(what: str, why: str) -> None:

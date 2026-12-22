@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Restore the last tmux save, its Claude Code sessions resumed, unless a server runs.
+# Restore the last tmux save, its sessions resumed, unless a server runs.
 # Usage: tmux-restore.sh <real-tmux-binary> <resurrect-dir> <columns> <lines>
 #
 # Reads tmux-resurrect's save format (nix/home/tmux-save.sh), writes every step

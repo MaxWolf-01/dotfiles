@@ -26,7 +26,11 @@ import urllib.parse
 from functools import cache
 from pathlib import Path
 
-from check import BIN, bin_module  # tests/ is on sys.path in every test that imports this
+from check import BIN, bin_module, mx_adapters  # tests/ is on sys.path in every test that imports this
+
+ADAPTERS = str(mx_adapters())
+"""The hub reads every session through them; found before a world moves HOME."""
+os.environ["MX_ADAPTERS"] = ADAPTERS
 
 LOADS = itertools.count()
 
@@ -57,8 +61,6 @@ MX = Path(on_path).resolve().parents[1] if on_path else max(
 """The mx plugin whose modules the hub loads: the one whose commands are on PATH, else the newest installed, if any."""
 READER = MX and MX / "skills/session-page/session_page.py"
 """The session page's reader, which the hub loads from it."""
-TYPES = bool(MX and (MX / "adapters/session-message").exists())
-"""Whether that mx has what types into a session's terminal."""
 
 
 class Clock:
@@ -112,9 +114,9 @@ def scrubbed(home: Path, **extra: str) -> dict[str, str]:
     configuration of the user's: a global commit hook would stamp the fixture's commits with this run's session, and
     the hub takes a process whose environment names a DISPATCH_WORKLOG for a dispatched worker's."""
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("CLAUDE", "MX_", "GIT_", "XDG_", "CONTAINER_HUB", "TMUX", "JOB_", "DISPATCH_"))}
+           if not k.startswith(("CLAUDE", "ANTIGRAVITY", "MX_", "GIT_", "XDG_", "CONTAINER_HUB", "TMUX", "JOB_", "DISPATCH_"))}
     return {**env, **{k: v for k, v in uv_dirs().items() if v}, "HOME": str(home), "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_CONFIG_NOSYSTEM": "1", **extra}
+            "GIT_CONFIG_NOSYSTEM": "1", "MX_ADAPTERS": ADAPTERS, **extra}
 
 
 def tools_env(home: Path, **extra: str) -> dict[str, str]:
@@ -150,7 +152,7 @@ def week_limit(used: float, resets_at: float | None) -> dict:
 def kept_status(home: Path, session: str, account: Path | str, at: float, context: tuple[float, int] = (0, 0),
                 limits: list[dict] | None = None, harness: str = "claude", effort: str = "") -> None:
     """What mx's status line keeps of a session's last render, in the shape `keep_status` in its
-    `adapters/base_harness.py` writes: agy's has no account of its own."""
+    `adapters/operation_status.py` writes: agy's has no account of its own."""
     page(home / ".local/state/mx/status" / f"{session}.json", json.dumps({
         "harness": harness, "session": session, "home": str(account), "account": "" if harness == "agy" else Path(account).name, "at": at,
         "model": "Opus", "effort": effort, "context": {"used": context[0], "tokens": context[1]}, "limits": limits or []}))

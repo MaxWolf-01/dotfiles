@@ -28,11 +28,11 @@
 #   log holds its output whole (job --help).
 # - resurrect's save hooks are not run, and its old-save pruning is left to the
 #   caller.
-# - a pane running a Claude Code session is saved with the command that resumes
-#   it, read from the session's registry file (~/.claude*/sessions/<pid>.json),
-#   so the restore brings the session back rather than a fresh one. That command
-#   names the session's directory and its config dir, ~/.claude by unsetting
-#   CLAUDE_CONFIG_DIR: a restored pane's shell may hold another account's.
+# - a pane running a session of a base harness is saved with the command that
+#   resumes it, as mx's adapters give it (live-sessions --help), so the restore
+#   brings the session back rather than a fresh one. `: session <id>;` before
+#   it, which the shell passes over, marks the command as a resume to
+#   tmux-restore.sh and tmux-resume-restored.sh.
 #   It resumes nothing once the session's transcript has a release beside it
 #   (bin/container-hub --help): the session is another host's by then, and a
 #   save taken before the release would otherwise resume it here at boot.
@@ -61,26 +61,18 @@ while read -r ppid pid args; do
     [[ -v fullcmd[$ppid] ]] || fullcmd[$ppid]=$args firstpid[$ppid]=$pid
 done < <(ps -a -o ppid= -o pid= -o args=)
 
-# The command that resumes each running interactive Claude Code session, by its
-# pid. A registry file is one line of JSON without a newline, and jq reads the
-# files it is given as one stream, where a file written mid-save would break the
-# ones after it. So each goes to jq as a line of its own, behind its path, and
-# one that does not parse is skipped. A stale one names a pid no pane has.
+# The command that resumes each running session someone sits at, by its pid. Where
+# mx is missing, a session's pane keeps its own command.
+# mx's own failure to list them saves nothing, so the last state, which has their
+# resumes, stays the one a restore reads.
 declare -A resume=()
-registries=()
-for f in "$HOME"/.claude*/sessions/*.json; do
-    [ -f "$f" ] || continue
-    read -r json <"$f"
-    registries+=("$f$d$json")
-done
-while IFS=$d read -r pid id cwd config; do
-    account="env -u CLAUDE_CONFIG_DIR "
-    [ "$config" = "$HOME/.claude" ] || printf -v account 'CLAUDE_CONFIG_DIR=%q ' "$config"
-    printf -v "resume[$pid]" 'cd %q && test -z "$(find %q/projects -maxdepth 2 -name %q.release.json)" && %sclaude --resume %s' \
-        "$cwd" "$config" "$id" "$account" "$id"
-done < <(((${#registries[@]})) && printf '%s\n' "${registries[@]}" | jq -rR 'index("\t") as $i
-    | (.[$i + 1:] | fromjson? | select(.kind == "interactive")) as $s
-    | [$s.pid, $s.sessionId, $s.cwd, (.[:$i] | sub("/sessions/[^/]*$"; ""))] | @tsv')
+listed='[]'
+if adapters=$(mx-adapters); then
+    listed=$(python3 "$adapters/live-sessions" --released .release.json) || { echo "tmux-save: the running sessions could not be listed; the last save stands" >&2; exit 1; }
+fi
+while IFS=$d read -r pid id restore; do
+    resume[$pid]=": session $id; $restore"
+done < <(jq -r '.[] | select(.interactive) | "\(.pid)\t\(.id)\t\(.restore)"' <<<"$listed")
 
 # Grouped sessions: the first session of a group is the original and is saved
 # like any other; each later one becomes a grouped_session line pointing at it.

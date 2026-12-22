@@ -33,10 +33,12 @@ let
     exec ${pkgs.bash}/bin/bash ${./tmux-guard.sh} ${tmux} "$@"
   '');
 
+  mxAdapters = pkgs.writeScriptBin "mx-adapters" (builtins.readFile ../../bin/mx-adapters);
+
   # Saves in tmux-resurrect's format, for tmux-restore.sh; tmux-save.sh says why it
   # replaces resurrect's own save. Tested by tests/tmux-save.test.
   tmuxSave = pkgs.writeShellScript "tmux-save" ''
-    PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.procps pkgs.diffutils pkgs.gnused pkgs.gnutar pkgs.gzip pkgs.jq ]}
+    PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.procps pkgs.diffutils pkgs.gnused pkgs.gnutar pkgs.gzip pkgs.jq pkgs.bash pkgs.python3 mxAdapters ]}
     exec ${pkgs.bash}/bin/bash ${./tmux-save.sh} ${tmux} "$HOME/.tmux/resurrect"
   '';
 
@@ -75,7 +77,7 @@ in
 
   # What host-unlock-receive's finish starts on pc, once the account tokens can be read (tmux-resume-restored.sh).
   config.systemd.user.services.tmux-resume-restored = lib.mkIf config.tmuxServer.atBoot {
-    Unit.Description = "Resume the Claude Code sessions the boot's restore could not";
+    Unit.Description = "Resume the sessions the boot's restore could not";
     Service = {
       Type = "oneshot";
       Environment = [ "TMUX_TMPDIR=%t" ];
@@ -188,8 +190,8 @@ in
         plugin = resurrect;
         extraConfig = ''
           set -g @resurrect-capture-pane-contents 'on'
-          # tmux-save saves a Claude Code session's pane with the command that resumes it
-          set -g @resurrect-processes '"~claude --resume "'
+          # tmux-save saves a session's pane with the command that resumes it, so marked
+          set -g @resurrect-processes '"~: session "'
         '';
       }
     ];
