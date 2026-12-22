@@ -135,6 +135,20 @@ def page(path: Path, body: str = "<!doctype html><p>a page</p>") -> Path:
     return path
 
 
+def week_limit(used: float, resets_at: float | None) -> dict:
+    """The one limit of a Claude Code plan its statusline shows."""
+    return {"id": "seven_day", "window": "week", "seconds": 7 * 86400, "used": used, "resets_at": resets_at, "models": ""}
+
+
+def kept_status(home: Path, session: str, account: Path | str, at: float, context: tuple[float, int] = (0, 0),
+                limits: list[dict] | None = None, harness: str = "claude") -> None:
+    """What mx's status line keeps of a session's last render, in the shape `keep_status` in its
+    `adapters/base_harness.py` writes: agy's has no account of its own."""
+    page(home / ".local/state/mx/status" / f"{session}.json", json.dumps({
+        "harness": harness, "session": session, "home": str(account), "account": "" if harness == "agy" else Path(account).name, "at": at,
+        "model": "Opus", "effort": "", "context": {"used": context[0], "tokens": context[1]}, "limits": limits or []}))
+
+
 def job(home: Path, name: str, session: str | None, tty: bool = True, pid: int | None = None,
         started: str = "2026-11-01T09:00:00+00:00", command: str = "sudo apt-get install -y pcscd", ended: bool = False) -> Path:
     """A job as `job run` leaves it in the job state directory under `home`: the meta its runner writes on entry (`cmd_exec`
@@ -370,14 +384,9 @@ exit 1
 
     def statusline(self, session: str, at: float, config_dir: Path | str | None = None, context: tuple | None = None,
                    seven_day: tuple | None = None) -> None:
-        """What the statusline keeps of a render: Claude Code's statusline input as received, with the account it ran
-        under and when it ran added. The week's window is (used percentage, resets at); a pro account's input carries none."""
-        data = {"session_id": session, "model": {"id": "claude-opus-5-5", "display_name": "Opus"},
-                "workspace": {"current_dir": str(self.home)}, "config_dir": str(config_dir or self.home / ".claude"), "written_at": at,
-                **({"context_window": {"used_percentage": context[0], "total_input_tokens": context[1],
-                                       "context_window_size": 200000}} if context else {}),
-                "rate_limits": {"seven_day": {"used_percentage": seven_day[0], "resets_at": seven_day[1]}} if seven_day else {}}
-        page(self.home / ".cache/claude-statusline" / f"{session}.json", json.dumps(data))
+        """What the statusline keeps of a render under an account; a pro account's holds no limits."""
+        kept_status(self.home, session, config_dir or self.home / ".claude", at, context or (0, 0),
+                    [week_limit(*seven_day)] if seven_day else [])
 
     def job(self, name: str, session: str | None, **how) -> Path:
         return job(self.home, name, session, **how)
