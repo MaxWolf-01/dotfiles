@@ -5,7 +5,7 @@
 # runs restic_backup.sh, unmounts.
 #
 # Usage: sshfs_backup.sh <restic_config_file>
-#   e.g.: sshfs_backup.sh ~/.dotfiles/secrets/backup/restic/jarvis/rsyncnet.conf
+#   e.g.: sshfs_backup.sh ~/.dotfiles/secrets/backup/restic/yapit/rsyncnet.conf
 #
 # Config variables on top of restic_backup.sh's:
 # sshfs_remote - user@host:/path to mount
@@ -102,9 +102,7 @@ else
     #
     # no_contain_symlinks: sshfs otherwise fails readlink with EPERM for any
     # target that is absolute or contains "..", and restic stores such a symlink
-    # with an empty target. In the jarvis workspace every symlink is one of
-    # those, and all of them are correct — knowledge-base/library resolves on
-    # the laptop the vault is checked out on, .xdg/bin/* inside the container. Containment
+    # with an empty target, though it resolves on the remote host. Containment
     # protects a client that follows a hostile server's link into local files;
     # restic records the target string and never follows it.
     if ! mount_error=$(sshfs -o ro,no_contain_symlinks "$REMOTE" "$MOUNTPOINT" 2>&1); then

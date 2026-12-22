@@ -364,21 +364,24 @@ in
         HostName = jarvisAddress;
         User = "root";
       };
-      # The unattended jobs' logins, each by the job's own key, which can do
-      # nothing but the job (nix/nixos/jarvis/jobs.nix).
+      # Logins of jobs nobody is there for, each by a key of its own that can do
+      # nothing but the job: the push of the documents (nix/nixos/jarvis/sync.nix),
+      # and pc's reading of Jarvis's backup repository (backup/jarvis_repo_copy.sh).
       jarvis-sync = {
         HostName = jarvisAddress;
         User = "jarvis-sync";
         IdentityFile = "~/.ssh/jarvis-sync";
         IdentityAgent = "none";
         BatchMode = "yes";
+        StrictHostKeyChecking = "accept-new";
       };
-      jarvis-backup = {
-        HostName = jarvisAddress;
-        User = "root";
-        IdentityFile = "~/.ssh/jarvis-backup";
+      jarvis-repo = {
+        HostName = "zh5684.rsync.net";
+        User = "zh5684";
+        IdentityFile = "~/.ssh/jarvis-repo";
         IdentityAgent = "none";
         BatchMode = "yes";
+        StrictHostKeyChecking = "accept-new";
       };
       yapit-prod = {
         HostName = "100.64.187.19";
