@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["tyro"]
 # ///
-"""Rate the files in a folder, one at a time, from the keyboard or by swiping on a phone.
+"""Rate the files in a folder, or the texts in one file, one at a time, from the keyboard or by swiping on a phone.
 
 `serve` shows the files on a page in the browser, one after another, each
 previewed by its kind: images, video, audio, PDFs and text, and for anything
@@ -12,27 +12,36 @@ moves on. C writes a comment on the file before you rate it. Files with the
 same content are one item, rated once, wherever their copies sit. `list`
 prints what was rated, best first, with its comment.
 
+Given a text file in place of a folder, the items are the texts in it: its
+passages where a blank line parts any, otherwise its lines. Each is shown large
+and on its own, judged Bad or Good (the swipe scale), and `list` prints each
+verdict with the text it is on, so nothing else has to say which text was which.
+
 Two scales, chosen with --scale:
 - digits: 0 to 9, on the digit keys
 - swipe: two ways, left (or A) stored as 0 and right (or D) stored as 1;
-  --labels names them, Reject and Accept unless it says otherwise
+  --labels names them, otherwise Reject and Accept, or Bad and Good for texts
 
 Each scale keeps its own ratings and comments, so a folder can be rated on both.
 
 Every rating and every comment is a line appended to a JSONL log, by default
-ratings.jsonl in the folder, so the log is the whole record:
+ratings.jsonl in the folder, or <file>.ratings.jsonl beside a text file, so
+the log is the whole record:
 
     {"sha": "<first 16 hex of the sha256>", "scale": "digits|swipe", "rating": <int> or null, "path": "<relative path>", "at": "<UTC time>"}
     {"sha": "...", "scale": "...", "note": "<comment>", "path": "...", "at": "..."}
 
 For each sha and scale the last rating line holds, and a null one clears it;
-the last note line holds too, and an empty one clears it.
+the last note line holds too, and an empty one clears it. A text's sha is of
+the text alone, its line carries it as "text", and path is the file's name.
 
 Examples:
 
     ratings serve ~/Pictures/emoji --ext png gif --open
     ratings serve ~/data/samples --scale swipe --host 0.0.0.0     # reachable from a phone on the tailnet
     ratings serve ~/drafts --scale swipe --labels Drop Keep
+    ratings serve titles.txt --open                               # one title a line, Bad or Good
+    ratings list titles.txt                                       # Good<tab>the title<tab>the comment, if any
     ratings list ~/Pictures/emoji --min 8
     ratings list ~/data/samples --scale swipe --min 1 --json | jq -r '.[].paths[0]'
 """
@@ -41,6 +50,7 @@ import codecs
 import hashlib
 import json
 import mimetypes
+import re
 import shutil
 import socket
 import subprocess
@@ -138,6 +148,42 @@ def scan(root: Path, log: Path, exts: list[str]) -> list[dict]:
     return list(by_sha.values())
 
 
+def texts(file: Path) -> list[dict]:
+    """The texts in a file, one item per distinct text, in the file's order."""
+    try:
+        whole = file.read_text(encoding="utf-8-sig").strip()
+    except UnicodeDecodeError:
+        sys.exit(f"ratings: {file} is not UTF-8 text; to rate files, give the folder they are in")
+    passages = re.split(r"\n\s*\n", whole)
+    found = dict.fromkeys(t.strip() for t in (passages if len(passages) > 1 else whole.splitlines()))
+    return [{"sha": hashlib.sha256(t.encode()).hexdigest()[:16], "kind": "words", "text": t, "paths": [file.name]}
+            for t in found if t]
+
+
+@dataclass
+class Source:
+    """What is rated: a folder's files or a text file's texts, with the scale, labels and log it is rated on."""
+    root: Path
+    items: list[dict]
+    log: Path
+    scale: str
+    labels: tuple[str, str]
+
+
+def source(path: str, ext: list[str] = [], log: str = "", scale: str | None = None,
+           labels: tuple[str, str] | None = None) -> Source:
+    at = Path(path).expanduser().resolve()
+    if at.is_dir():
+        to = Path(log).expanduser().resolve() if log else at / LOG_NAME
+        return Source(at, scan(at, to, ext), to, scale or "digits", labels or ("Reject", "Accept"))
+    if not at.is_file():
+        sys.exit(f"ratings: {at} is neither a folder nor a file")
+    if ext:
+        sys.exit("ratings: --ext picks files in a folder, and a text file was given")
+    to = Path(log).expanduser().resolve() if log else at.with_name(f"{at.name}.{LOG_NAME}")
+    return Source(at.parent, texts(at), to, scale or "swipe", labels or ("Bad", "Good"))
+
+
 def load(log: Path, scale: str) -> dict[str, int]:
     """The rating each sha holds on a scale now: its last line there, gone when that line clears it."""
     ratings: dict[str, int] = {}
@@ -181,35 +227,33 @@ def valid(rating, scale: str) -> bool:
     return rating is None or (type(rating) is int and rating in {v["value"] for v in SCALES[scale]})
 
 
-def append(log: Path, sha: str, scale: str, rating: int | None, path: str, note: str | None = None) -> None:
+def append(log: Path, sha: str, scale: str, rating: int | None, path: str, note: str | None = None,
+           text: str | None = None) -> None:
     """One line, written in one call, so a crash leaves at most a line short rather than a line torn.
 
-    A line carries a rating, or with note given a comment in its place.
+    A line carries a rating, or with note given a comment in its place, and the text rated where it is one.
     """
     at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     what = {"rating": rating} if note is None else {"note": note}
+    of = {"path": path} if text is None else {"path": path, "text": text}
     with log.open("a") as f:
-        f.write(json.dumps({"sha": sha, "scale": scale, **what, "path": path, "at": at}) + "\n")
-
-
-def log_path(root: Path, log: str) -> Path:
-    return Path(log).expanduser().resolve() if log else root / LOG_NAME
+        f.write(json.dumps({"sha": sha, "scale": scale, **what, **of, "at": at}) + "\n")
 
 
 # ---------------------------------------------------------------- serve
 
 @dataclass
 class ServeArgs:
-    root: Annotated[str, tyro.conf.Positional, tyro.conf.arg(metavar="FOLDER")]
-    """The folder to rate. Every file under it is included, hidden directories aside."""
-    scale: Scale = "digits"
-    """digits: 0 to 9 on the digit keys. swipe: left (or A) and right (or D)."""
-    labels: tuple[str, str] = ("Reject", "Accept")
-    """The swipe scale's two names, left then right, e.g. --labels Cold Hot."""
+    root: Annotated[str, tyro.conf.Positional, tyro.conf.arg(metavar="FOLDER|FILE")]
+    """The folder to rate, every file under it included, hidden directories aside; or a UTF-8 text file, whose texts are rated."""
+    scale: Annotated[Scale | None, tyro.conf.arg(metavar="{digits,swipe}")] = None
+    """digits: 0 to 9 on the digit keys. swipe: left (or A) and right (or D). By default digits for a folder, swipe for a text file."""
+    labels: Annotated[tuple[str, str] | None, tyro.conf.arg(metavar="LEFT RIGHT")] = None
+    """The swipe scale's two names, left then right, e.g. --labels Cold Hot. By default Reject Accept for a folder, Bad Good for a text file."""
     ext: list[str] = field(default_factory=list)
     """Only files with these extensions, e.g. --ext png gif. All files when none are named."""
     log: str = ""
-    """The JSONL file the ratings are appended to. Defaults to ratings.jsonl in the folder."""
+    """The JSONL file the ratings are appended to. Defaults to ratings.jsonl in the folder, or <file>.ratings.jsonl beside a text file."""
     host: str = "127.0.0.1"
     """Address to listen on. 0.0.0.0 or this machine's tailnet address lets a phone on the tailnet reach the page, by this machine's name or address."""
     port: int = 8790
@@ -227,21 +271,17 @@ def serve_cmd(args: ServeArgs) -> None:
     item (Enter keeps it, Escape drops it), n jumps to the next unrated item,
     backspace clears a rating, and ? shows the keys.
     """
-    root = Path(args.root).expanduser().resolve()
-    if not root.is_dir():
-        sys.exit(f"ratings: {root} is not a directory")
     if not TEMPLATE.exists():
         sys.exit(f"ratings: the page template is missing at {TEMPLATE}")
-    log = log_path(root, args.log)
-    print(f"ratings: reading {root}", file=sys.stderr)
-    items = scan(root, log, args.ext)
-    if not items:
-        sys.exit(f"ratings: no files under {root}" + (f" ending in {', '.join(args.ext)}" if args.ext else ""))
+    print(f"ratings: reading {args.root}", file=sys.stderr)
+    src = source(args.root, args.ext, args.log, args.scale, args.labels)
+    if not src.items:
+        sys.exit(f"ratings: nothing to rate in {args.root}" + (f" ending in {', '.join(args.ext)}" if args.ext else ""))
     hosts = allowed_hosts(args.host)
-    server = make_server(root, items, log, args.scale, args.host, args.port, hosts, args.labels)
+    server = make_server(src.root, src.items, src.log, src.scale, args.host, args.port, hosts, src.labels)
     port = server.server_address[1]
     names = sorted(h for h in hosts if h not in LOOPBACK) or ["127.0.0.1"]
-    print(f"ratings: {len(items)} items on the {args.scale} scale at "
+    print(f"ratings: {len(src.items)} items on the {src.scale} scale at "
           + "  ".join(f"http://{h}:{port}/" for h in names) + "  (Ctrl-C stops)", file=sys.stderr)
     if args.open:
         subprocess.Popen(["xdg-open", f"http://127.0.0.1:{port}/"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -277,7 +317,7 @@ def allowed_hosts(bind: str) -> set[str]:
 
 def make_server(root: Path, items: list[dict], log: Path, scale: str, host: str, port: int,
                 hosts: set[str] = set(LOOPBACK), labels: tuple[str, str] | None = None) -> ThreadingHTTPServer:
-    """The server for one folder on one scale, bound but not yet serving."""
+    """The server for one folder or text file on one scale, bound but not yet serving."""
     by_sha = {item["sha"]: item for item in items}
     lock = threading.Lock()
 
@@ -299,7 +339,7 @@ def make_server(root: Path, items: list[dict], log: Path, scale: str, host: str,
             route, _, sha = path.lstrip("/").partition("/")
             # Only a sha the scan found resolves, so the folder stays the boundary.
             item = by_sha.get(sha)
-            if route not in ("file", "text") or item is None:
+            if route not in ("file", "text") or item is None or item["kind"] == "words":
                 return self.reply(404, b"not found")
             file = root / item["paths"][0]
             if route == "text":
@@ -340,11 +380,12 @@ def make_server(root: Path, items: list[dict], log: Path, scale: str, host: str,
                 return self.reply(400, f"a rating the {scale} scale does not have".encode())
             if what == "note" and not (type(value) is str and len(value) <= NOTE_CHARS):
                 return self.reply(400, f"a note is text of at most {NOTE_CHARS} characters".encode())
+            item = by_sha[sha]
             with lock:
                 if what == "rate":
-                    append(log, sha, scale, value, by_sha[sha]["paths"][0])
+                    append(log, sha, scale, value, item["paths"][0], text=item.get("text"))
                 else:
-                    append(log, sha, scale, None, by_sha[sha]["paths"][0], note=value.strip())
+                    append(log, sha, scale, None, item["paths"][0], note=value.strip(), text=item.get("text"))
             self.reply(204, b"")
 
         def reply(self, code: int, body: bytes, ctype: str = "text/plain") -> None:
@@ -369,43 +410,45 @@ def inline(data) -> str:
 
 @dataclass
 class ListArgs:
-    root: Annotated[str, tyro.conf.Positional, tyro.conf.arg(metavar="FOLDER")]
-    """The folder that was rated."""
-    scale: Scale = "digits"
-    """The scale whose ratings to print."""
-    labels: tuple[str, str] = ("Reject", "Accept")
+    root: Annotated[str, tyro.conf.Positional, tyro.conf.arg(metavar="FOLDER|FILE")]
+    """The folder or text file that was rated."""
+    scale: Annotated[Scale | None, tyro.conf.arg(metavar="{digits,swipe}")] = None
+    """The scale whose ratings to print. By default the one serve takes for the same path."""
+    labels: Annotated[tuple[str, str] | None, tyro.conf.arg(metavar="LEFT RIGHT")] = None
     """The swipe scale's two names, left then right, as serve was given them."""
     ext: list[str] = field(default_factory=list)
     """Only files with these extensions, as for serve."""
     log: str = ""
-    """The JSONL file of ratings. Defaults to ratings.jsonl in the folder."""
+    """The JSONL file of ratings, by default where serve puts it."""
     min: int = 0
     """Only items rated at least this (on swipe: 0 left, 1 right)."""
     json: bool = False
-    """Emit JSON to stdout: [{"sha": str, "rating": int, "label": str, "note": str or null, "paths": [absolute path, ...]}], best first."""
+    """Emit JSON to stdout: [{"sha": str, "rating": int, "label": str, "note": str or null, "text": str or null, "paths": [absolute path, ...]}], best first. text is the text rated, null for a file; a text's one path is the file it is in."""
 
 
 @app.command(name="list")
 def list_cmd(args: ListArgs) -> None:
     """Print the rated items, best first: the rating's label, a tab, the item's first path, and a tab and its comment where it has one.
 
-    An item whose files are all gone from the folder is left out.
+    A text is printed in place of the path, on one line whatever its line breaks (--json keeps them), and in its file's
+    order among those rated the same. An item no longer in the folder or the file is left out.
     """
-    root = Path(args.root).expanduser().resolve()
-    log = log_path(root, args.log)
-    ratings = load(log, args.scale)
-    notes = load_notes(log, args.scale)
-    labels = {v["value"]: v["label"] for v in scale_values(args.scale, args.labels)}
+    src = source(args.root, args.ext, args.log, args.scale, args.labels)
+    ratings = load(src.log, src.scale)
+    notes = load_notes(src.log, src.scale)
+    labels = {v["value"]: v["label"] for v in scale_values(src.scale, src.labels)}
+    # scan and texts give the items in the order they are listed in; the sort keeps it among equals.
     rows = sorted(
         ({"sha": it["sha"], "rating": ratings[it["sha"]], "label": labels[ratings[it["sha"]]],
-          "note": notes.get(it["sha"]), "paths": [str(root / p) for p in it["paths"]]}
-         for it in scan(root, log, args.ext) if ratings.get(it["sha"], -1) >= args.min),
-        key=lambda r: (-r["rating"], Path(r["paths"][0]).name.lower()))
+          "note": notes.get(it["sha"]), "text": it.get("text"), "paths": [str(src.root / p) for p in it["paths"]]}
+         for it in src.items if ratings.get(it["sha"], -1) >= args.min),
+        key=lambda r: -r["rating"])
     if args.json:
         print(json.dumps(rows, indent=2))
         return
     for r in rows:
-        print(f"{r['label']}\t{r['paths'][0]}" + (f"\t{r['note']}" if r["note"] else ""))
+        what = r["paths"][0] if r["text"] is None else " ".join(r["text"].split())
+        print(f"{r['label']}\t{what}" + (f"\t{r['note']}" if r["note"] else ""))
 
 
 if __name__ == "__main__":
