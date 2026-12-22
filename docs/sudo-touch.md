@@ -24,9 +24,8 @@ lists `sudo-sk-keys.pub` as root's keys (`nix/nixos/jarvis/access.nix`), and the
 laptop's ssh asks the second agent for them. Nothing stands in for the touch
 there. `make deploy` in the jarvis repo asks for one touch for all its
 connections (`bin/ssh-held`), and stops before it changes anything where none
-comes. Hetzner's console has no login either, since root has no password: with
-both keys lost, the way in is the rescue system, which reads the root disk but
-not `/data`.
+comes. With both keys lost, or his tailnet down, the way in is his VM's console,
+which pc's root opens: `sudo jarvis-vm console` on pc.
 
 The keys are the two YubiKeys, the keychain one and the backup. Register both at
 every step that registers a key.

@@ -71,7 +71,7 @@ whole snapshots
 newest=$(find "$to/snapshots" -type f ! -name '*.partial' -printf '%T@\n' | sort -n | tail -1)
 age=$(( ($(date +%s) - ${newest%.*}) / 3600 ))
 [ "$age" -le "$MAX_AGE_HOURS" ] ||
-    fail "Jarvis's newest snapshot is $((age / 24)) days old, so his backup has stopped: ssh jarvis journalctl -u jarvis-backup (a touch), or he is still locked after a reboot (hosts unlock jarvis)"
+    fail "Jarvis's newest snapshot is $((age / 24)) days old, so his backup has stopped: ssh jarvis journalctl -u jarvis-backup (a touch), or pc has not been unlocked since its last boot (hosts unlock pc)"
 log_run ok --stats "$(jq -n --argjson duration_s $(($(date +%s) - start)) \
     --argjson repo_snapshots "$(find "$to/snapshots" -type f ! -name '*.partial' | wc -l)" \
     --argjson repo_size "$(du -sb "$to" | cut -f1)" '$ARGS.named')"

@@ -1188,7 +1188,7 @@ in
 
   systemd.user.services.jarvis-sync = {
     Unit = {
-      Description = "Sync selected dirs to jarvis VPS (read-only mirror)";
+      Description = "Sync selected dirs to Jarvis (read-only mirror)";
       After = [ "network-online.target" ];
       Wants = [ "network-online.target" ];
     };
@@ -1212,9 +1212,9 @@ in
   };
 
   # --- Jarvis → hypervisor ---
-  # The VPS cannot open a connection to the laptop, so Jarvis leaves the
+  # Jarvis's machine cannot open a connection to the laptop, so he leaves the
   # hypervisor's messages in an outbox there, and this pulls them into the
-  # hypervisor's inbox. While the laptop sleeps, they wait on the VPS.
+  # hypervisor's inbox. While the laptop sleeps, they wait there.
 
   systemd.user.services.hv-fetch = {
     Unit = {
