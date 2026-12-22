@@ -50,9 +50,14 @@ importlib.machinery.SourceFileLoader.source_to_code = compiled_once(importlib.ma
 
 TICKET = "---\nstatus: {status}\n{parent}priority: 2\nsize: S\n---\n\n# {title}\n\n## Brief\n\n{brief}\n\n## Acceptance criteria\n\n## Comments\n"
 
-READER = max(Path.home().glob(".claude*/plugins/cache/*/mx/*/skills/session-page/session_page.py"),
-             key=lambda p: tuple(int(x) if x.isdigit() else 0 for x in p.parents[2].name.split(".")), default=None)
-"""The session page's reader, which the hub loads from the newest mx plugin: the one this machine has, if any."""
+on_path = shutil.which("session-message")
+MX = Path(on_path).resolve().parents[1] if on_path else max(
+    (p.parents[2] for p in Path.home().glob(".claude*/plugins/cache/*/mx/*/skills/session-page/session_page.py")),
+    key=lambda p: tuple(int(x) if x.isdigit() else 0 for x in p.name.split(".")), default=None)
+"""The mx plugin whose modules the hub loads: the one whose commands are on PATH, else the newest installed, if any."""
+READER = MX and MX / "skills/session-page/session_page.py"
+"""The session page's reader, which the hub loads from it."""
+
 
 
 class Clock:
@@ -123,10 +128,11 @@ def started(pid: int | str = "self") -> str:
 
 
 def with_reader(home: Path) -> None:
-    """The mx plugin's session page reader under `home`, where the hub looks for it, when this machine has one."""
+    """The mx plugin under `home`, where the hub looks for its modules, when this machine has one."""
     if READER:
         (home / ".claude/plugins/cache/market/mx").mkdir(parents=True, exist_ok=True)
-        (home / ".claude/plugins/cache/market/mx" / READER.parents[2].name).symlink_to(READER.parents[2])
+        version = json.loads((MX / ".claude-plugin/plugin.json").read_text())["version"]
+        (home / ".claude/plugins/cache/market/mx" / version).symlink_to(MX)
 
 
 def page(path: Path, body: str = "<!doctype html><p>a page</p>") -> Path:

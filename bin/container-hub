@@ -500,8 +500,13 @@ def tracker_command() -> str | None:
 
 def mx_script(script: str) -> Path | None:
     """A script of the newest mx plugin under the plugin cache, by its path under the plugin's `skills/`."""
-    scripts = globbed(HOME, f".claude*/plugins/cache/*/mx/*/skills/{script}")
-    depth = len(Path(script).parts)
+    return mx_file(f"skills/{script}")
+
+
+def mx_file(file: str) -> Path | None:
+    """A file of the newest mx plugin under the plugin cache, by its path in the plugin."""
+    scripts = globbed(HOME, f".claude*/plugins/cache/*/mx/*/{file}")
+    depth = len(Path(file).parts) - 1
     version = lambda p: tuple(int(x) if x.isdigit() else 0 for x in p.parents[depth].name.split("."))
     return max(scripts, key=version, default=None)
 
@@ -3188,21 +3193,48 @@ def tmux_server_command() -> list[str]:
     return [shutil.which("tmux") or "tmux", *(["-S", str(TMUX_SOCKET)] if TMUX_SOCKET else [])]
 
 
-def load_panes():
-    """claude-pane's own module, beside this script: the hub types into a pane, and reads its input box, as `job`'s
-    messages do, through this hub's tmux and registry."""
-    loader = importlib.machinery.SourceFileLoader("claude_pane", str(HERE / "claude-pane"))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("claude_pane", loader))
-    sys.dont_write_bytecode = True  # its cache would land in bin/, which is on PATH
-    loader.exec_module(module)
-    module.tmux, module.registry = tmux, registry
-    return module
+def terminal(entry: dict):
+    """What types into the terminal of the session of a registry entry, and reads its input box: its base harness's
+    adapter in mx, as `job`'s messages use it, through this hub's tmux. None where no mx here has one."""
+    adapters = plugin_module({}, "adapters/base_harness.py", ("terminal",), "nothing is typed into a session")
+    return adapters and adapters.terminal(Path(entry["account"]), tmux)
 
 
-panes = load_panes()
-(running, PANE, IMAGE_PATH, pane_id, holds, prompt_empty, prompt_box, screen, paste, entered, idle_in, NotTaken,
- typing) = (panes.running, panes.PANE, panes.IMAGE_PATH, panes.pane_id, panes.holds, panes.prompt_empty,
-            panes.prompt_box, panes.screen, panes.paste, panes.entered, panes.idle_in, panes.NotTaken, panes.typing)
+UNTYPED = "no mx plugin here can type into the session"
+typing = threading.RLock()
+"""Held while the hub types, so that a restart cuts nothing half typed."""
+
+PANE = re.compile(r"%\d+$")  # the registry names a pane as session:@window.%pane; the pane's id alone survives a move
+
+
+def pane_id(entry: dict) -> str | None:
+    """The pane a registry entry names, by the id tmux keeps for it, `%<n>`."""
+    found = PANE.search(str(entry.get("tmux") or ""))
+    return found[0] if found else None
+
+
+def running(pid: int, started: str | None) -> bool:
+    """The process runs, and is the one that started at `started` (in clock ticks, as /proc has it) where that is
+    known."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    # the fields after the command's name, which may hold spaces, start at the third; the start time is the 22nd
+    return started is None or stat.rsplit(")", 1)[1].split()[19] == str(started)
+
+
+def paste(entry: dict, pane: str, text: str) -> str:
+    """Type the text into the pane of the entry's session and send it; why it was not sent, else nothing."""
+    if not (typist := terminal(entry)):
+        return UNTYPED
+    with typing:
+        return typist.paste(pane, text)
+
+
+def stuck(failed: str) -> bool:
+    """Whether the words that failed to be sent wait in the session's input box."""
+    return hasattr(failed, "code")
 
 
 def in_panes(entry: dict) -> list[dict]:
@@ -3210,12 +3242,12 @@ def in_panes(entry: dict) -> list[dict]:
     return sorted((p for p in entry["processes"] if pane_id(p)), key=lambda p: int(pane_id(p)[1:]))
 
 
-def pane_of(key: str) -> tuple[str | None, str]:
-    """The tmux pane a unit's session takes the user's words in, or None and why it takes none now."""
+def pane_of(key: str) -> tuple[dict, str | None, str]:
+    """A unit's running session, and the tmux pane it takes the user's words in, or None and why it takes none now."""
     entry = registry().get(key) if key != LOOSE else None
     if not entry:
-        return None, "the session has ended"
-    return pane_in(entry)
+        return {}, None, "the session has ended"
+    return entry, *pane_in(entry)
 
 
 def pane_in(entry: dict) -> tuple[str | None, str]:
@@ -3224,7 +3256,9 @@ def pane_in(entry: dict) -> tuple[str | None, str]:
         return None, f"the session is blocked in its terminal ({entry.get('waitingFor') or 'waiting'}); answer it in its pane"
     if not (pane := pane_id(entry)):
         return None, "the session runs in no tmux pane"
-    if not holds(pane, int(entry["pid"])):
+    if not (typist := terminal(entry)):
+        return None, UNTYPED
+    if not typist.holds(pane, int(entry["pid"])):
         return None, f"tmux pane {pane} no longer holds the session"
     return pane, ""
 
@@ -3238,7 +3272,9 @@ def panes_of(key: str) -> tuple[dict | None, list[str], str]:
     named = [(pane_id(p), int(p["pid"])) for p in in_panes(entry)]
     if not named:
         return entry, [], "the session runs in no tmux pane"
-    held = list(dict.fromkeys(pane for pane, pid in named if holds(pane, pid)))
+    if not (typist := terminal(entry)):
+        return entry, [], UNTYPED
+    held = list(dict.fromkeys(pane for pane, pid in named if typist.holds(pane, pid)))
     if not held:
         return entry, [], f"tmux pane {', '.join(dict.fromkeys(p for p, _ in named))} no longer holds the session"
     return entry, held, ""
@@ -3327,11 +3363,11 @@ def type_into(body: dict) -> tuple[int, dict]:
     if why := elsewhere_refusal(str(body["unit"])):
         return 409, {"error": why}
     try:
-        pane, why = pane_of(body["unit"])
+        entry, pane, why = pane_of(body["unit"])
         if not pane:
             return 409, {"error": why}
-        if failed := paste(pane, text):
-            return 502, {"error": failed, "pane": pane, "stuck": isinstance(failed, NotTaken)}
+        if failed := paste(entry, pane, text):
+            return 502, {"error": failed, "pane": pane, "stuck": stuck(failed)}
     except (OSError, subprocess.TimeoutExpired) as e:  # no tmux on PATH, or a server that does not answer
         return 502, {"error": f"tmux: {e}"}
     return 200, {"ok": True, "pane": pane}
@@ -3343,17 +3379,17 @@ def enter_into(body: dict) -> tuple[int, dict]:
     if why := elsewhere_refusal(str(body["unit"])):
         return 409, {"error": why}
     try:
-        pane, why = pane_of(body["unit"])
+        entry, pane, why = pane_of(body["unit"])
         if not pane:
             return 409, {"error": why}
-        with typing:
-            box = prompt_box(screen(pane))
-            if not box or box == ["❯"]:
+        typist = terminal(entry)
+        with typing, typist.typing:
+            if not (held := typist.held(pane)):
                 return 409, {"error": f"the session's input box in tmux pane {pane} holds nothing to send", "pane": pane}
-            if not idle_in(pane):
+            if not typist.idle_in(pane):
                 return 409, {"error": "the session is no longer idle; look at its pane", "pane": pane, "stuck": True}
-            if failed := entered(pane, box[0], 1):
-                return 502, {"error": failed, "pane": pane, "stuck": isinstance(failed, NotTaken)}
+            if failed := typist.entered(pane, held, 1):
+                return 502, {"error": failed, "pane": pane, "stuck": stuck(failed)}
     except (OSError, subprocess.TimeoutExpired) as e:
         return 502, {"error": f"tmux: {e}"}
     return 200, {"ok": True, "pane": pane}
@@ -3484,11 +3520,12 @@ def reload_into(session: str, entry: dict, version: str) -> str:
     pane, _ = pane_in(entry)
     if not pane:
         return ""
-    with typing:
-        if (registry().get(session) or {}).get("status") not in ("idle", "shell") or not prompt_empty(screen(pane)):
+    typist = terminal(entry)
+    with typing, typist.typing:
+        if (registry().get(session) or {}).get("status") not in ("idle", "shell") or not typist.empty(pane):
             return ""
         recorded, before = loaded_mx(entry["account"], session), RELOADED.get(session)
-        if failed := paste(pane, RELOAD):
+        if failed := typist.paste(pane, RELOAD):
             return f"reloading mx in {entry.get('name') or session[:8]}: {failed}"
         RELOADED[session] = version  # under `typing`, which a restart takes first: no reload typed goes unrecorded
         write_json(reloads_file(), RELOADED)
@@ -3537,32 +3574,26 @@ def reload_round() -> None:
 
 CLEAR_WAIT = Args.clear_wait
 KEEPALIVE = Args.keepalive
-def pickup_line(handoff: str, runs: list[dict] = ()) -> str:
+def pickup_line(handoff: str, runs: list[dict] = (), quoted: Callable[[str], str] = str) -> str:
     """What starts the new session's first turn: the line the handoff skill gives the user to type, naming the handoff,
     since the mx plugin's SessionStart hook finds none outside the agent repo of the session's working directory.
     Then each run the session before left going (`left_running`): a command or an agent whose end Claude Code notifies
-    the new session of, and a job, whose own message of its end is typed into the same pane."""
+    the new session of, and a job, whose own message of its end reaches the same session. `quoted` words a command so that it pastes as text."""
     line = (f"Continue from {handoff}: first run `{handoff_hooks({}).PICKUP} {handoff}`, which prints the handoff in full, "
             "retires it and links the session pages.")
     noticed, jobs = [], []
     for r in runs:
         if r["kind"] == "shell":
-            noticed.append(f"the background shell `{unpasted(r['command'])}` ({r['what']}), tool use {r['id']}")
+            noticed.append(f"the background shell `{quoted(r['command'])}` ({r['what']}), tool use {r['id']}")
         elif r["kind"] == "agent":
             noticed.append(f"the background agent {r['what']}, agent id {r['id']}")
         else:
-            jobs.append(f"`{r['id']}` (`{unpasted(r['command'])}`)")
+            jobs.append(f"`{r['id']}` (`{quoted(r['command'])}`)")
     if noticed:
         line += f" The session before you left these running, and the notice of each one's end comes to you: {'; '.join(noticed)}."
     if jobs:
         line += f" It also left these jobs running, and a message from each tells you its end: {', '.join(jobs)}."
     return line
-
-
-def unpasted(command: str) -> str:
-    """The command with each path Claude Code would take for an image to attach (IMAGE_PATH) in quotes, the same to a
-    shell, so the pickup line pastes as text."""
-    return IMAGE_PATH.sub(r"'\1'", command)
 
 
 def left_running(entry: dict, memo: dict) -> list[dict]:
@@ -3767,11 +3798,11 @@ def hand_off_in(key: str, shown: dict, typed: list[str]) -> tuple[int, dict]:
     if state["offer"] not in taken or any(state.get(k) != shown.get(k) for k in ("path", "at", "behind")):
         return 409, {"error": f"the session's handoff has changed since the box offered to {offered}; read what it offers now"}
     if offered != "hand-off":
-        if failed := typed_step(pane, REQUESTS[offered].format(path=state.get("path")), f"the {offered} request into {pane}", typed):
+        if failed := typed_step(entry, pane, REQUESTS[offered].format(path=state.get("path")), f"the {offered} request into {pane}", typed):
             return 502, {"error": failed}
         return 200, {"asked": offered, "pane": pane}
     runs = left_running(entry, {})  # read before the /clear: the registry entry that names them goes with it
-    if failed := typed_step(pane, "/clear", f"/clear into {pane}", typed):
+    if failed := typed_step(entry, pane, "/clear", f"/clear into {pane}", typed):
         return 502, {"error": failed}
     new, why = cleared(entry)
     if not new:
@@ -3781,15 +3812,15 @@ def hand_off_in(key: str, shown: dict, typed: list[str]) -> tuple[int, dict]:
     pane, why = pane_in(new)
     if not pane:
         return 409, {"error": f"/clear typed, and session {session[:8]} started, but {why}; nothing more typed", "unit": session}
-    if failed := typed_step(pane, pickup_line(state["path"], runs), f"the pickup line into {pane}, for session {session}", typed):
+    if failed := typed_step(new, pane, pickup_line(state["path"], runs, terminal(new).quoted), f"the pickup line into {pane}, for session {session}", typed):
         return 502, {"error": failed, "unit": session}
     return 200, {"unit": session, "view": "/u/" + key_path(session), "pane": pane, "handoff": state["path"]}
 
 
-def typed_step(pane: str, text: str, step: str, typed: list[str]) -> str:
+def typed_step(entry: dict, pane: str, text: str, step: str, typed: list[str]) -> str:
     """paste(), adding `step` to `typed` where the text reached the pane, taken or not."""
-    failed = paste(pane, text)
-    if not failed or isinstance(failed, NotTaken):
+    failed = paste(entry, pane, text)
+    if not failed or stuck(failed):
         typed.append(step if not failed else f"{step} (not taken)")
     return failed
 
@@ -4197,7 +4228,7 @@ def launch(session: str, cwd: Path, account: str, args: list[str], prompt: str, 
         typed_in, why = pane_in(entry)
         if not typed_in:
             return 409, {**answer, "error": f"the session started, but {why}; its first prompt was not typed"}
-        if failed := paste(typed_in, prompt):
+        if failed := paste(entry, typed_in, prompt):
             return 502, {**answer, "error": failed}
         return 200, answer
     except (OSError, subprocess.TimeoutExpired) as e:  # no tmux on PATH, or a server that does not answer
@@ -5042,7 +5073,7 @@ diffview = load_diffview()
 
 
 READERS: dict[Path, object] = {}
-"""The mx plugin's modules the hub uses, the session page's reader and the handoff hooks, by the path each was loaded
+"""The mx plugin's modules the hub uses, the session page's reader, the handoff hooks and the adapters, by the path each was loaded
 from, or None where that one could not be used."""
 loading = threading.Lock()
 READS = ("read_session", "in_order", "open_questions", "Chat", "RecordError", "inline", "strip_tags")
@@ -5057,35 +5088,35 @@ def page_reader(memo: dict):
     """The session page's own reader, from the newest mx plugin, so that the rail counts a question open as the page
     shows it. Looked for once per read of the hub, so a plugin update reaches the rail without a restart; None
     where no plugin has one the hub can use."""
-    return plugin_module(memo, "session-page/session_page.py", READS, "the rail marks no session as needing you")
+    return plugin_module(memo, "skills/session-page/session_page.py", READS, "the rail marks no session as needing you")
 
 
 def handoff_hooks(memo: dict):
     """The mx plugin's handoff hooks (`checkpoint.py`), from the newest plugin, looked for as the reader is: the code
     that finds the handoff a /clear picks up."""
-    return plugin_module(memo, "handoff/checkpoint.py", HOOK_USES, "no unit offers to hand off")
+    return plugin_module(memo, "skills/handoff/checkpoint.py", HOOK_USES, "no unit offers to hand off")
 
 
-def plugin_module(memo: dict, script: str, uses: tuple[str, ...], without: str):
+def plugin_module(memo: dict, file: str, uses: tuple[str, ...], without: str):
     def newest():
-        path = mx_script(script)
+        path = mx_file(file)
         with loading:  # two reads of the hub at once load it once
             if path and path not in READERS:
                 READERS[path] = load_plugin_module(path, uses, without)
         return READERS.get(path)
 
-    return once(memo, script, newest)
+    return once(memo, file, newest)
 
 
 def load_plugin_module(path: Path, uses: tuple[str, ...], without: str):
     """The plugin script's module, loaded as it runs as a script: with its own directory first on the import path, where
-    it imports the modules beside it from (`steps`, since mx 1.0.97), and with none of those, nor the tracker's, as an
-    older plugin's loaded them before."""
+    it imports the modules beside it from (`steps`, since mx 1.0.97), and with none of those, those in directories under
+    its own included, nor the tracker's, as an older plugin's loaded them before."""
     spec = importlib.util.spec_from_file_location(path.stem, path)
     module = importlib.util.module_from_spec(spec)
     sys.dont_write_bytecode = True  # its cache would land in the plugin's directory
     for beside in (path.parent, path.parent.parent / "tracker"):
-        for name in (p.stem for p in beside.glob("*.py")):
+        for name in (p.stem for p in beside.rglob("*.py")):
             sys.modules.pop(name, None)
     sys.path.insert(0, str(path.parent))
     try:
@@ -6686,11 +6717,11 @@ TOLD_PAGES = Pages()
 
 
 # --------------------------------------------------------------------------
-# new code: the hub runs again, in its own process, once its code, claude-pane's or diffview's changes on disk
+# new code: the hub runs again, in its own process, once its code or diffview's changes on disk
 # --------------------------------------------------------------------------
 
 SCRIPT = Path(__file__).resolve()
-CODE = (SCRIPT, HERE / "claude-pane", HERE / "diffview")
+CODE = (SCRIPT, HERE / "diffview")
 TAB = HERE / "container-hub.html"
 STREAMS = HERE / "container-hub-streams.js"
 PAGE_CODE = (TAB, STREAMS, HERE / "diffview.html")
@@ -6710,7 +6741,7 @@ answered = threading.Condition()
 
 def code_changed() -> bool:
     """The code on disk differs from what the hub runs, holds still for a moment, so a file being written is left until
-    it is whole, and compiles. A missing script or claude-pane does not compile; a missing diffview is a hub without it."""
+    it is whole, and compiles. A missing script does not compile; a missing diffview is a hub without it."""
     global REFUSED_CODE
     if (now := tuple(map(stamp, CODE))) in (LOADED, REFUSED_CODE):
         return False
