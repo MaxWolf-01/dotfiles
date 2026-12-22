@@ -40,8 +40,10 @@ Examples:
 
 import base64
 import fcntl
+import functools
 import hashlib
 import http.client
+import importlib
 import json
 import os
 import re
@@ -55,6 +57,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from types import ModuleType
 from typing import Annotated
 
 import tyro
@@ -71,7 +74,7 @@ class Args:
     summary: str = ""
     """One plain-English paragraph on what this change is about (shown at the top; inline markdown ok)."""
     auto_summary: bool = True
-    """Generate the summary with `change-summary` after the page opens; it fills in when ready. A summary that fails can be tried again with the ↻ beside its reason on the served page, under the PATH and Claude config dir this ran with, as long as the sources still give the diff the page shows. Ignored when --summary is given; with --no-auto-summary, a watched page offers to write one on request."""
+    """Generate the summary with `change-summary` after the page opens; it fills in when ready. A summary that fails can be tried again with the ↻ beside its reason on the served page, under the PATH and account this ran with, as long as the sources still give the diff the page shows. Ignored when --summary is given; with --no-auto-summary, a watched page offers to write one on request."""
     summary_model: str = ""
     """Model for the auto-summary, passed to `change-summary --model`; empty keeps its default."""
     title: str = ""
@@ -160,6 +163,7 @@ def build(args: Args, out: Path, summary: str, awaiting: bool = False) -> dict:
                 f["image"] = image
         s.pop("_sides", None)
 
+    session, resume = session_of_page()
     data = {
         "title": title,
         "generated": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -174,8 +178,8 @@ def build(args: Args, out: Path, summary: str, awaiting: bool = False) -> dict:
         "agentText": agent_text,
         "saved": saved,
         "key": str(out.resolve()),
-        "session": (session := origin_session()),
-        "resume": resume_command(session) if session else "",
+        "session": session,
+        "resume": resume,
         # what to run again when the watcher is gone: the page has no other way to know it
         "restart": shlex.join([Path(sys.argv[0]).name, *sys.argv[1:]]) if args.watch else "",
     }
@@ -188,53 +192,24 @@ def build(args: Args, out: Path, summary: str, awaiting: bool = False) -> dict:
     return data
 
 
-def origin_session() -> str:
-    """The Claude Code session the page was rendered for, empty outside one. A session that hands
-    work to a separate `claude` process names itself in MX_ORIGIN_SESSION, since that process
-    runs under an id of its own."""
-    return os.environ.get("MX_ORIGIN_SESSION") or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+def session_of_page() -> tuple[str, str]:
+    """The session the page was rendered for and the command that picks it up; empty outside a session, and the command
+    on a host without mx."""
+    if not (front_end := adapters()):
+        return os.environ.get("MX_ORIGIN_SESSION", ""), ""
+    session = front_end.base_harness.origin_session()
+    return session, front_end.resume_line(session) if session else ""
 
 
-def claude_configs() -> list[Path]:
-    """The config dirs a session's transcript is looked for in: the one CLAUDE_CONFIG_DIR names, else
-    every account's."""
-    if os.environ.get("CLAUDE_CONFIG_DIR"):
-        return [Path(os.environ["CLAUDE_CONFIG_DIR"])]
-    return [Path.home() / ".claude", *sorted(p for p in Path.home().glob(".claude-*") if p.is_dir())]
-
-
-def resume_command(session: str, written: list[Path] | None = None) -> str:
-    """The command that picks the session up in the directory it ran in, which its transcript
-    records; the newest transcript answers, since a session resumed elsewhere writes a second one.
-    Without a transcript on this machine, or with its directory gone, the resume alone. A session
-    of an account other than ~/.claude resumes under its own config dir, which the command names:
-    the container hub, a user service, runs under none of them. `written` is the session's
-    transcripts where the caller has found them already: the container hub finds every unit's in
-    one look, where this looks in every project directory for one session."""
-    home = Path.home() / ".claude"
-    if written is None:
-        written = [t for c in claude_configs() for t in (c / "projects").glob(f"*/{session}.jsonl")]
-    written = sorted(written, key=lambda p: p.stat().st_mtime)
-    account = f"CLAUDE_CONFIG_DIR={shlex.quote(str(written[-1].parents[2]))} " if written and written[-1].parents[2] != home else ""
-    cwd = transcript_cwd(written[-1]) if written else ""
-    if cwd and Path(cwd).is_dir():
-        return f"cd {shlex.quote(cwd)} && {account}claude --resume {session}"
-    return f"{account}claude --resume {session}"
-
-
-def transcript_cwd(transcript: Path) -> str:
-    """The directory a transcript records its session running in, "" where it records none."""
-    with transcript.open(errors="replace") as lines:
-        for line in lines:
-            if '"cwd"' not in line:
-                continue
-            try:
-                cwd = json.loads(line).get("cwd") or ""
-            except json.JSONDecodeError:
-                continue
-            if cwd:
-                return cwd
-    return ""
+@functools.cache
+def adapters() -> ModuleType | None:
+    """mx's interface to the base harnesses (`mx-adapters`), None on a host without mx."""
+    found = subprocess.run([Path(__file__).resolve().parent / "mx-adapters"], capture_output=True, text=True, check=False)
+    if found.returncode != 0:
+        return None
+    sys.dont_write_bytecode = True  # its cache would land in mx's directory
+    sys.path.insert(0, found.stdout.strip())
+    return importlib.import_module("front_end")
 
 
 TEMPLATE = Path(__file__).resolve().parent / "diffview.html"
@@ -1547,13 +1522,14 @@ def summary_body(sources: list[dict]) -> str:
     return "\n\n".join(f"### {s['label']} ({s['detail']})\n{s['_patch'][:budget]}" for s in sources)
 
 
-SUMMARY_ENV = ("PATH", "CLAUDE_CONFIG_DIR", "CHANGE_SUMMARY_MODEL", "CHANGE_SUMMARY_EFFORT")
+SUMMARY_ENV = ("PATH", "CHANGE_SUMMARY_MODEL", "CHANGE_SUMMARY_EFFORT")
 
 
 def summary_run(model: str) -> dict:
     """What a failed summary is tried again with by the container hub, whose own environment finds neither
-    change-summary nor the Claude account the render used: the model, and the variables that pick those."""
-    return {"model": model, "env": {k: os.environ[k] for k in SUMMARY_ENV if k in os.environ}}
+    change-summary nor the account the render used: the model, and the variables that pick those."""
+    accounts = (front_end := adapters()) and front_end.home_variables() or ()
+    return {"model": model, "env": {k: os.environ[k] for k in (*SUMMARY_ENV, *accounts) if k in os.environ}}
 
 
 def generate_summary(body: str, model: str, env: dict | None = None) -> tuple[str, str]:
