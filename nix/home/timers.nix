@@ -15,10 +15,11 @@ let
 
   # uv runs lifelog for the collectors' last runs jarvis-sync ships, and the
   # `clawd quota` report it ships; jq because bin/run-log builds its line with it;
-  # sops and gnugrep for with-secrets, which that report reads its org keys through;
+  # antigravity-cli for agy's plan in that report;
+  # sops and gnugrep for with-secrets, which it reads its org keys through;
   # util-linux for the flock it copies the lifelog folder under, google-health-collect's lock.
   syncPath = lib.makeBinPath (with pkgs; [
-    bash coreutils rsync openssh uv jq curl sops gnugrep util-linux
+    bash coreutils rsync openssh uv jq curl sops gnugrep util-linux antigravity-cli
   ]);
 
   mirrorPath = lib.makeBinPath (with pkgs; [
