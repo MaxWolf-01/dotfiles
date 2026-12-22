@@ -85,7 +85,8 @@ host; its header says what each column is for. `bin/overdue-conf` defines and
 validates that syntax, and every reader goes through it — the watchdog and the
 three dashboard collectors — so a line cannot mean two things. Restic repos are
 not in that file: each carries its own bound as `max_age_days` in
-`secrets/backup/restic/<repo>/_common`.
+`secrets/backup/restic/<repo>/_common`. Their prunes are, as `<unit>-prune`: max
+runs `restic-prune` by hand, and the bound is what asks for the next one.
 
 ```bash
 overdue-check --dry-run          # the full check, printed, sends nothing
@@ -108,7 +109,9 @@ and printed on stdout only. That silence is bounded: a repository the probe
 cannot open is dated from the job run log of whichever host makes that backup, and
 an outage outlasting the repo's `max_age_days` alerts with the unreachability
 named. A repository nothing can date (no job run log on the host that backs it up)
-is reported, not skipped. The mechanics are in the comments at the top of
+is reported, not skipped. An rsync.net repository the other host backs up into
+cannot be opened from here, so it is dated by when its snapshot directory last
+changed, which a prune does too. The mechanics are in the comments at the top of
 `bin/overdue-check`.
 
 ## Dashboards

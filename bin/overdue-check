@@ -34,7 +34,9 @@
 # Units on another host are read over ssh. A target that is merely away (a host
 # that is off, a repository whose server is down) is expected unavailability,
 # not an alert: it is skipped and reported on stdout. A dead pc still surfaces
-# here, through the rsync.net repos it stops writing to.
+# here, through the rsync.net repos it stops writing to. Only the host that
+# writes one of those holds a key that opens it, so the other host dates it by
+# the time of its snapshots directory (`rsyncnet-keys snapshots`).
 #
 # An away streak is bounded, because it would otherwise be indistinguishable
 # from health: a repository can only be dated from inside itself, and most of
@@ -125,6 +127,7 @@ bin_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 run_log_bin="$bin_dir/run-log"
 unreachable_reason="$bin_dir/restic-unreachable-reason"
 config_name_bin="$bin_dir/restic-config-name"
+rsyncnet_keys_bin="$bin_dir/rsyncnet-keys"
 alert_send_bin="$bin_dir/alert-send"
 
 # Read before any repo is probed, so a config nobody can parse costs a message
@@ -223,6 +226,11 @@ last_failure() {
               else "" end' 2>/dev/null
 }
 
+# Which host makes this backup, or nothing where no timer runs it.
+backup_host() {
+    awk -F'\t' -v unit="$1" '$1 == unit { print $2 }' <<<"$backup_hosts"
+}
+
 # How long has a repository nobody could reach been away? Its own snapshots are
 # the only thing that can date it, so the fallback is the run log of the host
 # that makes the backup: while that host keeps recording successes the outage is
@@ -231,11 +239,8 @@ last_failure() {
 #
 # Prints the line to report. Exit 0 to leave it alone, 1 to alert about it.
 away_verdict() {
-    local name="$1" reason="$2" limit="$3" host="" last age unit on_host
-
-    while IFS=$'\t' read -r unit on_host; do
-        [ "$unit" = "$name" ] && { host="$on_host"; break; }
-    done <<<"$backup_hosts"
+    local name="$1" reason="$2" limit="$3" host last age
+    host=$(backup_host "$name")
     # A repository no timer runs has no other host to ask, and whatever this one
     # recorded is the whole story — usually nothing, which reads as overdue.
     [ -n "$host" ] || host="$this_host"
@@ -306,7 +311,10 @@ if { [ ${#restic_configs[@]} -gt 0 ] || [ ${#dated_files[@]} -gt 0 ]; } && [ ! -
 fi
 
 probe_err=$(mktemp)
-trap 'rm -f "$probe_err"' EXIT
+listing_err=$(mktemp)
+trap 'rm -f "$probe_err" "$listing_err"' EXIT
+listing=""
+listed=false
 
 for config in "${restic_configs[@]}"; do
     [ -f "$config" ] || continue
@@ -315,11 +323,12 @@ for config in "${restic_configs[@]}"; do
     # Source in a subshell and print the fields, so one config's values can't
     # leak into the next. Unit separator, not tab: tab is IFS whitespace, so
     # consecutive tabs around an empty field would collapse and shift the rest.
-    IFS=$'\x1f' read -r repo repo_local password_command max_age < <(
+    IFS=$'\x1f' read -r repo repo_local rclone_program password_command max_age < <(
         source "$config" 2>/dev/null
-        printf '%s\x1f%s\x1f%s\x1f%s\n' \
+        printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\n' \
             "${repo_path:-}" \
             "${repo_path_local:-}" \
+            "${rclone_program:-}" \
             "${password_command:-}" \
             "${max_age_days:-$DEFAULT_MAX_AGE_DAYS}"
     )
@@ -344,15 +353,26 @@ for config in "${restic_configs[@]}"; do
         continue
     fi
 
-    # --no-lock: listing snapshots only reads, and a lock an interrupted run
-    # left behind must not be read as a repository nobody can open.
-    latest=$(restic --repo "$repo" --password-command "$password_command" \
-        snapshots --no-lock --json 2>"$probe_err" | jq -r 'max_by(.time).time // empty')
+    pusher=$(backup_host "$name")
+    if [[ "$repo" == rclone:* ]] && [ -n "$pusher" ] && [ "$pusher" != "$this_host" ]; then
+        if [ "$listed" = false ]; then
+            listing=$("$rsyncnet_keys_bin" snapshots 2>"$listing_err")
+            listed=true
+        fi
+        latest=$(awk -F'\t' -v repo="${repo#rclone:}" '$1 == repo { print $2 }' <<<"$listing")
+        cp "$listing_err" "$probe_err"
+    else
+        # --no-lock: listing snapshots only reads, and a lock an interrupted run
+        # left behind must not be read as a repository nobody can open.
+        latest=$(restic --repo "$repo" --password-command "$password_command" \
+            --option "rclone.program=${rclone_program:-rclone}" \
+            snapshots --no-lock --json 2>"$probe_err" | jq -r 'max_by(.time).time // empty')
+    fi
 
     if [ -z "$latest" ]; then
         # A target that is down is the skip the backup itself recorded; only a
         # repository that answers and still cannot be read needs a person.
-        if reason=$("$unreachable_reason" --repo "$repo" "$probe_err"); then
+        if reason=$("$unreachable_reason" --repo "$repo" --rclone-program "$rclone_program" "$probe_err"); then
             if verdict=$(away_verdict "$name" "$reason" "$max_age"); then
                 unreachable="${unreachable}  ${name}: $verdict"$'\n'
                 unreachable_count=$((unreachable_count + 1))
