@@ -57,7 +57,8 @@ MX = Path(on_path).resolve().parents[1] if on_path else max(
 """The mx plugin whose modules the hub loads: the one whose commands are on PATH, else the newest installed, if any."""
 READER = MX and MX / "skills/session-page/session_page.py"
 """The session page's reader, which the hub loads from it."""
-
+TYPES = bool(MX and (MX / "adapters/session-message").exists())
+"""Whether that mx has what types into a session's terminal."""
 
 
 class Clock:

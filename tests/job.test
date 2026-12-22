@@ -44,14 +44,14 @@ trap cleanup EXIT
 . "$(dirname "${BASH_SOURCE[0]}")/check.sh"
 . "$(dirname "${BASH_SOURCE[0]}")/fake-notifications.sh"
 
-needs tmux jq session-message
+needs tmux jq
 # A --tty job notifies through the repo's own notify, on a stand-in for the desktop's notification service. Only
 # notify joins PATH: the rest of bin/ would change what the other cases run, nosleep for one.
 mkdir -p "$scratch/bin" "$scratch/run"
 ln -s "$(dirname "$job")/notify" "$scratch/bin/notify"
 export PATH="$scratch/bin:$PATH" XDG_RUNTIME_DIR="$scratch/run"
 # The session and the agent a job records are its caller's; this test names them where it needs them.
-unset CLAUDE_CODE_SESSION_ID CLAUDE_PID CLAUDE_CONFIG_DIR
+unset CLAUDE_CODE_SESSION_ID CLAUDE_PID CLAUDE_CONFIG_DIR ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_SOURCE_METADATA
 fake_notifications_start "$scratch"
 
 # --- the exit code is the outcome
@@ -251,10 +251,14 @@ exit_in() { sed -n 's/.*exit=\([0-9]*\).*/\1/p' "$JOB_STATE_DIR/$1/status"; }
 asks_line() { # <job>
     echo "job $1 waits for input in its pane, which \`tmux attach -t job-$1\` reaches: \`job wait $1\` waits for its end, \`job log $1\` reads its output, \`job stop $1\` ends it"
 }
+took() { echo $(( ${EPOCHREALTIME/./} - ${1/./} )); }
+began=$EPOCHREALTIME
+"$job" call jt-plain -- true
+plain=$(took "$began")
 began=$EPOCHREALTIME
 asked=$("$job" call jt-asks --within 20 -- bash -c 'echo before; read -r -p "answer: " a < /dev/tty; echo "answered $a"; exit 6')
 check "a call whose command reads from the terminal exits 0" 0 $?
-check "long before its window ends" yes "$( (( ${EPOCHREALTIME/./} - ${began/./} < 8000000 )) && echo yes)"
+check "within two seconds more than a call that asks nothing" yes "$( (( $(took "$began") < plain + 2000000 )) && echo yes)"
 check "with its output so far, its prompt included, and a line of its own saying it waits for input in its pane" \
     "before
 answer: 
@@ -299,8 +303,8 @@ if [[ $(ssh -o BatchMode=yes -o UserKnownHostsFile=/dev/null -o StrictHostKeyChe
         localhost true 2>&1) == *"Permanently added"* ]]; then
     began=$EPOCHREALTIME
     asked=$("$job" call jt-asks-ssh --within 20 -- ssh -o UserKnownHostsFile="$kh" -o GlobalKnownHostsFile=/dev/null localhost true)
-    check "ssh to a host it does not know asks, long before the window ends" "yes|$(asks_line jt-asks-ssh)" \
-        "$( (( ${EPOCHREALTIME/./} - ${began/./} < 8000000 )) && echo yes)|$asked"
+    check "ssh to a host it does not know asks, as soon" "yes|$(asks_line jt-asks-ssh)" \
+        "$( (( $(took "$began") < plain + 2000000 )) && echo yes)|$asked"
     await jt-asks-ssh "continue connecting"
     tmux send-keys -t "=job-jt-asks-ssh:" -l no
     tmux send-keys -t "=job-jt-asks-ssh:" Enter
@@ -554,7 +558,89 @@ pkill -f 'sleep 6137'
 wait "$whole"
 check "a call with no window returns its command's output and exit after 30 s" "2|whole" "$?|$(cat "$scratch/whole")"
 
-# --- a job started by an agent messages it, in the agent's pane
+# --- log says how much of the log it shows, and where the rest is
+
+"$job" run jt-long -- seq 30 >/dev/null
+"$job" wait jt-long --interval 1 >/dev/null
+check "a log longer than shown says so, and how to read all of it" \
+    "-- log, last 20 of 30 lines; all of it: job log jt-long all, or the file $JOB_STATE_DIR/jt-long/log" \
+    "$("$job" log jt-long | grep '^-- log')"
+check "and all prints every line" 30 "$("$job" log jt-long all | grep -cx '[0-9]*')"
+"$job" run jt-long -- true >/dev/null
+check "log --prev says so of the previous run, and how to read all of it" \
+    "-- log, last 20 of 30 lines; all of it: job log jt-long all --prev, or the file $JOB_STATE_DIR/jt-long/prev/log" \
+    "$("$job" log jt-long --prev | grep '^-- log')"
+check "and all prints every line of it" 30 "$("$job" log jt-long all --prev | grep -cx '[0-9]*')"
+"$job" run jt-unended -- printf 'a\nb' >/dev/null
+"$job" wait jt-unended --interval 1 >/dev/null
+check "all counts a last line left without a newline" "-- log, all 2 lines
+a
+b" "$("$job" log jt-unended all | sed -n '/^-- log/,$p')"
+check "a log shown whole says that" "-- log, all 30 lines" "$("$job" log jt-long 40 --prev | grep '^-- log')"
+
+# --- usage errors are refused rather than guessed at
+
+"$job" run "bad/name" -- true 2>/dev/null
+check "a name that is not a directory name is refused" 64 $?
+"$job" run jt-nocmd 2>/dev/null
+check "a run without a command is refused" 64 $?
+"$job" call jt-nocmd 2>/dev/null
+check "a call without a command is refused" 64 $?
+"$job" call jt-nocmd --within soon -- true 2>/dev/null
+check "a call with a window that is not whole seconds is refused" 64 $?
+"$job" wait jt-nothing --interval 1 2>/dev/null
+check "a wait on an unknown job is refused" 64 $?
+
+# --- a job started by an agent messages it
+
+received=$scratch/received
+# The runner exits once its last message is sent or kept.
+told() { # <job>
+    timeout 30 tail --pid="$(sed -n 's/^pid=//p' "$JOB_STATE_DIR/$1/meta")" -f /dev/null
+}
+# What an agent heard since the last look, the seconds a job took left out: a
+# second can turn while the shortest of them runs.
+heard() { # [file]
+    sed -E 's/ after [0-9]+ s: / after … s: /' "${1:-$received}" 2>/dev/null; : > "${1:-$received}"
+}
+kept_in() { "$job" log "$@" | sed -n '/^-- messages/,$p' | sed -E 's/^[0-9T:+-]*  //; s/ after [0-9]+ s: / after … s: /'; }
+
+unknown_in() { "$job" log "$1" | sed -n 's/^-- whether an agent started this job is unknown, so none was messaged: //p'; }
+
+# A job hands the agent's address on as it got it, in the environment the job was started from.
+mkdir -p "$scratch/stand-in"
+cat > "$scratch/stand-in/session-message" <<'END'
+#!/usr/bin/env bash
+case $1 in
+    address) [ -z "$FAILS" ] || { echo "$FAILS" >&2; exit 1; }
+             [ -z "$SLOW" ] || { echo $$ > "$HEARD.pid"; exec sleep "$SLOW"; }
+             printf '%s\n' s-any '{"base": "any", "to": "it'"'"'s \"here\""}' ;;
+    send) shift; printf '%s|' "$WAY_IN" "$@" >> "$HEARD" ;;
+esac
+END
+chmod +x "$scratch/stand-in/session-message"
+stood_in() { PATH=$scratch/stand-in:$PATH HEARD=$scratch/heard "$@"; }
+WAY_IN=token JOB_MESSAGE_WAIT=7 stood_in "$job" run jt-any -- true >/dev/null
+told jt-any
+check "a job tells the agent that started it, on any base harness, by the address that one gave" \
+    'session=s-any|token|Job jt-any ended with exit 0 after … s: `true`. `job log jt-any` shows its output.|--to|{"base": "any", "to": "it'"'"'s \"here\""}|--deadline|7|' \
+    "$(grep '^session=' "$JOB_STATE_DIR/jt-any/meta")|$(heard "$scratch/heard")"
+FAILS="no adapter answers" stood_in "$job" run jt-failing -- true >/dev/null
+told jt-failing
+check "a job that cannot tell whether an agent started it says so in its log, and why" \
+    "|session-message address: no adapter answers" "$(heard "$scratch/heard")|$(unknown_in jt-failing)"
+SLOW=60 stood_in "$job" run jt-unanswered -- true >/dev/null
+told jt-unanswered
+check "and runs all the same where the answer does not come" "0|session-message address gave no answer in 5 s" \
+    "$(exit_in jt-unanswered)|$(unknown_in jt-unanswered)"
+kill "$(cat "$scratch/heard.pid")"  # the answer still to come
+
+# --- into the pane of a Claude Code session
+
+if ! command -v session-message >/dev/null; then
+    skipped "a job's messages in its agent's pane" "session-message is not on PATH"
+    finish
+fi
 
 # A stand-in for the agent: an interactive Claude Code session's input box in a
 # tmux pane, and its entry in the session registry under a home of the test's.
@@ -563,23 +649,11 @@ export UV_CACHE_DIR=${UV_CACHE_DIR:-$HOME/.cache/uv} UV_PYTHON_INSTALL_DIR
 UV_PYTHON_INSTALL_DIR=$(uv python dir)
 fake="$(dirname "${BASH_SOURCE[0]}")/fake-claude.sh"
 home=$scratch/home
-received=$scratch/received
 tmux new-session -d -s job-jt-pane-agent -x 160 -y 20 "$fake $received"
 apane=$(tmux display-message -p -t =job-jt-pane-agent: '#{pane_id}')
 apid=$(tmux display-message -p -t =job-jt-pane-agent: '#{pane_pid}')
 "$fake" registry "$home" "$apane" s-1 idle
 as_agent() { HOME=$home CLAUDE_PID=$apid TMUX_PANE=$apane CLAUDE_CODE_SESSION_ID=s-1 "$@"; }
-# The runner exits once its last message is typed or kept.
-told() { # <job>
-    timeout 30 tail --pid="$(sed -n 's/^pid=//p' "$JOB_STATE_DIR/$1/meta")" -f /dev/null
-}
-# What a pane heard since the last look, the seconds a job took left out: a
-# second can turn while the shortest of them runs.
-heard() { # [file]
-    sed -E 's/ after [0-9]+ s: / after … s: /' "${1:-$received}" 2>/dev/null; : > "${1:-$received}"
-}
-kept_in() { "$job" log "$@" | sed -n '/^-- messages/,$p' | sed -E 's/^[0-9T:+-]*  //; s/ after [0-9]+ s: / after … s: /'; }
-
 # The command as a message names it is one line, a backtick in it a quote, a
 # secret-shaped token in it redacted, and cut at 60 characters.
 as_agent "$job" run jt-told -- bash -c 'echo TOKEN=ab12cd34ef56ab12cd34ef56ab12cd34ef `true`
@@ -590,12 +664,15 @@ check "a job that ends tells the agent that started it: its name, command and ex
     "$(heard)"
 check "and its session closes once the message is typed" closed "$(session_gone jt-told)"
 
-JOB_REMIND_AT="1 5 30" as_agent "$job" run jt-reminded -- sleep 9 >/dev/null
+# It ends once both reminders have arrived.
+printf '#!/bin/sh\nfor _ in $(seq 200); do [ "$(wc -l < "$1")" -ge 2 ] && exit; sleep 0.1; done\n' > "$scratch/until-two"
+chmod +x "$scratch/until-two"
+JOB_REMIND_AT="1 4 30" as_agent "$job" run jt-reminded -- "$scratch/until-two" "$received" >/dev/null
 told jt-reminded
 check "a job still running at each mark reminds the agent, then tells it the end" \
-    'Job jt-reminded is still running, 1 s after it started: `sleep 9`. `job log jt-reminded` shows its output.
-Job jt-reminded is still running, 5 s after it started: `sleep 9`. `job log jt-reminded` shows its output.
-Job jt-reminded ended with exit 0 after … s: `sleep 9`. `job log jt-reminded` shows its output.' "$(heard)"
+    'Job jt-reminded is still running, 1 s after it started: `…`. `job log jt-reminded` shows its output.
+Job jt-reminded is still running, 4 s after it started: `…`. `job log jt-reminded` shows its output.
+Job jt-reminded ended with exit 0 after … s: `…`. `job log jt-reminded` shows its output.' "$(heard | sed 's/: `[^`]*`/: `…`/')"
 check "and the reminders of marks after its end go with it" "" "$(pgrep -f "__exec jt-reminded")"
 
 # Typed text reaches the agent as its user's own words, so a draft in the box,
@@ -675,8 +752,8 @@ check "a run that replaces it takes the kept messages to the previous run's" "|-
 without=$(tr : '\n' <<<"$PATH" | while read -r at; do [ -e "$at/session-message" ] || printf '%s:' "$at"; done)
 PATH=${without%:} as_agent "$job" run jt-untold -- true >/dev/null
 told jt-untold
-check "a job that cannot tell whether an agent started it keeps its message, saying so" \
-    "|not sent: no session-message on PATH, which mx has in its bin/" "$(heard)|$(kept_in jt-untold | sed -n 2p)"
+check "a job started where session-message is missing says so" \
+    "|no session-message on PATH, which mx has in its bin/" "$(heard)|$(unknown_in jt-untold)"
 
 as_agent "$job" call jt-call-told --within 10 -- true >/dev/null
 check "a call that ends in its window sends no message: it returned the output" "" "$(heard)"
@@ -697,38 +774,5 @@ asked=$(as_agent timeout 20 "$job" call jt-call-asks-spawned --no-window -- bash
 check "a call with no window whose command waits for input returns at once, and promises no message" \
     "$(asks_line jt-call-asks-spawned)" "$asked"
 "$job" rm jt-call-asks-spawned >/dev/null
-
-# --- log says how much of the log it shows, and where the rest is
-
-"$job" run jt-long -- seq 30 >/dev/null
-"$job" wait jt-long --interval 1 >/dev/null
-check "a log longer than shown says so, and how to read all of it" \
-    "-- log, last 20 of 30 lines; all of it: job log jt-long all, or the file $JOB_STATE_DIR/jt-long/log" \
-    "$("$job" log jt-long | grep '^-- log')"
-check "and all prints every line" 30 "$("$job" log jt-long all | grep -cx '[0-9]*')"
-"$job" run jt-long -- true >/dev/null
-check "log --prev says so of the previous run, and how to read all of it" \
-    "-- log, last 20 of 30 lines; all of it: job log jt-long all --prev, or the file $JOB_STATE_DIR/jt-long/prev/log" \
-    "$("$job" log jt-long --prev | grep '^-- log')"
-check "and all prints every line of it" 30 "$("$job" log jt-long all --prev | grep -cx '[0-9]*')"
-"$job" run jt-unended -- printf 'a\nb' >/dev/null
-"$job" wait jt-unended --interval 1 >/dev/null
-check "all counts a last line left without a newline" "-- log, all 2 lines
-a
-b" "$("$job" log jt-unended all | sed -n '/^-- log/,$p')"
-check "a log shown whole says that" "-- log, all 30 lines" "$("$job" log jt-long 40 --prev | grep '^-- log')"
-
-# --- usage errors are refused rather than guessed at
-
-"$job" run "bad/name" -- true 2>/dev/null
-check "a name that is not a directory name is refused" 64 $?
-"$job" run jt-nocmd 2>/dev/null
-check "a run without a command is refused" 64 $?
-"$job" call jt-nocmd 2>/dev/null
-check "a call without a command is refused" 64 $?
-"$job" call jt-nocmd --within soon -- true 2>/dev/null
-check "a call with a window that is not whole seconds is refused" 64 $?
-"$job" wait jt-nothing --interval 1 2>/dev/null
-check "a wait on an unknown job is refused" 64 $?
 
 finish
