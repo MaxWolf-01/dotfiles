@@ -84,7 +84,7 @@ let
         machine.wait_for_unit("multi-user.target")
 
     def locked_and_down():
-        for unit in ("data.mount", "docker.service", "jarvis.service", "jarvis-data.target"):
+        for unit in ("data.mount", "docker.service", "docker.socket", "jarvis.service", "jarvis-data.target", "jarvis.target"):
             machine.fail(f"systemctl is-active {unit}")
         machine.fail("test -e /dev/mapper/data")
         assert machine.succeed("ls -A /data /var/lib/docker /var/lib/jarvis /opt/jarvis-data /var/log/journal 2>/dev/null | grep -v ':$' | grep . || true") == ""
@@ -103,24 +103,26 @@ let
 
     with subtest("--mount-only opens the volume for a restore and leaves Jarvis down"):
         machine.succeed(f"{unlock} --mount-only")
-        machine.succeed("mountpoint /data")
-        machine.fail("systemctl is-active docker.service")
-
-    with subtest("Jarvis runs on the volume"):
-        machine.succeed(unlock)
-        machine.wait_for_unit("docker.service")
+        for path in ("/data", "/var/lib/docker", "/var/lib/jarvis", "/opt/jarvis-data", "/var/log/journal"):
+            machine.succeed(f"mountpoint {path}")
+        for unit in ("docker.service", "docker.socket", "jarvis.service"):
+            machine.fail(f"systemctl is-active {unit}")
+        workspace = "/var/lib/docker/volumes/jarvis_jarvis-workspace/_data"
         machine.succeed(
-            "docker load < ${standIn}",
             f"echo SECRET={markers['env']} > /var/lib/jarvis/.env",
             f"echo {markers['auth']} > /var/lib/jarvis/auth.json",
-            f"install -d /opt/jarvis-data/documents && echo {markers['letter']} > /opt/jarvis-data/documents/letter",
-            "docker volume create jarvis_jarvis-workspace",
-            f"echo {markers['memory']} > /var/lib/docker/volumes/jarvis_jarvis-workspace/_data/memory",
+            f"echo {markers['letter']} > /opt/jarvis-data/documents/letter",
+            f"mkdir -p {workspace} && echo {markers['memory']} > {workspace}/memory",
             f"echo {markers['tmp']} > /tmp/scratch",
             f"systemd-cat echo {markers['journal']}",
-            "systemctl restart jarvis",
         )
+
+    with subtest("Jarvis runs on what was restored"):
+        machine.succeed(unlock)
+        machine.wait_for_unit("docker.service")
+        machine.succeed("docker load < ${standIn}", "systemctl restart jarvis")
         machine.wait_until_succeeds(up, timeout=60)
+        assert markers["memory"] in machine.succeed(up)
         machine.wait_until_succeeds(f"docker logs jarvis-jarvis-1 | grep {markers['env']}", timeout=60)
 
     with subtest("before the unlock, no private file can be read from the disk and Jarvis is down"):
@@ -129,7 +131,7 @@ let
         locked_and_down()
         # Asked for by hand, he still does not start.
         machine.fail("systemctl start jarvis.service")
-        machine.fail("docker ps")
+        machine.fail("docker ps", timeout=20)
         locked_and_down()
         machine.succeed("sync")
         assert on_disk("readable-control-7f3a", *markers.values()) == {"readable-control-7f3a"}, on_disk(*markers.values())

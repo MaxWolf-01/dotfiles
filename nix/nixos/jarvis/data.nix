@@ -1,7 +1,7 @@
 # Everything of Jarvis's that is private, on one volume mounted at /data, and
 # nothing of his running until it is there. Whatever mounts /data starts
-# jarvis-data.target after it: on the Hetzner server that is the unlock
-# (disk.nix).
+# jarvis.target after it: on the Hetzner server that is the unlock (disk.nix).
+# jarvis-data.target alone mounts his data and leaves him down.
 #
 # The services keep the paths they know, each bound to its directory on /data,
 # so what reads them from another machine (the backups, the hypervisor's
@@ -26,10 +26,18 @@ in
     options = [ "bind" "noauto" ];
   }) bound;
 
-  systemd.targets.jarvis-data.description = "Jarvis's data is mounted";
+  systemd.targets.jarvis-data = {
+    description = "Jarvis's data is mounted";
+    unitConfig.RequiresMountsFor = lib.attrNames bound;
+  };
+  systemd.targets.jarvis = {
+    description = "Jarvis is up";
+    requires = [ "jarvis-data.target" ];
+    after = [ "jarvis-data.target" ];
+  };
 
   # With its socket up on a locked server, `docker` would hang on it.
-  systemd.sockets.docker.wantedBy = lib.mkForce [ "jarvis-data.target" ];
+  systemd.sockets.docker = needsData // { wantedBy = lib.mkForce [ "jarvis.target" ]; };
 
   systemd.services = {
     jarvis-data-dirs = {
@@ -41,8 +49,8 @@ in
       script = lib.concatLines (lib.mapAttrsToList (_: dir: "${pkgs.coreutils}/bin/install -d -m ${dir.mode} ${dir.from}") bound);
     };
 
-    docker = needsData // { wantedBy = lib.mkForce [ "jarvis-data.target" ]; };
-    jarvis = needsData // { wantedBy = lib.mkForce [ "jarvis-data.target" ]; };
+    docker = needsData // { wantedBy = lib.mkForce [ "jarvis.target" ]; };
+    jarvis = needsData // { wantedBy = lib.mkForce [ "jarvis.target" ]; };
 
     # The journal stays in memory until its directory on /data is mounted.
     # systemd's own unit asks for the move at every boot, volume or no volume.

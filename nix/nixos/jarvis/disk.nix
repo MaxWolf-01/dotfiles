@@ -11,19 +11,19 @@ let
     name = "host-unlock-receive";
     runtimeInputs = with pkgs; [ cryptsetup coreutils systemd ];
     text = ''
-      # --mount-only leaves Jarvis down on the open volume, for a restore.
       # The key arrives on stdin and goes straight to cryptsetup.
       if [ -e /dev/mapper/data ]; then
         cat > /dev/null
       else
         cryptsetup open --key-file=- ${luks} data
       fi
-      systemctl start data.mount
+      systemctl start data.mount jarvis-data.target
+      # For a restore, before he runs on what it brings back.
       if [ "''${1:-}" = --mount-only ]; then
         echo "jarvis: /data unlocked, Jarvis left down"
         exit 0
       fi
-      systemctl start --no-block jarvis-data.target
+      systemctl start --no-block jarvis.target
       echo "jarvis: /data unlocked, Jarvis is starting"
     '';
   };
