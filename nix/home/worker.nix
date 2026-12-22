@@ -22,6 +22,7 @@ let
   toolchain = with pkgs; [
     ast-grep
     bubblewrap # what a test run is contained in
+    bun
     chromium
     curl
     fd
