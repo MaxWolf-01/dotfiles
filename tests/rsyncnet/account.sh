@@ -10,9 +10,8 @@
 #   $sshd_pid  what to kill to take the account away
 
 account_start() {  # <scratch directory under /tmp>
-    local work="$1" repo real_home real_ssh real_restic sshd rig port config
+    local work="$1" repo real_ssh real_restic sshd rig port config
     repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-    real_home=$(getent passwd "$(id -un)" | cut -d: -f6)
     sshd=$(command -v sshd || echo /usr/sbin/sshd)
     [ -x "$sshd" ] || skip "no sshd on this host"
     rig=$(nix build --no-link --print-out-paths --impure --expr "
@@ -29,7 +28,6 @@ account_start() {  # <scratch directory under /tmp>
     port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 
     ssh-keygen -q -t ed25519 -N "" -f "$work/hostkey"
-    # A NixOS login shell replaces the PATH sshd sets, unless told it has done so already.
     cat >"$work/sshd_config" <<EOF
 ListenAddress 127.0.0.1:$port
 HostKey $work/hostkey
@@ -39,7 +37,7 @@ PidFile none
 PasswordAuthentication yes
 KbdInteractiveAuthentication no
 PerSourcePenalties no
-SetEnv PATH=$PATH __NIXOS_SET_ENVIRONMENT_DONE=1
+SetEnv PATH=$PATH
 EOF
     cat >"$work/ssh_config" <<EOF
 Match originalhost rsyncnet,rsyncnet-*
@@ -66,9 +64,13 @@ EOF
     chmod +x "$work/stub/ssh" "$work/stub/restic"
     export PATH="$work/stub:$PATH"
 
-    # sshd starts a login in the home the passwd entry names, so the account is mounted there, for sshd alone.
+    # sshd starts a login in the home and the shell the passwd entry names, so sshd alone gets an /etc/passwd whose entry
+    # names the account and a shell every host has. NixOS answers for that file through nscd, which is out of its sight.
+    printf '%s:x:%s:%s::%s:/bin/sh\n' "$(id -un)" "$(id -u)" "$(id -g)" "$account" >"$work/passwd"
+    local -a no_nscd=()
+    [ ! -d /run/nscd ] || no_nscd=(--tmpfs /run/nscd)
     # Its first line on stderr says it listens.
-    exec {sshd_log}< <(exec bwrap --die-with-parent --dev-bind / / --bind "$account" "$real_home" \
+    exec {sshd_log}< <(exec bwrap --die-with-parent --dev-bind / / --ro-bind "$work/passwd" /etc/passwd "${no_nscd[@]}" \
         "$sshd" -D -e -f "$work/sshd_config" 2>&1)
     sshd_pid=$!
     local line
