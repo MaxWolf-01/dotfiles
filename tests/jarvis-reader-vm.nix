@@ -98,9 +98,9 @@ pkgs.testers.runNixOSTest {
     with subtest("a private address the server itself reaches is not"):
         server.succeed("curl -sf -m 10 http://${private}/open.txt")
         assert "north pier" not in read("http://${private}/")
+        assert "north pier" in read("http://${site}/"), "the reader is broken, not refused"
 
     with subtest("the browser runs in gVisor"):
-        print(server.succeed("docker stats --no-stream"))
         kernel = server.succeed("docker exec jarvis-defuddle-1 uname -r").strip()
         assert "gvisor" in kernel, kernel
   '';

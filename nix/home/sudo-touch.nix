@@ -8,9 +8,9 @@
 # nix/nixos/sudo-touch.nix). That agent is a second one, holding only the
 # YubiKeys' ed25519-sk keys, and only those two hosts get it; a login to jarvis
 # as root asks it too, from here, with nothing forwarded. The everyday agent,
-# with id_ed25519 in it, is forwarded nowhere. Every signature it makes waits for
-# a touch, so a host it is forwarded to can ask for one but never take one
-# silently, and while it waits a notification names the host that asked
+# with id_ed25519 in it, is forwarded nowhere. The YubiKeys' agent signs nothing
+# without a touch, so a host it is forwarded to can ask for one but never take
+# one silently, and while it waits a notification names the host that asked
 # (ssh-sk-askpass.sh).
 { config, pkgs, lib, ... }:
 let
@@ -21,8 +21,6 @@ let
     pc = "pc";
     xmg19 = "xmg xmg19";
   };
-  # The hosts whose login itself takes the touch, the same way.
-  touchLogin = { jarvis = "jarvis"; };
   # Made by `ssh-keygen -t ed25519-sk`, one per YubiKey; a handle is useless
   # without the key it was made on.
   handles = map (key: "${config.home.homeDirectory}/.ssh/id_ed25519_sk_${key}") [ "keychain" "backup" ];
@@ -45,7 +43,7 @@ let
   };
   hosts = pkgs.writeText "ssh-sk-hosts" (lib.concatLines (lib.mapAttrsToList
     (name: block: "${config.programs.ssh.settings.${block}.data.HostName} ${name}")
-    (forwarded // touchLogin)));
+    (forwarded // { jarvis = "jarvis"; })));
 
   # Loads the handles there are, then checks that the agent holds sk keys and
   # nothing else, emptying it if not: what it holds is what pc and xmg19 see.
@@ -109,11 +107,13 @@ in
     ForwardAgent = "$SSH_SK_FORWARD";
   }) forwarded
   # Any process of max's may ask for such a login, and a touch is what grants it.
-  // lib.mapAttrs' (_: block: lib.nameValuePair block {
-    IdentityAgent = "/run/user/%i/ssh-sk-agent";
-    IdentityFile = handles;
-    AddKeysToAgent = "no";
-  }) touchLogin;
+  // {
+    jarvis = {
+      IdentityAgent = "/run/user/%i/ssh-sk-agent";
+      IdentityFile = handles;
+      AddKeysToAgent = "no";
+    };
+  };
   programs.zsh.initContent = ''
     export SSH_SK_FORWARD="$XDG_RUNTIME_DIR/ssh-sk-agent"
   '';

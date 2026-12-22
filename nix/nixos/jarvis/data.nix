@@ -36,6 +36,10 @@ in
     after = [ "jarvis-data.target" ];
   };
 
+  # Their services start Docker, which a restore needs down.
+  systemd.timers.docker-prune.wantedBy = lib.mkForce [ "jarvis.target" ];
+  systemd.timers.docker-builder-prune.wantedBy = lib.mkForce [ "jarvis.target" ];
+
   # With its socket up on a locked server, `docker` would hang on it.
   systemd.sockets.docker = needsData // { wantedBy = lib.mkForce [ "jarvis.target" ]; };
 

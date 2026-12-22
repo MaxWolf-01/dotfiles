@@ -55,6 +55,8 @@ let
           data.content.passwordFile = lib.mkForce (toString (pkgs.writeText "key" key));
         };
         disko.tests.extraChecks = checks;
+        # The laptop's key, which the cutover makes.
+        jarvisSync.key = "ssh-ed25519 none";
         # The internet's interface, by the name QEMU's card gets here.
         networking.useDHCP = lib.mkForce false;
       }
@@ -105,7 +107,7 @@ let
         machine.succeed(f"{unlock} --mount-only")
         for path in ("/data", "/var/lib/docker", "/var/lib/jarvis", "/opt/jarvis-data", "/var/log/journal"):
             machine.succeed(f"mountpoint {path}")
-        for unit in ("docker.service", "docker.socket", "jarvis.service"):
+        for unit in ("docker.service", "docker.socket", "jarvis.service", "docker-prune.timer", "docker-builder-prune.timer", "jarvis-backup.timer"):
             machine.fail(f"systemctl is-active {unit}")
         workspace = "/var/lib/docker/volumes/jarvis_jarvis-workspace/_data"
         machine.succeed(
@@ -131,7 +133,8 @@ let
         locked_and_down()
         # Asked for by hand, he still does not start.
         machine.fail("systemctl start jarvis.service")
-        machine.fail("docker ps", timeout=20)
+        status, said = machine.execute("timeout 20 docker ps 2>&1")
+        assert status not in (0, 124), (status, said)
         locked_and_down()
         machine.succeed("sync")
         assert on_disk("readable-control-7f3a", *markers.values()) == {"readable-control-7f3a"}, on_disk(*markers.values())
@@ -144,6 +147,8 @@ let
         machine.wait_until_succeeds(up, timeout=120)
         assert markers["memory"] in machine.succeed(up)
         machine.wait_until_succeeds(f"journalctl -b -1 | grep {markers['journal']}", timeout=60)
+
+        machine.succeed("systemctl is-active jarvis-backup.timer docker-prune.timer docker-builder-prune.timer")
 
     with subtest("a second unlock changes nothing"):
         started = machine.succeed("docker inspect -f '{{.State.StartedAt}}' jarvis-jarvis-1")
