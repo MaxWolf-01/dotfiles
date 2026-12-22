@@ -49,11 +49,8 @@ let
 
       case "''${1:-} $#" in
         "create 2")
-          [ -r "$2" ] || die "cannot read $2"
           [ ! -e ${image} ] || die "${image} exists already; nothing was changed"
-          [ ! -e /dev/mapper/jarvis ] || die "a disk is open as /dev/mapper/jarvis; nothing was changed"
           key=$(cat; echo .) && key=''${key%.}
-          [ -n "$key" ] || die "no key on stdin; nothing was changed"
           umask 077
           mkdir -p ${dirOf image}
           new=${image}.new
@@ -102,10 +99,6 @@ let
     PrivateTmp = true;
     NoNewPrivileges = true;
     CapabilityBoundingSet = "";
-    ProtectKernelModules = true;
-    ProtectKernelLogs = true;
-    ProtectClock = true;
-    LockPersonality = true;
   };
 in
 {
@@ -139,14 +132,13 @@ in
     after = [ "jarvis-vm-net.service" ];
     serviceConfig = confined // {
       ExecStart = toString [
-        "${pkgs.qemu_kvm}/bin/qemu-system-x86_64 -name jarvis -no-user-config -nodefaults -display none"
+        "${pkgs.qemu_kvm}/bin/qemu-system-x86_64 -name jarvis -nodefaults -display none"
         "-machine q35,accel=kvm,dump-guest-core=off -cpu host -smp 2 -m 3G"
         "-sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"
         "-drive if=none,id=disk,file=/dev/mapper/jarvis,format=raw,cache=none,aio=native,discard=unmap"
         "-device virtio-scsi-pci -device scsi-hd,drive=disk,logical_block_size=512"
         "-netdev stream,id=net,server=off,addr.type=unix,addr.path=/run/jarvis-vm-net/socket,reconnect-ms=1000"
         "-device virtio-net-pci,netdev=net"
-        "-device virtio-rng-pci"
         "-chardev socket,id=console,path=/run/jarvis-vm/console,server=on,wait=off -serial chardev:console"
         "-qmp unix:/run/jarvis-vm/qmp,server=on,wait=off"
       ];
