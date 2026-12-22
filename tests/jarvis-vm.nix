@@ -1,16 +1,20 @@
-# Installs jarvis's real config (nix/nixos/jarvis/) onto a blank disk in a
-# throwaway VM, boots it, and checks what max relies on: before
-# `hosts unlock jarvis` nothing private can be read off the disk and Jarvis is
-# down, and after it he comes up by himself. Run it by hand when that config,
-# or the jarvis repo's nix/module.nix, changes, from the checkout to test:
+# Builds the disk image of Jarvis's machine from his real config
+# (nix/nixos/jarvis/), and runs it on a stand-in for pc that has pc's real VM
+# module (nix/nixos/pc/jarvis-vm.nix) and unlock. It checks what max relies on:
+# before `hosts unlock pc` Jarvis is down and nothing of his can be read, after it
+# he comes up by himself, a root shell in his VM reaches the internet and neither
+# pc nor the home network, and pc's other users get at neither his disk nor KVM.
+# Run it by hand when one of those configs, or the jarvis repo's nix/module.nix,
+# changes, from the checkout to test:
 #
 #   nix build --impure -L --no-link -f tests/jarvis-vm.nix --argstr jarvis <a checkout of the jarvis repo>
 #
-# It needs KVM (/dev/kvm writable) and takes about 3 minutes. It belongs to no
-# test tier: make's tiers run *.test files only. The build fails unless every
+# It needs KVM with nested virtualization, which a worker has on xmg19 and not on
+# pc, 6 GB of memory and 25 GB of disk, and takes about 8 minutes. It belongs to
+# no test tier: make's tiers run *.test files only. The build fails unless every
 # check passes; -L prints them.
 #
-# The VM gets both checkouts' committed and staged files and the nixpkgs this
+# The VMs get both checkouts' committed and staged files and the nixpkgs this
 # flake.lock pins. Jarvis's own container is a stand-in, since building his
 # image takes the network; the volumes, files and settings around it are the
 # ones docker-compose.yml gives him.
@@ -26,7 +30,7 @@ let
     name = "jarvis-stand-in";
     tag = "latest";
     copyToRoot = [ pkgs.busybox ];
-    # What it reads of his data goes to its output, so into Docker's log.
+    # What it reads of his data stays in its memory and goes to its output, so into Docker's log.
     config.Cmd = [ "/bin/sh" "-c" "cat /workspace/memory /workspace/documents/letter /etc/jarvis/auth.json; echo $SECRET; exec sleep infinity" ];
   };
   # The jarvis repo as its module sees it, the containers it cannot build or pull here left out.
@@ -38,12 +42,7 @@ let
     '';
     shortRev = "standin";
   };
-
-  key = "the-volumes-key";
-  # What `hosts unlock jarvis` runs on him, the key on its stdin.
-  receive = lib.escapeShellArgs (lib.concatMap (step: step.run)
-    (lib.findFirst (m: m.name == "jarvis") null flake.homeConfigurations.zephyrus.config.machines).unlock);
-  host = nixpkgs.lib.nixosSystem {
+  jarvisHost = nixpkgs.lib.nixosSystem {
     system = "x86_64-linux";
     specialArgs = { self = flake; inherit agents; };
     modules = [
@@ -51,30 +50,142 @@ let
       (import "${jarvisRepo}/nix/module.nix" jarvisSelf)
       ../nix/nixos/jarvis/configuration.nix
       {
-        # The installer's stand-in disk is 4 GB, and the store is the build host's.
-        disko.devices.disk.main.content.partitions = {
-          root.size = lib.mkForce "1500M";
-          swap.size = lib.mkForce "256M";
-          data.content.passwordFile = lib.mkForce (toString (pkgs.writeText "key" key));
-        };
-        disko.tests.extraChecks = checks;
-        # The laptop's key, which the cutover makes.
+        # The laptop's key, which the move makes.
         jarvisSync.key = "ssh-ed25519 none";
-        # The internet's interface, by the name QEMU's card gets here.
-        networking.useDHCP = lib.mkForce false;
+        # A smaller image to write, and what the checks below use inside it.
+        disko.devices.disk.main.imageSize = lib.mkForce "7G";
+        environment.etc."stand-in".source = standIn;
+        environment.systemPackages = [ pkgs.netcat-openbsd pkgs.curl ];
       }
     ];
   };
 
-  checks = ''
-    markers = {name: f"private-{name}-7f3a" for name in ("memory", "letter", "auth", "env", "tmp", "journal")}
-    unlock = "printf %s ${key} | ${receive}"
-    up = "docker exec jarvis-jarvis-1 cat /workspace/memory"
+  key = "the-disks-key";
+  # What `hosts unlock pc` runs on pc for him, as max, the key on its stdin.
+  unlockStep = lib.last (lib.findFirst (m: m.name == "pc") null flake.homeConfigurations.zephyrus.config.machines).unlock;
 
-    def on_disk(*texts):
-        """Which of the texts the machine's disk holds, read from outside it as Hetzner's rescue system would."""
+  # The internet's address, and what stands for the addresses behind the wall.
+  site = "198.41.0.4";
+  homeDevice = "192.168.0.9";
+  pcAddresses = { home = "192.168.0.133"; tailnet = "100.122.146.47"; containers = "10.88.0.1"; };
+
+  # Answers each datagram with the port it came from, as a STUN server would.
+  answerPort = pkgs.writers.writePython3 "answer-port" { doCheck = false; } ''
+    import socket, sys
+    port = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    port.bind(("0.0.0.0", int(sys.argv[1])))
+    while True:
+        _, sender = port.recvfrom(100)
+        port.sendto(str(sender[1]).encode(), sender)
+  '';
+
+  # Runs a command as root in Jarvis's VM, over its console: prints its output, exits with its status.
+  inJarvis = pkgs.writers.writePython3Bin "in-jarvis" { doCheck = false; } ''
+    import base64, re, socket, sys
+    script = base64.b64encode(sys.argv[1].encode()).decode()
+    console = socket.socket(socket.AF_UNIX)
+    console.settimeout(float(sys.argv[2]) if len(sys.argv) > 2 else 60)
+    console.connect("/run/jarvis-vm/console")
+    # What the shell echoes of this line cannot be taken for its answer: there "@@" is followed by a quote.
+    console.sendall(f'\x15\nbash <(echo {script} | base64 -d) >/run/said 2>&1 </dev/null; echo "@@"$?" $(base64 -w0 /run/said)@@"\n'.encode())
+    heard = b""
+    while not (answer := re.search(rb"@@(\d+) ([A-Za-z0-9+/=]*)@@", heard)):
+        try:
+            got = console.recv(65536)
+        except TimeoutError:
+            sys.exit(f"no answer on the console, which said: {heard.decode(errors='replace')}")
+        heard += got
+    sys.stdout.buffer.write(base64.b64decode(answer[2]))
+    sys.exit(int(answer[1]))
+  '';
+in
+(pkgs.testers.runNixOSTest {
+  name = "jarvis-vm";
+  node.pkgsReadOnly = false;
+
+  nodes.pc = {
+    imports = [ ../nix/nixos/pc/jarvis-vm.nix ../nix/nixos/pc/host-unlock.nix ];
+    users.users.max = { isNormalUser = true; extraGroups = [ "wheel" ]; };
+    users.users.agent.isNormalUser = true;
+    systemd.tmpfiles.rules = [ "d /tank 0755 root root -" "f /tank/film 0644 root root -" "d /home/open 0755 root root -" "f /home/open/letter 0644 root root -" ];
+    boot.kernelModules = [ "kvm-amd" "kvm-intel" ];
+    # pc's module speaks of its own CPU's; this is the same for a host with the other kind.
+    boot.extraModprobeConfig = "options kvm_intel nested=0";
+    # A test VM is given none unless this outranks its own setting.
+    swapDevices = lib.mkOverride 5 [{ device = "/var/swapfile"; size = 3072; }];
+    environment.systemPackages = [ inJarvis pkgs.python3 pkgs.netcat-openbsd ];
+    networking = {
+      firewall.enable = false;
+      interfaces.eth1.ipv4.addresses = lib.mkForce [
+        # First, so that what pc sends out comes from it.
+        { address = "198.41.0.5"; prefixLength = 24; }
+        { address = pcAddresses.home; prefixLength = 24; }
+      ];
+      defaultGateway = { address = site; interface = "eth1"; };
+      interfaces.tailscale0 = { virtual = true; virtualType = "tun"; ipv4.addresses = [{ address = pcAddresses.tailnet; prefixLength = 32; }]; };
+      interfaces.podman0 = { virtual = true; virtualType = "tap"; ipv4.addresses = [{ address = pcAddresses.containers; prefixLength = 16; }]; };
+    };
+    # pc's own services: one on every address, and its tailscaled's port.
+    systemd.services.listening = {
+      wantedBy = [ "multi-user.target" ];
+      script = "exec ${pkgs.socat}/bin/socat TCP-LISTEN:8377,fork,reuseaddr SYSTEM:'echo pc'";
+    };
+    systemd.services.pc-tailscaled = {
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig.ExecStart = "${answerPort} 41641";
+    };
+    virtualisation = { memorySize = 4096; diskSize = 24576; cores = 4; qemu.options = [ "-cpu host" ]; };
+  };
+
+  # One machine with an address on the internet and one in the home.
+  nodes.site = {
+    networking.firewall.enable = false;
+    networking.interfaces.eth1.ipv4.addresses = lib.mkForce [
+      { address = site; prefixLength = 24; }
+      { address = homeDevice; prefixLength = 24; }
+    ];
+    systemd.services.listening = {
+      wantedBy = [ "multi-user.target" ];
+      script = "exec ${pkgs.socat}/bin/socat TCP-LISTEN:80,fork,reuseaddr SYSTEM:'echo site'";
+    };
+    systemd.services.stun = {
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig.ExecStart = "${answerPort} 3478";
+    };
+  };
+
+  testScript = ''
+    import shlex
+
+    markers = {name: f"private-{name}-7f3a" for name in ("memory", "letter", "auth", "env", "journal", "screen")}
+    # pc's own processes, which may be swapped out, only ever see the markers backwards.
+    hidden = {name: text[::-1] for name, text in markers.items()}
+    image = "/var/lib/jarvis-vm/disk.img"
+    up = "set -o pipefail; docker exec jarvis-jarvis-1 cat /workspace/memory | rev"
+
+    def as_user(user, command):
+        return f"su - {user} -c {shlex.quote(command)}"
+
+    def in_jarvis(command, seconds=60):
+        """Run a command as root in his VM, and give what it printed."""
+        return pc.succeed(f"in-jarvis {shlex.quote(command)} {seconds}", timeout=seconds + 30)
+
+    def refused_in_jarvis(command):
+        status, said = pc.execute(f"in-jarvis {shlex.quote(command)}")
+        assert status not in (0,) and "no answer on the console" not in said, (command, status, said)
+
+    unlock = as_user("max", "printf %s ${key} | ${lib.concatStringsSep " " unlockStep.run}")
+
+    def wait_for_jarvis():
+        """His VM has booted. What is typed before its shell is there is lost, so that is asked in short tries."""
+        pc.wait_until_succeeds("in-jarvis true 3", timeout=300)
+        in_jarvis("systemctl is-system-running --wait; systemctl is-active multi-user.target", 120)
+
+    def on_pcs_disk(*texts):
+        """Which of the texts pc's disk holds, its swap included, read from outside it."""
+        pc.succeed("sync")
         found, tail = set(), b""
-        with open(f"{disk_dir}/empty0.qcow2", "rb") as disk:
+        with open(f"{pc.state_dir}/pc.qcow2", "rb") as disk:
             while chunk := disk.read(1 << 24):
                 for text in texts:
                     if text.encode() in tail + chunk:
@@ -82,81 +193,150 @@ let
                 tail = chunk[-64:]
         return found
 
-    def reboot():
-        machine.succeed("sync")
-        machine.shutdown()
-        machine.start()
-        machine.wait_for_unit("multi-user.target")
+    start_all()
+    pc.wait_for_unit("multi-user.target")
+    site.wait_for_unit("multi-user.target")
+
+    with subtest("without a disk, the unlock says what is missing"):
+        status, said = pc.execute(unlock + " 2>&1")
+        assert status != 0 and "jarvis-vm create" in said, said
+
+    with subtest("his disk is made from the image, and is left alone by a second try"):
+        pc.succeed("printf %s ${key} | jarvis-vm create ${jarvisHost.config.system.build.diskoImages}/main.raw", timeout=900)
+        before = pc.succeed(f"stat -c '%i %Y' {image}")
+        pc.fail("printf %s other | jarvis-vm create ${jarvisHost.config.system.build.diskoImages}/main.raw")
+        assert pc.succeed(f"stat -c '%i %Y' {image}") == before
+
+    with subtest("fresh, he is down, and his files can be put in place"):
+        pc.succeed(unlock)
+        wait_for_jarvis()
+        in_jarvis("systemctl is-active jarvis-data.target sshd tailscaled")
+        for unit in ("docker.service", "docker.socket", "jarvis.service", "docker-prune.timer", "docker-builder-prune.timer", "jarvis-backup.timer"):
+            refused_in_jarvis(f"systemctl is-active {unit}")
+        # systemd drops units from a boot whose order goes in a circle.
+        refused_in_jarvis("journalctl -b --no-pager | grep 'ordering cycle'")
+        workspace = "/var/lib/docker/volumes/jarvis_jarvis-workspace/_data"
+        in_jarvis(
+            f"set -e; put() {{ echo $1 | rev; }}; (echo -n SECRET=; put {hidden['env']}) > /var/lib/jarvis/.env; "
+            f"put {hidden['auth']} > /var/lib/jarvis/auth.json; put {hidden['letter']} > /opt/jarvis-data/documents/letter; "
+            f"mkdir -p {workspace}; put {hidden['memory']} > {workspace}/memory; put {hidden['journal']} | systemd-cat -t marker")
+
+    with subtest("he runs on what was put there"):
+        in_jarvis("set -e; systemctl start docker; docker load < /etc/stand-in; systemctl start jarvis.target; systemctl start jarvis", 180)
+        assert hidden["memory"] in in_jarvis(up)
+        assert hidden["env"] in in_jarvis("docker logs jarvis-jarvis-1 | rev")
+
+    with subtest("his disk grew to its size, and takes what he uses of it"):
+        assert int(in_jarvis("df --output=size -BG / | tail -1").strip().rstrip("G")) > 50
+        in_jarvis("head -c 1500M /dev/urandom > /root/big; sync; rm /root/big; sync; fstrim /", 300)
+        used = int(in_jarvis("df --output=used -BM / | tail -1").strip().rstrip("M"))
+        taken = int(pc.succeed(f"du -BM {image}").split("M")[0])
+        assert taken < used + 1200, (taken, used)  # a boot partition and the filesystem's own tables on top
+
+    with subtest("his VM reaches the internet"):
+        assert in_jarvis("nc -w 5 ${site} 80").strip() == "site"
+
+    with subtest("its tailscaled can send from its own port, beside pc's"):
+        port = in_jarvis("ss -Hlunp4 | grep tailscaled | grep -o '0.0.0.0:[0-9]*' | sort -u | cut -d: -f2").strip()
+        sent = in_jarvis(f"systemctl stop tailscaled; echo hello | nc -u -w 2 -p {port} ${site} 3478; systemctl start tailscaled")
+        assert sent == port, (sent, port)
+
+    with subtest("a root shell in it reaches neither pc nor the home network"):
+        # Each one listens, for anyone who may.
+        assert pc.succeed("echo hello | nc -u -w 1 -p 5555 ${pcAddresses.tailnet} 41641") == "5555"
+        for address in ("127.0.0.1", ${lib.concatMapStringsSep ", " builtins.toJSON (lib.attrValues pcAddresses)}):
+            assert pc.succeed(f"nc -w 5 {address} 8377").strip() == "pc", address
+        assert pc.succeed("nc -w 5 ${homeDevice} 80").strip() == "site"
+        for address in ("10.0.2.2", ${lib.concatMapStringsSep ", " builtins.toJSON (lib.attrValues pcAddresses)}):
+            refused_in_jarvis(f"nc -z -w 3 {address} 8377")
+            assert in_jarvis(f"echo hello | nc -u -w 1 {address} 41641 || true") == "", address
+        refused_in_jarvis("nc -z -w 3 ${homeDevice} 80")
+        refused_in_jarvis("ping -c 1 -W 3 ${homeDevice}")
+        # Nor by a route of its own making.
+        in_jarvis("ip route add 192.168.0.0/24 dev $(ip -o route get ${site} | grep -o 'dev [^ ]*' | cut -d' ' -f2)")
+        refused_in_jarvis("nc -z -w 3 ${homeDevice} 80")
+        in_jarvis("nc -z -w 5 ${site} 80")
+
+    with subtest("nothing can reach into it from outside"):
+        assert pc.succeed("ss -Hltnup | grep passt || true") == ""
+
+    with subtest("pc's other users get at neither his disk nor KVM, nor his console"):
+        for path in (image, "/dev/mapper/jarvis", "/dev/kvm"):
+            pc.succeed(f"test -e {path}")
+            for user in ("max", "agent"):
+                pc.fail(as_user(user, f"head -c 1 {path}"))
+                pc.fail(as_user(user, f"exec 3<> {path}"))
+        pc.fail(as_user("agent", "nc -U /run/jarvis-vm/console < /dev/null"))
+        # udevd sets the modes of its static nodes each time it starts.
+        pc.succeed("systemctl restart systemd-udevd")
+        assert pc.succeed("stat -c '%U %a' /dev/kvm").strip() == "jarvis-vm 600"
+
+    with subtest("the VM is offered no virtualization of its own"):
+        assert in_jarvis("grep -cwE 'svm|vmx' /proc/cpuinfo || true").strip() == "0"
+
+    with subtest("its processes run as their own user, and see neither the homes nor tank"):
+        pids = pc.succeed("cat /sys/fs/cgroup/system.slice/jarvis-vm.service/cgroup.procs /sys/fs/cgroup/system.slice/jarvis-vm-net.service/cgroup.procs").split()
+        assert len(pids) == 2, pids
+        for pid in pids:
+            assert pc.succeed(f"stat -c %U /proc/{pid}").strip() == "jarvis-vm"
+        # Files anyone on pc may read, looked for from where QEMU stands.
+        for path in ("/tank/film", "/home/open/letter"):
+            pc.succeed(as_user("agent", f"cat {path}"))
+            pc.fail(f"nsenter --target {pids[0]} --mount setpriv --reuid=jarvis-vm --clear-groups cat {path}")
+        pc.succeed(f"nsenter --target {pids[0]} --mount setpriv --reuid=jarvis-vm --clear-groups cat /etc/hostname")
+
+    with subtest("under memory pressure and in a crash, nothing in the VM's memory reaches pc's disk"):
+        in_jarvis(f"screen=$(echo {hidden['screen']} | rev); for i in $(seq 400000); do echo $screen; done > /dev/shm/screen")
+        pc.succeed(
+            "${pkgs.writers.writePython3 "squeeze" { doCheck = false; } ''
+              import re
+              held = []
+              swapped = lambda: int(re.search(r"VmSwap:\s+(\d+)", open("/proc/self/status").read())[1])
+              while swapped() < 700_000:
+                  held.append(bytearray(b"x" * (32 << 20)))
+            ''}", timeout=300)
+        pc.succeed("systemctl kill --signal=SEGV jarvis-vm.service")
+        # A VM that crashed comes back by itself.
+        wait_for_jarvis()
+        pc.wait_until_succeeds(f"in-jarvis {shlex.quote(up)}", timeout=180)
 
     def locked_and_down():
-        for unit in ("data.mount", "docker.service", "docker.socket", "jarvis.service", "jarvis-data.target", "jarvis.target"):
-            machine.fail(f"systemctl is-active {unit}")
-        machine.fail("test -e /dev/mapper/data")
-        assert machine.succeed("ls -A /data /var/lib/docker /var/lib/jarvis /opt/jarvis-data /var/log/journal 2>/dev/null | grep -v ':$' | grep . || true") == ""
+        pc.fail("systemctl is-active jarvis-vm.service")
+        pc.fail("test -e /dev/mapper/jarvis")
 
-    disk_dir = driver.machines_qemu[0].state_dir
-    machine.wait_for_unit("multi-user.target")
-
-    with subtest("a first boot is up, reachable over ssh, and has Jarvis down"):
-        machine.wait_for_unit("sshd.service")
-        machine.succeed("systemctl is-active tailscaled.service")
+    with subtest("pc restarts: he is down until the unlock, and his data is unreadable"):
+        pc.succeed("echo readable-control-7f3a > /root/control")
+        stopped = pc.succeed("systemctl stop jarvis-vm.service; systemctl show -P Result jarvis-vm.service").strip()
+        assert stopped == "success", stopped
+        pc.shutdown()
+        pc.start()
+        pc.wait_for_unit("multi-user.target")
         locked_and_down()
-
-    with subtest("a wrong key opens nothing"):
-        machine.fail("printf %s wrong | host-unlock-receive")
+        # Started by hand, it finds no disk.
+        pc.execute("systemctl start jarvis-vm.service")
+        pc.wait_until_fails("systemctl is-active jarvis-vm.service")
+        pc.fail(as_user("max", "printf %s wrong | ${lib.concatStringsSep " " unlockStep.run}"))
         locked_and_down()
-
-    with subtest("--mount-only opens the volume for a restore and leaves Jarvis down"):
-        machine.succeed(f"{unlock} --mount-only")
-        for path in ("/data", "/var/lib/docker", "/var/lib/jarvis", "/opt/jarvis-data", "/var/log/journal"):
-            machine.succeed(f"mountpoint {path}")
-        for unit in ("docker.service", "docker.socket", "jarvis.service", "docker-prune.timer", "docker-builder-prune.timer", "jarvis-backup.timer"):
-            machine.fail(f"systemctl is-active {unit}")
-        workspace = "/var/lib/docker/volumes/jarvis_jarvis-workspace/_data"
-        machine.succeed(
-            f"echo SECRET={markers['env']} > /var/lib/jarvis/.env",
-            f"echo {markers['auth']} > /var/lib/jarvis/auth.json",
-            f"echo {markers['letter']} > /opt/jarvis-data/documents/letter",
-            f"mkdir -p {workspace} && echo {markers['memory']} > {workspace}/memory",
-            f"echo {markers['tmp']} > /tmp/scratch",
-            f"systemd-cat echo {markers['journal']}",
-        )
-
-    with subtest("Jarvis runs on what was restored"):
-        machine.succeed(unlock)
-        machine.wait_for_unit("docker.service")
-        machine.succeed("docker load < ${standIn}", "systemctl restart jarvis")
-        machine.wait_until_succeeds(up, timeout=60)
-        assert markers["memory"] in machine.succeed(up)
-        machine.wait_until_succeeds(f"docker logs jarvis-jarvis-1 | grep {markers['env']}", timeout=60)
-
-    with subtest("before the unlock, no private file can be read from the disk and Jarvis is down"):
-        machine.succeed("echo readable-control-7f3a > /root/control")
-        reboot()
-        locked_and_down()
-        # Asked for by hand, he still does not start.
-        machine.fail("systemctl start jarvis.service")
-        status, said = machine.execute("timeout 20 docker ps 2>&1")
-        assert status not in (0, 124), (status, said)
-        locked_and_down()
-        machine.succeed("sync")
-        assert on_disk("readable-control-7f3a", *markers.values()) == {"readable-control-7f3a"}, on_disk(*markers.values())
-
-    with subtest("swap is encrypted"):
-        machine.succeed("swapon --show=NAME --noheadings | grep -q /dev/dm-")
+        held = on_pcs_disk("readable-control-7f3a", *markers.values())
+        assert held == {"readable-control-7f3a"}, held
 
     with subtest("after the unlock he comes up by himself, with what he had"):
-        machine.succeed(unlock)
-        machine.wait_until_succeeds(up, timeout=120)
-        assert markers["memory"] in machine.succeed(up)
-        machine.wait_until_succeeds(f"journalctl -b -1 | grep {markers['journal']}", timeout=60)
-
-        machine.succeed("systemctl is-active jarvis-backup.timer docker-prune.timer docker-builder-prune.timer")
+        pc.succeed(unlock)
+        wait_for_jarvis()
+        pc.wait_until_succeeds(f"in-jarvis {shlex.quote(up)}", timeout=180)
+        assert hidden["memory"] in in_jarvis(up)
+        assert hidden["journal"] in in_jarvis("journalctl --no-pager -o cat -t marker | rev")
+        in_jarvis("systemctl is-active jarvis-backup.timer docker-prune.timer docker-builder-prune.timer")
 
     with subtest("a second unlock changes nothing"):
-        started = machine.succeed("docker inspect -f '{{.State.StartedAt}}' jarvis-jarvis-1")
-        machine.succeed(unlock)
-        assert machine.succeed("docker inspect -f '{{.State.StartedAt}}' jarvis-jarvis-1") == started
+        started = pc.succeed("systemctl show -P MainPID jarvis-vm.service")
+        pc.succeed(unlock)
+        assert pc.succeed("systemctl show -P MainPID jarvis-vm.service") == started
+
+    with subtest("a reboot of his own needs no unlock"):
+        boot = in_jarvis("cat /proc/sys/kernel/random/boot_id")
+        pc.execute("in-jarvis 'systemctl reboot' 5")
+        pc.wait_until_succeeds(f"in-jarvis 'test $(cat /proc/sys/kernel/random/boot_id) != {boot.strip()}'", timeout=300)
+        pc.wait_until_succeeds(f"in-jarvis {shlex.quote(up)}", timeout=180)
   '';
-in
-host.config.system.build.installTest
+}) // { image = jarvisHost.config.system.build.diskoImages; }

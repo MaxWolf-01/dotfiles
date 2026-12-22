@@ -1,12 +1,12 @@
-# Everything of Jarvis's that is private, on one volume mounted at /data, and
-# nothing of his running until it is there. Whatever mounts /data starts
-# jarvis.target after it: on the Hetzner server that is the unlock (disk.nix).
-# jarvis-data.target alone mounts his data and leaves him down.
+# Where everything of Jarvis's that is private sits in his VM, and when he
+# starts. It is all under /data. The services keep the paths they know, each
+# bound to its directory there, so what reaches them from another machine (the
+# push of the documents, the hypervisor's mailbox) needs to know nothing of it.
 #
-# The services keep the paths they know, each bound to its directory on /data,
-# so what reaches them from another machine (the push of the documents, the
-# hypervisor's mailbox) needs to know nothing of the volume.
-{ config, pkgs, lib, utils, ... }:
+# A VM fresh from its image comes up with these directories empty and with him
+# down, Docker included, so that his files can be copied in before he first runs
+# on them. Once /data holds his `.env`, he starts with the VM.
+{ pkgs, lib, ... }:
 
 let
   # Path the services use -> its directory on /data and that directory's mode.
@@ -15,7 +15,6 @@ let
     "/var/lib/docker" = { from = "/data/docker"; mode = "0710"; };
     "/var/lib/jarvis" = { from = "/data/jarvis"; mode = "0700"; };
     "/opt/jarvis-data" = { from = "/data/documents-mirror"; mode = "0755"; };
-    "/var/log/journal" = { from = "/data/journal"; mode = "2755"; };
   };
   needsData = { unitConfig.RequiresMountsFor = lib.attrNames bound; };
 in
@@ -23,11 +22,12 @@ in
   fileSystems = lib.mapAttrs (_: dir: {
     device = dir.from;
     fsType = "none";
-    options = [ "bind" "noauto" ];
+    options = [ "bind" "noauto" "x-systemd.requires=jarvis-data-dirs.service" ];
   }) bound;
 
   systemd.targets.jarvis-data = {
     description = "Jarvis's data is mounted";
+    wantedBy = [ "multi-user.target" ];
     unitConfig.RequiresMountsFor = lib.attrNames bound;
   };
   systemd.targets.jarvis = {
@@ -36,42 +36,30 @@ in
     after = [ "jarvis-data.target" ];
   };
 
-  # Their services start Docker, which a restore needs down.
+  # Their services start Docker, which a restore needs down, and so would its socket.
   systemd.timers.docker-prune.wantedBy = lib.mkForce [ "jarvis.target" ];
   systemd.timers.docker-builder-prune.wantedBy = lib.mkForce [ "jarvis.target" ];
-
-  # With its socket up on a locked server, `docker` would hang on it.
   systemd.sockets.docker = needsData // { wantedBy = lib.mkForce [ "jarvis.target" ]; };
 
   systemd.services = {
     jarvis-data-dirs = {
-      description = "The directories of Jarvis's data volume";
-      requiredBy = [ "jarvis-data.target" ];
-      before = [ "jarvis-data.target" ] ++ map (path: "${utils.escapeSystemdPath path}.mount") (lib.attrNames bound);
-      unitConfig.RequiresMountsFor = "/data";
+      description = "The directories of Jarvis's data";
+      # Mounts are part of early boot, before what a service waits for by default.
+      unitConfig.DefaultDependencies = false;
+      after = [ "systemd-remount-fs.service" ];
       serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
       script = lib.concatLines (lib.mapAttrsToList (_: dir: "${pkgs.coreutils}/bin/install -d -m ${dir.mode} ${dir.from}") bound);
     };
 
+    # A condition on jarvis.target itself would still start what the target wants.
+    jarvis-start = {
+      description = "Start Jarvis where his data is";
+      wantedBy = [ "multi-user.target" ];
+      unitConfig.ConditionPathExists = "/data/jarvis/.env";
+      serviceConfig = { Type = "oneshot"; ExecStart = "${pkgs.systemd}/bin/systemctl start --no-block jarvis.target"; };
+    };
+
     docker = needsData // { wantedBy = lib.mkForce [ "jarvis.target" ]; };
     jarvis = needsData // { wantedBy = lib.mkForce [ "jarvis.target" ]; };
-
-    # The journal stays in memory until its directory on /data is mounted.
-    # systemd's own unit asks for the move at every boot, volume or no volume.
-    systemd-journal-flush.enable = false;
-    jarvis-journal = needsData // {
-      description = "Move the journal from memory onto Jarvis's data volume";
-      wantedBy = [ "jarvis-data.target" ];
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-        ExecStart = "${config.systemd.package}/bin/journalctl --flush";
-        ExecStop = "${config.systemd.package}/bin/journalctl --smart-relinquish-var";
-      };
-    };
   };
-
-  # The other two ways memory or scratch files of his reach a disk.
-  systemd.coredump.settings.Coredump.Storage = "none";
-  boot.tmp.useTmpfs = true;
 }
