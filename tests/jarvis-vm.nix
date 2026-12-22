@@ -226,12 +226,14 @@ in
         assert hidden["memory"] in in_jarvis(up)
         assert hidden["env"] in in_jarvis("docker logs jarvis-jarvis-1 | rev")
 
-    with subtest("his disk grew to its size, and takes what he uses of it"):
+    with subtest("his disk grew to its size, and gives back what he deletes"):
         assert int(in_jarvis("df --output=size -BG / | tail -1").strip().rstrip("G")) > 50
-        in_jarvis("head -c 1500M /dev/urandom > /root/big; sync; rm /root/big; sync; fstrim /", 300)
-        used = int(in_jarvis("df --output=used -BM / | tail -1").strip().rstrip("M"))
-        taken = int(pc.succeed(f"du -BM {image}").split("M")[0])
-        assert taken < used + 1200, (taken, used)  # a boot partition and the filesystem's own tables on top
+        def taken():
+            return int(pc.succeed(f"du -BM {image}").split("M")[0])
+        in_jarvis("head -c 1500M /dev/urandom > /root/big; sync", 300)
+        full = taken()
+        in_jarvis("rm /root/big; sync; fstrim /", 300)
+        assert taken() < full - 1000, (taken(), full)
 
     with subtest("his VM reaches the internet"):
         assert in_jarvis("nc -w 5 ${site} 80").strip() == "site"
