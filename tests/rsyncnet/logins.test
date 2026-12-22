@@ -40,6 +40,23 @@ keep_within_weekly="84d"
 keep_within_monthly="12m"
 CONF
 
+# The machines' own configs, with a source and a password this host has.
+units=()
+for conf in "$repo"/secrets/backup/restic/*/rsyncnet.conf; do
+    [ -f "$conf" ] || { echo "skip the machines' own configs: no secrets checkout"; break; }
+    unit=$(basename "$(dirname "$conf")")
+    units+=("$unit")
+    mkdir -p "$work/units/$unit"
+    cat - "$conf_dir/alpha/rsyncnet.conf" >"$work/units/$unit/rsyncnet.conf" <<CONF
+source "$conf"
+own_repo="\$repo_path" own_program="\$rclone_program"
+CONF
+    cat >>"$work/units/$unit/rsyncnet.conf" <<'CONF'
+repo_path="$own_repo" rclone_program="$own_program"
+exclude_file="" require_mount="" sshfs_remote="" stage_script=""
+CONF
+done
+
 last_line() { tail -1 "$RUN_LOG_DIR/$1.jsonl" 2>/dev/null; }
 # The repository as it lies in the account, read past every login.
 stored() { restic --repo "$account/restic-$1" --password-file "$work/pw" "${@:2}" 2>/dev/null; }
@@ -57,12 +74,13 @@ push   restic-gamma  jarvis      -
 list   -             $this_host  -
 admin  -             keychain    -
 EOF
+for unit in "${units[@]}"; do echo "push restic-$unit $this_host -"; done >>"$keys_file"
 ssh-keygen -q -t ed25519 -N "" -C "" -f "$HOME/.ssh/id_ed25519"
 cp "$HOME/.ssh/id_ed25519.pub" "$account/.ssh/authorized_keys"
 before=$(cat "$account/.ssh/authorized_keys")
 
 "$repo/bin/rsyncnet-keys" make | "$repo/bin/rsyncnet-keys" fill
-check "make and fill put a key on each of this machine's logins, and on no other" "3 2" \
+check "make and fill put a key on each of this machine's logins, and on no other" "$((3 + ${#units[@]})) 2" \
     "$(grep -c 'ssh-ed25519 AAAA' "$keys_file") $(grep -c -- ' -$' "$keys_file")"
 out=$("$repo/bin/rsyncnet-keys" install 2>&1); rc=$?
 check "a file with no admin key is not installed" "1 $before" "$rc $(cat "$account/.ssh/authorized_keys")"
@@ -80,9 +98,33 @@ check "a file that locks max out is taken back" "1 $before" "$rc $(cat "$account
 
 make_security_key "$HOME/.ssh/id_ed25519_sk_rsyncnet_keychain"
 sed -i "s|^admin.*|admin - keychain $(cut -d' ' -f1,2 "$HOME/.ssh/id_ed25519_sk_rsyncnet_keychain.pub")|" "$keys_file"
+ssh-keygen -q -t ed25519 -N "" -C "" -f "$HOME/.ssh/rsyncnet-gamma"
+public() { cut -d' ' -f1,2 "$HOME/.ssh/$1.pub"; }
+echo "push restic-gamma jarvis $(public rsyncnet-gamma)" | "$repo/bin/rsyncnet-keys" fill
+
+mkdir "$work/dropped"
+cat >"$work/dropped/ssh" <<EOF
+#!/usr/bin/env bash
+[[ " \$* " != *" ControlPath=none "* ]] || touch "$work/dropped/now"
+[[ ! -e "$work/dropped/now" || " \$* " == *" -O exit "* ]] || { echo "Connection reset by peer" >&2; exit 255; }
+exec "$work/stub/ssh" "\$@"
+EOF
+chmod +x "$work/dropped/ssh"
+out=$(PATH="$work/dropped:$PATH" "$repo/bin/rsyncnet-keys" install 2>&1); rc=$?
+check "a connection lost halfway is said, with the way to see which file is live" "1 yes" \
+    "$rc $(yes_if grep "may have either file: Connection reset by peer" <<<"$out")"
+echo "$before" >"$account/.ssh/authorized_keys"
+
 out=$("$repo/bin/rsyncnet-keys" install 2>&1); rc=$?
-check "one the YubiKey logs in with is installed" "0 $("$repo/bin/rsyncnet-keys" print 2>/dev/null)" \
-    "$rc $(cat "$account/.ssh/authorized_keys")"
+# In the form sshd(8) gives an authorized_keys line, each with its comment cut off.
+expected=$(
+    for name in alpha beta gamma "${units[@]}"; do
+        echo "restrict,command=\"rclone serve restic --stdio --append-only ./restic-$name\" $(public "rsyncnet-$name")"
+    done
+    echo "restrict,command=\"rclone lsf --dirs-only -R --max-depth 2 --format tp --time-format RFC3339 .\" $(public rsyncnet-list)"
+    public id_ed25519_sk_rsyncnet_keychain)
+check "one the YubiKey logs in with is installed, each other key held to its one command" "0 $(sort <<<"$expected")" \
+    "$rc $(sed 's/ [^ ]*$//' "$account/.ssh/authorized_keys" | sort)"
 [ "$rc" -eq 0 ] || echo "$out"
 saved=$(sed -n 's/.*install --file //p' <<<"$out")
 check "and the one it replaced is kept" "$before" "$(cat "$saved")"
@@ -91,7 +133,7 @@ check "the everyday key opens nothing any more" no \
 
 # --- a backup
 
-for day in 400 40 39 20 3; do
+for day in 400 200 40 39 20 3; do
     stored alpha backup --time "$(date -d "$day days ago" '+%F 12:00:00')" "$work/src" >/dev/null
 done
 echo two >"$work/src/file"
@@ -106,13 +148,22 @@ check "it adds its snapshot and drops none" "$((count + 1))" "$(stored alpha sna
 # --- what that key cannot do
 
 ids() { stored "$1" snapshots --json | jq -r '.[].id' | sort; }
+head -c 200000 /dev/urandom >"$work/src/unused"
+stored alpha backup "$work/src/unused" >/dev/null
+stored alpha forget latest >/dev/null
 held=$(ids alpha)
 files=$(cd "$account" && find . -type f ! -path '*/locks/*' -exec sha256sum {} + | sort)
-{ through rsyncnet-alpha restic-alpha forget latest || true; } >"$work/forget" 2>&1 &
-{ through rsyncnet-alpha restic-alpha prune --max-unused 0 --repack-small || true; } >"$work/prune" 2>&1 &
-wait $(jobs -p | tail -2)
-check "forget through it is refused by the server" yes "$(yes_if grep -q '403 Forbidden' "$work/forget")"
-check "and nothing in the account was deleted or changed, by prune either" "" \
+# restic keeps retrying a refused delete.
+refused() {  # <repository> <restic arguments>
+    local said
+    said=$(timeout 8 restic -o "rclone.program=ssh rsyncnet-$1 rclone" --repo "rclone:restic-$1" --password-file "$work/pw" "${@:2}" 2>&1)
+    grep -q '403 Forbidden' <<<"$said" && echo refused
+}
+check "forget through it is refused by the server" refused "$(refused alpha forget latest)"
+stored alpha unlock --remove-all >/dev/null
+check "so is prune, with something to delete" refused "$(refused alpha prune --max-unused 0)"
+stored alpha unlock --remove-all >/dev/null
+check "and nothing in the account was deleted or changed" "" \
     "$(cd "$account" && find . -type f ! -path '*/locks/*' -exec sha256sum {} + | sort | comm -23 <(echo "$files") -)"
 check "every snapshot is still there" "$held" "$(ids alpha)"
 check "it runs no other command" no "$(yes_if grep -q ssh-ed25519 <(ssh rsyncnet-alpha cat .ssh/authorized_keys </dev/null 2>/dev/null))"
@@ -120,18 +171,38 @@ check "a machine's own key makes a repository that is not there yet" 0 "$(throug
 check "asked for another repository, it still serves its own" "$(stored alpha cat config | jq -r .id)" \
     "$(through rsyncnet-alpha restic-beta cat config 2>/dev/null | jq -r .id)"
 
+unit_run() {  # <unit>
+    through "rsyncnet-$1" "restic-$1" init >/dev/null 2>&1
+    "$repo/backup/restic_backup.sh" "$work/units/$1/rsyncnet.conf" >"$work/units/$1/out" 2>&1
+    echo "$(last_line "$1-rsyncnet" | jq -r .outcome) $(refused "$1" forget latest)" >"$work/units/$1/result"
+}
+running=()
+for unit in "${units[@]}"; do unit_run "$unit" & running+=($!); done
+[ ${#running[@]} -eq 0 ] || wait "${running[@]}"
+for unit in "${units[@]}"; do
+    check "$unit-rsyncnet backs up through its key, which cannot forget" "ok refused" "$(cat "$work/units/$unit/result")"
+done
+
 # --- a prune
 
+mkdir -p "$conf_dir/beta" "$work/src2"
+sed 's/alpha/beta/' "$conf_dir/alpha/rsyncnet.conf" >"$conf_dir/beta/rsyncnet.conf"
+echo other >"$work/src2/file"
 out=$("$repo/bin/restic-prune" rsyncnet 2>&1); rc=$?
 check "a prune nobody touches the key for changes nothing and records nothing" "1 $held " \
     "$rc $(ids alpha) $(last_line alpha-rsyncnet-prune)"
 touch "$SK_DUMMY_TOUCH"
 out=$("$repo/bin/restic-prune" --dry-run rsyncnet 2>&1); rc=$?
 check "a dry run deletes nothing and records nothing" "0 $held " "$rc $(ids alpha) $(last_line alpha-rsyncnet-prune)"
-# Two on one day 20 days back: the earlier one goes. The one from 400 days back is past every duration.
-stored alpha backup --time "$(date -d '20 days ago' '+%F 09:00:00')" "$work/src" >/dev/null
-out=$("$repo/bin/restic-prune" alpha-rsyncnet 2>&1); rc=$?
-check "a touched prune exits 0 and records its run" "0 ok" "$rc $(last_line alpha-rsyncnet-prune | jq -r .outcome)"
+# Two on one day 20 days back, the earlier one of another directory, as after an edit of dirs.txt: it goes.
+# The one from 400 days back is past every duration.
+stored alpha backup --time "$(date -d '20 days ago' '+%F 09:00:00')" "$work/src2" >/dev/null
+touches() { grep -c "Accepted publickey.*ED25519-SK" "$work/sshd.log"; }
+touched=$(touches)
+out=$("$repo/bin/restic-prune" rsyncnet 2>&1); rc=$?
+check "a prune of both repositories exits 0 and records each" "0 ok ok" \
+    "$rc $(last_line alpha-rsyncnet-prune | jq -r .outcome) $(last_line beta-rsyncnet-prune | jq -r .outcome)"
+check "with one touch" 1 "$(($(touches) - touched))"
 [ "$rc" -eq 0 ] || echo "$out"
 days=$(stored alpha snapshots --json | jq -r '.[].time[:16]')
 check "it drops the snapshot older than every duration" no "$(yes_if grep "$(date -d '400 days ago' +%F)" <<<"$days")"
@@ -139,15 +210,27 @@ check "and, past the days all are kept, all but a day's last" "$(date -d '20 day
     "$(grep "$(date -d '20 days ago' +%F)" <<<"$days")"
 check "and keeps every one of the last 10 days" 3 "$(awk -v from="$(date -d '10 days ago' +%F)" '$0 > from' <<<"$days" | grep -c .)"
 
-# --- the watchdog, on the machine that does not hold the repository's key
+check "the weekly and the monthly duration keep what is older" "yes yes" \
+    "$(yes_if grep -E "$(date -d '40 days ago' +%F)|$(date -d '39 days ago' +%F)" <<<"$days") $(yes_if grep "$(date -d '200 days ago' +%F)" <<<"$days")"
+
+# --- the watchdog, with no awk, as pc's unit has none; first on the machine that holds the key, then on the other
 
 mkdir -p "$HOME/.dotfiles/secrets/monitoring"
 export MACHINES_FILE="$work/machines.json"
 sed "s|.*|ExecStart = \"backup/restic/alpha/rsyncnet.conf\";|" <<<x >"$work/timers.nix"
-echo "[{\"name\": \"elsewhere\", \"timers\": \"$work/timers.nix\"}]" >"$MACHINES_FILE"
-mv "$HOME/.ssh/rsyncnet-alpha" "$work/alpha-key"
+mkdir "$work/no-awk"
+printf '#!/bin/sh\nexit 127\n' >"$work/no-awk/awk"
+chmod +x "$work/no-awk/awk"
+backed_up_by() { echo "[{\"name\": \"$1\", \"timers\": \"$work/timers.nix\"}]" >"$MACHINES_FILE"; }
 echo "alpha-rsyncnet-prune $this_host 200 run-log" >"$work/overdue.conf"
-watch() { "$repo/bin/overdue-check" --dry-run --config "$work/overdue.conf" "$conf_dir/alpha/rsyncnet.conf" 2>&1; }
+watch() { PATH="$work/no-awk:$PATH" "$repo/bin/overdue-check" --dry-run --config "$work/overdue.conf" "$conf_dir/alpha/rsyncnet.conf" 2>&1; }
+rm -f "$SK_DUMMY_TOUCH"
+backed_up_by "$this_host"
+mv "$HOME/.ssh/rsyncnet-list" "$work/list-key"
+check "a repository this machine pushes is opened with its key" yes "$(yes_if grep "^ok: alpha-rsyncnet — newest snapshot 0d old" <<<"$(watch)")"
+mv "$work/list-key" "$HOME/.ssh/rsyncnet-list"
+backed_up_by elsewhere
+mv "$HOME/.ssh/rsyncnet-alpha" "$work/alpha-key"
 out=$(watch)
 check "a repository another machine pushes is dated without its key" yes "$(yes_if grep "^ok: alpha-rsyncnet — newest snapshot 0d old" <<<"$out")"
 check "and a prune inside its bound is fine" yes "$(yes_if grep "^ok: alpha-rsyncnet-prune" <<<"$out")"
@@ -158,13 +241,26 @@ out=$(watch)
 check "one that stopped growing is named" yes "$(yes_if grep "alpha-rsyncnet: newest snapshot 20d old (limit 14d)" <<<"$out")"
 check "and so is one not pruned for longer than its bound" yes \
     "$(yes_if grep "alpha-rsyncnet-prune ($this_host): 201d since last success (limit 200d)" <<<"$out")"
-mv "$work/alpha-key" "$HOME/.ssh/rsyncnet-alpha"
 
 # --- the shell's helpers
 
-check "restic-ctx and the helpers read a repository through the machine's key" yes "$(rm -f "$SK_DUMMY_TOUCH"; zsh -fc '
-    source "$1/zsh/functions" 2>/dev/null; PATH="$1/bin:$PATH"; restic-ctx alpha >/dev/null && restic-snaps && restic cat config' _ "$repo" 2>/dev/null |
-    grep -q "$(stored alpha cat config | jq -r .id)" && echo yes)"
+helpers() { zsh -fc 'source "$1/zsh/functions" 2>/dev/null; PATH="$1/bin:$PATH"; restic-ctx alpha >/dev/null && restic-snaps && restic cat config' _ "$repo" 2>/dev/null |
+    grep -q "$(stored alpha cat config | jq -r .id)" && echo yes; }
+check "with no key here, restic-ctx and the helpers do not open a repository untouched" "" "$(helpers)"
+touch "$SK_DUMMY_TOUCH"
+check "and do with a touch" yes "$(helpers)"
+mv "$work/alpha-key" "$HOME/.ssh/rsyncnet-alpha"
+rm -f "$SK_DUMMY_TOUCH"
+check "with the machine's key, they need none" yes "$(helpers)"
+
+# --- going back
+
+touch "$SK_DUMMY_TOUCH"
+live=$(cat "$account/.ssh/authorized_keys")
+"$repo/bin/rsyncnet-keys" install --dry-run --file "$saved" >/dev/null 2>&1
+check "a dry run of going back changes nothing" "$live" "$(cat "$account/.ssh/authorized_keys")"
+"$repo/bin/rsyncnet-keys" install --file "$saved" >/dev/null 2>&1; rc=$?
+check "the saved file goes back" "0 $before" "$rc $(cat "$account/.ssh/authorized_keys")"
 
 # --- how else the account lets anyone in, and the account away
 

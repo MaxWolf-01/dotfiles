@@ -398,6 +398,9 @@ in
         StrictHostKeyChecking = "accept-new";
         IdentityFile = "~/.ssh/%n";
         AddKeysToAgent = "no";
+        # Below the minute restic waits for a repository, so a network that drops
+        # packets still gets its reason into restic's log.
+        ConnectTimeout = 10;
       };
       "a55 phone" = {
         HostName = "100.65.181.6";
