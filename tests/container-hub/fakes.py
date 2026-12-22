@@ -26,7 +26,13 @@ import urllib.parse
 from functools import cache
 from pathlib import Path
 
-from check import BIN, bin_module  # tests/ is on sys.path in every test that imports this
+from check import BIN, bin_module, skip  # tests/ is on sys.path in every test that imports this
+
+ADAPTERS = subprocess.run([BIN / "mx-adapters"], capture_output=True, text=True, check=False).stdout.strip()
+"""mx's adapters, which the hub reads every session through, found before a world moves HOME."""
+if not ADAPTERS:
+    skip("no mx with adapters/front_end.py on this host, which MX_ADAPTERS can name")
+os.environ["MX_ADAPTERS"] = ADAPTERS
 
 LOADS = itertools.count()
 
@@ -112,9 +118,9 @@ def scrubbed(home: Path, **extra: str) -> dict[str, str]:
     configuration of the user's: a global commit hook would stamp the fixture's commits with this run's session, and
     the hub takes a process whose environment names a DISPATCH_WORKLOG for a dispatched worker's."""
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("CLAUDE", "MX_", "GIT_", "XDG_", "CONTAINER_HUB", "TMUX", "JOB_", "DISPATCH_"))}
+           if not k.startswith(("CLAUDE", "ANTIGRAVITY", "MX_", "GIT_", "XDG_", "CONTAINER_HUB", "TMUX", "JOB_", "DISPATCH_"))}
     return {**env, **{k: v for k, v in uv_dirs().items() if v}, "HOME": str(home), "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_CONFIG_NOSYSTEM": "1", **extra}
+            "GIT_CONFIG_NOSYSTEM": "1", "MX_ADAPTERS": ADAPTERS, **extra}
 
 
 def tools_env(home: Path, **extra: str) -> dict[str, str]:
@@ -150,7 +156,7 @@ def week_limit(used: float, resets_at: float | None) -> dict:
 def kept_status(home: Path, session: str, account: Path | str, at: float, context: tuple[float, int] = (0, 0),
                 limits: list[dict] | None = None, harness: str = "claude", effort: str = "") -> None:
     """What mx's status line keeps of a session's last render, in the shape `keep_status` in its
-    `adapters/base_harness.py` writes: agy's has no account of its own."""
+    `adapters/operation_status.py` writes: agy's has no account of its own."""
     page(home / ".local/state/mx/status" / f"{session}.json", json.dumps({
         "harness": harness, "session": session, "home": str(account), "account": "" if harness == "agy" else Path(account).name, "at": at,
         "model": "Opus", "effort": effort, "context": {"used": context[0], "tokens": context[1]}, "limits": limits or []}))
