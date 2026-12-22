@@ -129,7 +129,7 @@ let
         locked_and_down()
         # Asked for by hand, he still does not start.
         machine.fail("systemctl start jarvis.service")
-        machine.fail("timeout 30 docker ps")
+        machine.fail("docker ps")
         locked_and_down()
         machine.succeed("sync")
         assert on_disk("readable-control-7f3a", *markers.values()) == {"readable-control-7f3a"}, on_disk(*markers.values())

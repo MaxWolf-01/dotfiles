@@ -135,15 +135,16 @@ See `docs/nixos-new-machine.md` (disko + nixos-facter + nixos-anywhere).
 
 `hosts` shows every worker user with its machine's live state, and its
 subcommands act on the machines (`hosts --help`). `hosts unlock <host>`, run on
-zephylux, unlocks what a rebooted xmg19 or pc keeps locked: run it whenever
-either was rebooted. What each one's unlock opens is its
+zephylux, unlocks what a rebooted xmg19, pc or jarvis keeps locked: run it
+whenever one was rebooted. What each one's unlock opens is its
 `unlock` in `nix/home/machines.nix`.
 
 ## sudo by a YubiKey touch
 
 sudo takes a YubiKey touch before the password: pam_u2f on zephylux, and on pc
 and xmg19 pam_rssh through a second ssh agent, forwarded only there, that holds
-only the YubiKeys' sk keys. Setup, the checks and how to back out:
+only the YubiKeys' sk keys. Root's login on jarvis takes the same touch, so anything
+that runs `ssh jarvis` or deploys him needs max at his YubiKey. Setup, the checks and how to back out:
 `docs/sudo-touch.md`.
 
 ## SFTPGo File Drop

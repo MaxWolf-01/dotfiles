@@ -76,10 +76,6 @@
       X11Forwarding = false;
     };
   };
-  users.users.root.openssh.authorizedKeys.keys = [
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPyy5xWC5my4ZPkc7mUEPKi/SfqdUEeq12pMKo5D/D4p" # zephyrus
-  ];
-
   virtualisation.docker = {
     enable = true;
     autoPrune.enable = true;

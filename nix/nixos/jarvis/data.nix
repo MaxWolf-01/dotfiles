@@ -28,6 +28,9 @@ in
 
   systemd.targets.jarvis-data.description = "Jarvis's data is mounted";
 
+  # With its socket up on a locked server, `docker` would hang on it.
+  systemd.sockets.docker.wantedBy = lib.mkForce [ "jarvis-data.target" ];
+
   systemd.services = {
     jarvis-data-dirs = {
       description = "The directories of Jarvis's data volume";
