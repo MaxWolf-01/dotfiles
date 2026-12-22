@@ -34,7 +34,7 @@
           };
         };
         root = {
-          size = "100%";
+          size = lib.mkDefault "100%";
           content = { type = "filesystem"; format = "ext4"; mountpoint = "/"; };
         };
       };

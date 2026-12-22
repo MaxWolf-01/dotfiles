@@ -60,7 +60,7 @@ let
     options = {
       run = mkOption {
         type = types.listOf types.str;
-        description = "The command, run on the machine as max.";
+        description = "The command, run on the machine as the user `ssh` logs in as.";
       };
       secret = mkOption {
         type = types.nullOr types.str;
@@ -83,7 +83,7 @@ let
       };
       ssh = mkOption {
         type = types.str;
-        description = "The ssh destination that reaches the machine as max (an alias of common.nix's ssh hosts).";
+        description = "The ssh destination that reaches the machine as max, or as root where he has no user (an alias of common.nix's ssh hosts).";
       };
       trust = mkOption {
         type = types.int;
@@ -177,6 +177,13 @@ in
           { user = "agent"; account = "personal"; isolated = true; }
           { user = "agent-hl"; account = "helferline"; isolated = true; }
         ];
+      }
+      {
+        name = "jarvis";
+        ssh = "jarvis";
+        trust = 0;
+        # Its /data (../nixos/jarvis/disk.nix).
+        unlock = [ { run = [ "host-unlock-receive" ]; secret = "jarvis-data-luks"; } ];
       }
     ];
   };
