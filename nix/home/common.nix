@@ -1,4 +1,7 @@
 { config, pkgs, lib, rime, system, ... }:
+let
+  jarvisAddress = "100.124.185.86";
+in
 {
   imports = [
     ./machines.nix
@@ -358,8 +361,24 @@
         Port = 8022;
       };
       jarvis = {
-        HostName = "100.124.185.86";
+        HostName = jarvisAddress;
         User = "root";
+      };
+      # The unattended jobs' logins, each by the job's own key, which can do
+      # nothing but the job (nix/nixos/jarvis/jobs.nix).
+      jarvis-sync = {
+        HostName = jarvisAddress;
+        User = "jarvis-sync";
+        IdentityFile = "~/.ssh/jarvis-sync";
+        IdentityAgent = "none";
+        BatchMode = "yes";
+      };
+      jarvis-backup = {
+        HostName = jarvisAddress;
+        User = "root";
+        IdentityFile = "~/.ssh/jarvis-backup";
+        IdentityAgent = "none";
+        BatchMode = "yes";
       };
       yapit-prod = {
         HostName = "100.64.187.19";

@@ -1,7 +1,7 @@
 # Boots Jarvis's server and the laptop in two throwaway VMs, and checks who gets
 # in over ssh: root by a touch and by nothing else, a deploy only behind that
 # touch, and each unattended job without one and only for its job. Run it by hand
-# when nix/nixos/jarvis/access.nix, the laptop's ssh config, bin/ssh-held or
+# when nix/nixos/jarvis/access.nix or jobs.nix, the laptop's ssh config, bin/ssh-held or
 # bin/jarvis-deploy change, from the checkout to test:
 #
 #   nix build --impure -L --no-link -f tests/jarvis-access-vm.nix
@@ -10,8 +10,8 @@
 # test tier: make's tiers run *.test files only. The build fails unless every
 # check passes; -L prints them.
 #
-# The server has nix/nixos/hetzner-vps.nix's sshd and nix/nixos/jarvis/access.nix,
-# with a directory in place of the encrypted volume (tests/jarvis-vm.nix has
+# The server has nix/nixos/hetzner-vps.nix's sshd and nix/nixos/jarvis/access.nix
+# and jobs.nix, with a directory in place of the encrypted volume (tests/jarvis-vm.nix has
 # that). The laptop has its real ssh config, the server's address aside, and
 # OpenSSH's software security key for a YubiKey (tests/sudo-touch/rig.nix): it
 # signs once /run/touch exists.
@@ -26,7 +26,7 @@ let
   keys = pkgs.runCommand "jarvis-access-keys" { nativeBuildInputs = [ pkgs.openssh ]; } ''
     mkdir $out
     ssh-keygen -q -t ed25519-sk -w ${rig}/lib/sk-dummy.so -N "" -C yubikey -f $out/yubikey
-    ssh-keygen -q -t ed25519 -N "" -C laptop -f $out/laptop
+    for name in laptop sync backup; do ssh-keygen -q -t ed25519 -N "" -C $name -f $out/$name; done
   '';
   public = name: lib.removeSuffix "\n" (builtins.readFile "${keys}/${name}.pub");
   laptopSsh = flake.homeConfigurations.zephyrus.config.home.file.".ssh/config".text;
@@ -39,7 +39,8 @@ pkgs.testers.runNixOSTest {
   node.specialArgs = { self = flake; };
 
   nodes.server = { config, ... }: {
-    imports = [ tailnet disko.nixosModules.disko ../nix/nixos/hetzner-vps.nix ../nix/nixos/jarvis/access.nix ];
+    imports = [ tailnet disko.nixosModules.disko ../nix/nixos/hetzner-vps.nix ../nix/nixos/jarvis/access.nix ../nix/nixos/jarvis/jobs.nix ];
+    jarvisJobs = { sync = lib.mkForce [ (public "sync") ]; backup = lib.mkForce [ (public "backup") ]; };
     disko.enableConfig = false;
     boot.loader.grub.enable = lib.mkForce false;
     networking.useDHCP = lib.mkForce false;
@@ -51,6 +52,7 @@ pkgs.testers.runNixOSTest {
   nodes.laptop = { nodes, ... }: {
     imports = [ tailnet ];
     users.users.max = { isNormalUser = true; uid = 1000; linger = true; };
+    programs.fuse.enable = true;
     environment.systemPackages = with pkgs; [ git jq rsync sshfs nixos-rebuild-ng ];
     virtualisation.additionalPaths = [ nodes.server.system.build.toplevel ];
     nix.settings.substituters = lib.mkForce [ ];
@@ -81,6 +83,8 @@ pkgs.testers.runNixOSTest {
         "install -m 600 -o max -g users ${ssh} /home/max/.ssh/config",
         "install -m 600 -o max -g users ${keys}/yubikey /home/max/.ssh/id_ed25519_sk_keychain",
         "install -m 600 -o max -g users ${keys}/laptop /home/max/.ssh/id_ed25519",
+        "install -m 600 -o max -g users ${keys}/sync /home/max/.ssh/jarvis-sync",
+        "install -m 600 -o max -g users ${keys}/backup /home/max/.ssh/jarvis-backup",
         "su - max -c 'ssh-keyscan ${address} > ~/.ssh/known_hosts'",
         "systemd-run --uid=max --setenv=SK_DUMMY_TOUCH=/run/touch --unit=sk-agent "
         "${pkgs.openssh}/bin/ssh-agent -D -P '${skProvider}' -a /run/user/1000/ssh-sk-agent",
@@ -133,6 +137,50 @@ pkgs.testers.runNixOSTest {
         server.wait_until_succeeds(logged_in, timeout=20)
         laptop.succeed("kill -KILL $(cat /home/max/held)")
         server.wait_until_fails(logged_in, timeout=20)
-        laptop.succeed("pkill -f 'sleep 1000'")
+        laptop.execute("pkill -x sleep")
+
+    # --- the unattended jobs, with nobody there to touch a key
+    touching(False)
+    workspace = "/var/lib/docker/volumes/jarvis_jarvis-workspace/_data"
+    server.succeed(
+        "systemctl start --wait jarvis-data-dirs",
+        "mkdir -p /opt/jarvis-data && mount --bind /data/documents-mirror /opt/jarvis-data",
+        f"install -d -o 1000 -g 1000 {workspace}/vault && echo remembered > {workspace}/vault/note && chmod 600 {workspace}/vault/note",
+        f"chown -R 1000:1000 {workspace} && ln -s /workspace/elsewhere {workspace}/link",
+    )
+
+    with subtest("jarvis-sync writes the documents, with the options its pushes use"):
+        laptop.succeed(on_laptop(
+            "mkdir -p d/keep d/skip && echo letter > d/keep/letter && chmod 600 d/keep/letter && echo no > d/skip/x && "
+            "rsync -az --delete --mkpath --exclude=skip/ d/ jarvis-sync:/finance/deep/ && "
+            "rsync -az --delete --delete-excluded --mkpath --include='/keep/***' --exclude='*' d/ jarvis-sync:/package/ && "
+            "rsync -az --mkpath d/keep/letter jarvis-sync:/claude-code/personal/ && "
+            "rsync -aI d/keep/letter jarvis-sync:/.last-sync && "
+            "rm d/keep/letter && rsync -az --delete --mkpath d/ jarvis-sync:/package/"))
+        assert server.succeed("stat -c '%u %g %a' /opt/jarvis-data/documents/finance/deep/keep/letter").strip() == "1000 1000 600"
+        server.succeed("test -e /opt/jarvis-data/documents/.last-sync")
+        server.fail("test -e /opt/jarvis-data/documents/package/keep/letter")
+
+    with subtest("its key does nothing else: no command, no reading back, no path outside, no tunnel"):
+        for attempt in ("ssh jarvis-sync id", "ssh jarvis-sync", "rsync -a jarvis-sync:/finance/ back/",
+                        "rsync -a d/ jarvis-sync:/../../../tmp/out/", "sftp jarvis-sync:/etc/passwd back",
+                        "ssh -i ~/.ssh/jarvis-sync -o IdentityAgent=none root@${address} id"):
+            laptop.fail(on_laptop(attempt + " </dev/null"))
+        server.fail("test -e /tmp/out")
+        laptop.fail(on_laptop("ssh -o ExitOnForwardFailure=yes -N -R 9999:localhost:22 jarvis-sync </dev/null"))
+
+    with subtest("the backup reads the whole workspace over sshfs, a private file and a symlink's target among it"):
+        laptop.succeed(on_laptop("mkdir mnt && sshfs -o ro,no_contain_symlinks jarvis-backup:/workspace mnt"))
+        assert laptop.succeed(on_laptop("cat mnt/vault/note; readlink mnt/link; stat -c %u mnt/vault/note")).split() == ["remembered", "/workspace/elsewhere", "1000"]
+        laptop.succeed(on_laptop("fusermount -u mnt || fusermount3 -u mnt"))
+
+    with subtest("its key does nothing else: no command, no writing, no other file of the server"):
+        status, said = laptop.execute(on_laptop("ssh jarvis-backup 'touch /tmp/ran' </dev/null 2>&1"))
+        server.fail("test -e /tmp/ran")
+        for request in ("put .ssh/config /workspace/planted", "rm /workspace/vault/note", "chmod 644 /workspace/vault/note",
+                        "get /etc/ssh/ssh_host_ed25519_key", "get /opt/jarvis-data/documents/.last-sync", "ls /proc/1/root/etc/ssh"):
+            laptop.fail(on_laptop(f"echo '{request}' | sftp -b - jarvis-backup"))
+        laptop.succeed(on_laptop("echo 'get /workspace/vault/note back' | sftp -b - jarvis-backup"))
+        assert server.succeed(f"cat {workspace}/vault/note; stat -c %a {workspace}/vault/note").split() == ["remembered", "600"]
   '';
 }
