@@ -61,11 +61,10 @@ def duration_of(audio: Path) -> float:
 
 
 def claude(system: str, prompt: str, schema: dict, model: str, progress: "Progress", what: str, effort: str = "") -> dict:
-    """One bare `claude -p` call (mx's `model-runs run --bare`) returning structured output."""
+    """One answer in the schema's shape, from mx's `model-runs`."""
     cmd = [
-        "model-runs", "run", "--site", "scribe", "--json", "--bare", "--",
-        "claude", "-p", "--model", model, *(["--effort", effort] if effort else []),
-        "--json-schema", json.dumps(schema), "--system-prompt", system,
+        "model-runs", "run", "--site", "scribe", "--json", "--bare", "--model", model, *(["--effort", effort] if effort else []),
+        "--schema", json.dumps(schema), "--system-prompt", system,
     ]
     LOG.write(f"claude: {what}, model {model}, prompt {len(prompt)} characters")
     started = time.monotonic()
@@ -73,16 +72,16 @@ def claude(system: str, prompt: str, schema: dict, model: str, progress: "Progre
         r = in_background(lambda: subprocess.run(cmd, input=prompt, capture_output=True, text=True),
                           lambda: progress.update(f"{what}, {hms(time.monotonic() - started)}"))
     except FileNotFoundError:
-        raise Failed("`model-runs` is not on PATH. Claude Code names the speakers and writes the notes through it; put the mx plugin's bin/ on PATH.")
+        raise Failed("`model-runs` is not on PATH. Claude names the speakers and writes the notes through it; put the mx plugin's bin/ on PATH.")
     again = "The transcription stays kept, so running again costs only the Claude calls."
     if r.returncode:
-        raise Failed(f"claude -p ({what}) exited {r.returncode}: {(r.stderr or r.stdout).strip()[-1500:]}. {again}")
+        raise Failed(f"the model run ({what}) exited {r.returncode}: {(r.stderr or r.stdout).strip()[-1500:]}. {again}")
     try:
         res = json.loads(r.stdout)
     except ValueError:
-        raise Failed(f"claude -p ({what}) answered with something other than JSON: {r.stdout[-800:]}. {again}")
+        raise Failed(f"the model run ({what}) answered with something other than JSON: {r.stdout[-800:]}. {again}")
     if res.get("is_error") or "structured_output" not in res:
-        raise Failed(f"claude -p ({what}) returned no structured output: {json.dumps(res)[:1500]}. {again}")
+        raise Failed(f"the model run ({what}) returned no structured output: {json.dumps(res)[:1500]}. {again}")
     LOG.write(f"claude: {what} done in {time.monotonic() - started:.1f} s, session {res.get('session_id', '?')}")
     progress.used(res)
     return res["structured_output"]
@@ -168,7 +167,7 @@ class Progress:
         LOG.write(f"paid for the transcription: {'' if usd is None else f'${usd:.4f}, '}{how}")
 
     def used(self, result: dict) -> None:
-        """A Claude call's models and tokens, from the result claude -p reports."""
+        """A Claude call's models and tokens, from its result."""
         self.calls.append(result)
         LOG.write(f"claude used {json.dumps(result.get('modelUsage', {}))}, list price ${result.get('total_cost_usd', 0):.4f}")
 
