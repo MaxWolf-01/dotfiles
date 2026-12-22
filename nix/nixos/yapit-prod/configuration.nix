@@ -5,7 +5,7 @@
 { pkgs, ... }:
 
 {
-  imports = [ ../hetzner-vps.nix ];
+  imports = [ ../server-vm.nix ];
 
   networking.hostName = "yapit-prod";
 

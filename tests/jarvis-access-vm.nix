@@ -10,7 +10,7 @@
 # test tier: make's tiers run *.test files only. The build fails unless every
 # check passes; -L prints them.
 #
-# The server has nix/nixos/hetzner-vps.nix's sshd and nix/nixos/jarvis/access.nix
+# The server has nix/nixos/server-vm.nix's sshd and nix/nixos/jarvis/access.nix
 # and sync.nix, with a directory in place of the encrypted volume (tests/jarvis-vm.nix has
 # that). The laptop has its real ssh config, the server's address aside, and
 # OpenSSH's software security key for a YubiKey (tests/sudo-touch/rig.nix): it
@@ -39,7 +39,7 @@ pkgs.testers.runNixOSTest {
   node.specialArgs = { self = flake; };
 
   nodes.server = { config, ... }: {
-    imports = [ tailnet disko.nixosModules.disko ../nix/nixos/hetzner-vps.nix ../nix/nixos/jarvis/access.nix ../nix/nixos/jarvis/sync.nix ];
+    imports = [ tailnet disko.nixosModules.disko ../nix/nixos/server-vm.nix ../nix/nixos/jarvis/access.nix ../nix/nixos/jarvis/sync.nix ];
     jarvisSync.key = public "sync";
     disko.enableConfig = false;
     boot.loader.grub.enable = lib.mkForce false;
