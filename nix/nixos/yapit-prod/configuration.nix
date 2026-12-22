@@ -9,6 +9,10 @@
 
   networking.hostName = "yapit-prod";
 
+  users.users.root.openssh.authorizedKeys.keys = [
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPyy5xWC5my4ZPkc7mUEPKi/SfqdUEeq12pMKo5D/D4p" # zephyrus
+  ];
+
   # The stack idles at about 6.5 of the 8 GB.
   swapDevices = [{ device = "/var/lib/swapfile"; size = 8 * 1024; }];
 

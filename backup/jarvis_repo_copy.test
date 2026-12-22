@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# tier: fast
+# Drive backup/jarvis_repo_copy.sh against a directory that rclone serves as rsync.net's forced command does, through
+# a stand-in for ssh. Run it directly; no framework. tests/jarvis-backup-vm.nix drives the real logins and restic.
+#
+# What max relies on: the copy keeps what it has whatever happens on rsync.net, takes over nothing damaged and mends
+# itself the run after, and a backup that stopped is a failure on record though the copy works.
+
+set -uo pipefail
+
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+. "$repo/tests/check.sh"
+needs rclone jq
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+export HOME="$scratch/home" RUN_LOG_DIR="$scratch/runs" REMOTE="$scratch/remote" PATH="$scratch/fakes:$PATH"
+copy="$HOME/data/restic/jarvis"
+mkdir -p "$HOME/data/restic" "$scratch/fakes" "$REMOTE"/{data/00,index,keys,snapshots}
+printf '#!/bin/sh\nexec rclone --config "" serve sftp --stdio --read-only "$REMOTE"\n' >"$scratch/fakes/ssh"
+printf '#!/bin/sh\n[ -z "${UNMOUNTED:-}" ]\n' >"$scratch/fakes/mountpoint"
+chmod +x "$scratch/fakes/"*
+
+fetch() { # what the run put on record, its exit status before it
+    local status
+    "$repo/backup/jarvis_repo_copy.sh" >/dev/null 2>&1; status=$?
+    echo "$status $(jq -r '"\(.outcome) \(.reason // "")"' "$RUN_LOG_DIR/jarvis-repo-copy.jsonl" 2>/dev/null | tail -1)"
+}
+put() { # a file named by its hash in a directory of the repository: put DIR TEXT
+    local name; name=$(sha256sum <<<"$2" | cut -d' ' -f1)
+    echo "$2" >"$REMOTE/$1/$name"
+    echo "$1/$name"
+}
+holds() { (cd "$1" && find . -type f ! -name '*.partial' -exec sha256sum {} + | sort -k2); }
+
+echo config >"$REMOTE/config"
+pack=$(put data/00 pack); put index index >/dev/null; put keys key >/dev/null; put snapshots snapshot >/dev/null
+
+check "with its disk not mounted, nothing is copied" "1 fail $HOME/data/restic is not mounted none" \
+    "$(UNMOUNTED=1 fetch) $([ -e "$copy" ] || echo none)"
+check "a whole repository is copied" "0 ok " "$(fetch)"
+check "...file for file" "$(holds "$REMOTE")" "$(holds "$copy")"
+
+for file in "$pack" config; do
+    before=$(holds "$copy")
+    cp -p "$REMOTE/$file" "$scratch/kept"; echo overwritten >"$REMOTE/$file"
+    check "${file%%/*} overwritten on rsync.net is a failure" "1 fail" "$(fetch | cut -d' ' -f1,2)"
+    check "...and the copy keeps what it had" "$before" "$(holds "$copy")"
+    cp -p "$scratch/kept" "$REMOTE/$file"
+done
+
+for dir in data/00 snapshots; do
+    file=$(put "$dir" "new in $dir"); [ "$dir" = snapshots ] || put snapshots "after $dir" >/dev/null
+    before=$(cd "$copy" && ls snapshots)
+    cp -p "$REMOTE/$file" "$scratch/kept"; echo half >"$REMOTE/$file"
+    check "a file of ${dir%%/*} that arrives damaged is a failure" "yes" \
+        "$(fetch | grep -q '^1 fail .*was not what its name says' && echo yes)"
+    check "...no snapshot is taken over with it" "$before" "$(cd "$copy" && ls snapshots)"
+    cp -p "$scratch/kept" "$REMOTE/$file"
+    check "...and once it is whole again the next run fetches it" "0 ok  $(holds "$REMOTE")" "$(fetch) $(holds "$copy")"
+done
+
+rm -rf "$copy"
+find "$REMOTE/snapshots" -type f -exec touch -d '3 days ago' {} +
+check "a newest snapshot 3 days old is a failure, on a first copy too" yes \
+    "$(fetch | grep -q "^1 fail Jarvis's newest snapshot is 3 days old, so his backup has stopped" && echo yes)"
+
+finish

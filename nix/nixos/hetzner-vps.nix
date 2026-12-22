@@ -34,7 +34,7 @@
           };
         };
         root = {
-          size = "100%";
+          size = lib.mkDefault "100%";
           content = { type = "filesystem"; format = "ext4"; mountpoint = "/"; };
         };
       };
@@ -76,9 +76,6 @@
       X11Forwarding = false;
     };
   };
-  users.users.root.openssh.authorizedKeys.keys = [
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPyy5xWC5my4ZPkc7mUEPKi/SfqdUEeq12pMKo5D/D4p" # zephyrus
-  ];
 
   virtualisation.docker = {
     enable = true;
