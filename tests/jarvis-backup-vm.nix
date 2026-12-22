@@ -62,7 +62,7 @@ pkgs.testers.runNixOSTest {
     workspace = "/var/lib/docker/volumes/jarvis_jarvis-workspace/_data"
     repo = "/home/zh5684/restic-jarvis"
     copy = "/home/max/data/restic/jarvis"
-    admin = "restic -o sftp.args='-i /root/admin' -r sftp:zh5684@zh5684.rsync.net:restic-jarvis --password-file /data/backup/password"
+    admin = "restic -o sftp.args='-i /root/admin' -r sftp:zh5684@zh5684.rsync.net:restic-jarvis --password-file /var/lib/jarvis-backup/password"
 
     def back_up():
         jarvis.succeed("systemctl start jarvis-backup")
@@ -80,10 +80,10 @@ pkgs.testers.runNixOSTest {
     storage.wait_for_unit("sshd.service")
     storage.wait_for_open_port(22)
     jarvis.succeed(
-        "install -d -m 700 /data/backup",
-        "install -m 600 ${keys}/push /data/backup/key", "install -m 600 ${keys}/admin /root/admin",
-        "echo kelp-ferry-7f3a > /data/backup/password",
-        "ssh-keyscan zh5684.rsync.net | tee /data/backup/known_hosts > /root/known", "install -D /root/known /root/.ssh/known_hosts",
+        "install -d -m 700 /var/lib/jarvis-backup",
+        "install -m 600 ${keys}/push /var/lib/jarvis-backup/key", "install -m 600 ${keys}/admin /root/admin",
+        "echo kelp-ferry-7f3a > /var/lib/jarvis-backup/password",
+        "ssh-keyscan zh5684.rsync.net | tee /var/lib/jarvis-backup/known_hosts > /root/known", "install -D /root/known /root/.ssh/known_hosts",
         f"mkdir -p {workspace}/.xdg/cache {workspace}/vault && echo remembered > {workspace}/vault/note && echo cached > {workspace}/.xdg/cache/x",
         f"{admin} init",
     )
@@ -101,8 +101,8 @@ pkgs.testers.runNixOSTest {
 
     with subtest("his key can neither delete nor overwrite a snapshot or its data"):
         before = storage.succeed(f"cd {repo} && find . -type f ! -path './locks/*' -exec sha256sum {{}} + | sort")
-        push = "${pkgs.openssh}/bin/ssh -i /data/backup/key -o UserKnownHostsFile=/data/backup/known_hosts zh5684@zh5684.rsync.net"
-        jarvis.fail(f"restic -o rclone.program='{push} serve' -r rclone: --password-file /data/backup/password forget latest --prune")
+        push = "${pkgs.openssh}/bin/ssh -i /var/lib/jarvis-backup/key -o UserKnownHostsFile=/var/lib/jarvis-backup/known_hosts zh5684@zh5684.rsync.net"
+        jarvis.fail(f"restic -o rclone.program='{push} serve' -r rclone: --password-file /var/lib/jarvis-backup/password forget latest --prune")
         jarvis.succeed(f"systemd-run --unit=served socat TCP-LISTEN:8000,bind=127.0.0.1,reuseaddr,fork EXEC:'{push} serve'")
         jarvis.wait_for_open_port(8000, "127.0.0.1")
         ask = "curl -s -m 20 --http2-prior-knowledge -o /dev/null -w '%{http_code}' http://127.0.0.1:8000"
@@ -116,7 +116,7 @@ pkgs.testers.runNixOSTest {
     with subtest("...nor run a command, nor reach another file there"):
         storage.succeed("install -o zh5684 -m 600 /dev/null /home/zh5684/other")
         jarvis.execute(f"timeout 4 {push} rm -rf other restic-jarvis </dev/null")
-        jarvis.fail("echo 'rm other' | timeout 10 sftp -b - -i /data/backup/key -o UserKnownHostsFile=/data/backup/known_hosts zh5684@zh5684.rsync.net")
+        jarvis.fail("echo 'rm other' | timeout 10 sftp -b - -i /var/lib/jarvis-backup/key -o UserKnownHostsFile=/var/lib/jarvis-backup/known_hosts zh5684@zh5684.rsync.net")
         storage.succeed(f"test -e /home/zh5684/other && test -e {repo}/config")
 
     with subtest("pc's copy is made without the password, and restores with it"):

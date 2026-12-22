@@ -11,8 +11,7 @@
 # check passes; -L prints them.
 #
 # The server has nix/nixos/server-vm.nix's sshd and nix/nixos/jarvis/access.nix
-# and sync.nix, with a directory in place of the encrypted volume (tests/jarvis-vm.nix has
-# that). The laptop has its real ssh config, the server's address aside, and
+# and sync.nix. The laptop has its real ssh config, the server's address aside, and
 # OpenSSH's software security key for a YubiKey (tests/sudo-touch/rig.nix): it
 # signs once /run/touch exists.
 let
@@ -135,7 +134,6 @@ pkgs.testers.runNixOSTest {
 
     # --- jarvis-sync, with nobody there to touch a key
     touching(False)
-    server.succeed("systemctl start --wait jarvis-data-dirs", "mkdir -p /opt/jarvis-data && mount --bind /data/documents-mirror /opt/jarvis-data")
 
     with subtest("jarvis-sync writes the documents, with the options its pushes use"):
         laptop.succeed(on_laptop(

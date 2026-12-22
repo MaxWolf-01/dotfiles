@@ -10,7 +10,7 @@ let
   mailbox = pkgs.writeScript "jarvis-mailbox" (builtins.readFile "${agents}/hypervisor/jarvis-mailbox");
 in
 {
-  imports = [ ../server-vm.nix ./data.nix ./access.nix ./sync.nix ./backup.nix ];
+  imports = [ ../server-vm.nix ./start.nix ./access.nix ./sync.nix ./backup.nix ];
 
   networking.hostName = "jarvis";
 

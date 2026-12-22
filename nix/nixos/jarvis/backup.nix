@@ -5,13 +5,13 @@
 # (backup/jarvis_repo_copy.sh) and notices when no new snapshot comes. That
 # limit, pruning and restoring: secrets/backup/README.md.
 #
-# /data/backup holds what the job needs and nothing else does: `key`, made on
+# /var/lib/jarvis-backup holds what the job needs and nothing else does: `key`, made on
 # this server and on no other machine, `password`, the repository's, and
 # `known_hosts`, the storage's.
 { pkgs, lib, ... }:
 
 let
-  dir = "/data/backup";
+  dir = "/var/lib/jarvis-backup";
   workspace = "/var/lib/docker/volumes/jarvis_jarvis-workspace/_data";
   # Restic reads the rest of a line as part of the pattern.
   excludes = pkgs.writeText "jarvis-backup-excludes" (lib.concatLines [
@@ -33,7 +33,6 @@ in
 {
   systemd.services.jarvis-backup = {
     description = "Back up Jarvis's workspace, append-only";
-    unitConfig.RequiresMountsFor = [ dir workspace ];
     wants = [ "network-online.target" ];
     after = [ "network-online.target" ];
     path = [ pkgs.restic pkgs.openssh ];

@@ -32,8 +32,6 @@ in
       openssh.authorizedKeys.keys = [ ''command="${pkgs.rrsync}/bin/rrsync -wo -no-lock ${documents}",restrict ${config.jarvisSync.key}'' ];
     };
     users.groups.jarvis-sync.gid = uid;
-    systemd.services.jarvis-data-dirs.script = lib.mkAfter ''
-      ${pkgs.coreutils}/bin/install -d -m 755 -o ${toString uid} -g ${toString uid} /data/documents-mirror/documents
-    '';
+    systemd.tmpfiles.rules = [ "d ${documents} 0755 jarvis-sync jarvis-sync -" ];
   };
 }
