@@ -381,6 +381,23 @@ in
         User = "zh5684";
         BatchMode = "yes";
         StrictHostKeyChecking = "accept-new";
+        # The whole account, one touch per connection. Keys of their own, since
+        # the ones sudo takes sit in an agent forwarded to pc and xmg19.
+        IdentityFile = [ "~/.ssh/id_ed25519_sk_rsyncnet_keychain" "~/.ssh/id_ed25519_sk_rsyncnet_backup" ];
+        AddKeysToAgent = "no";
+      };
+      # A machine's own logins there, each held to one repository or to a
+      # listing: rsyncnet-<name> logs in with ~/.ssh/rsyncnet-<name>, which
+      # `rsyncnet-keys make` makes. Never into the agent: the backups over sftp
+      # skip while it is empty, and a key in it that opens nothing for them
+      # would turn that skip into a failure and a mail.
+      "rsyncnet-*" = {
+        HostName = "zh5684.rsync.net";
+        User = "zh5684";
+        BatchMode = "yes";
+        StrictHostKeyChecking = "accept-new";
+        IdentityFile = "~/.ssh/%n";
+        AddKeysToAgent = "no";
       };
       "a55 phone" = {
         HostName = "100.65.181.6";

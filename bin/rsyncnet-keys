@@ -1,0 +1,284 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["tyro"]
+# ///
+"""Who may log in to rsync.net, and what each login can do: its authorized_keys, generated from one file.
+
+The file is secrets/backup/rsyncnet-keys, one login per line; its header says what the columns mean. An access is
+what the login is held to:
+
+    push    an add-only restic server on one repository: it reads and adds, and can neither delete nor overwrite
+    list    the names and times of the account's directories, two levels deep
+    admin   the whole account, which only a key held on a YubiKey may have
+
+Examples:
+
+    rsyncnet-keys print
+    rsyncnet-keys make | rsyncnet-keys fill
+    ssh pc .dotfiles/bin/rsyncnet-keys make | rsyncnet-keys fill
+    rsyncnet-keys install --dry-run
+"""
+
+import difflib
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Annotated, Iterator, NoReturn, Union
+
+import tyro
+from tyro.conf import subcommand
+
+KEYS_FILE = Path.home() / ".dotfiles/secrets/backup/rsyncnet-keys"
+SSH_DIR = Path.home() / ".ssh"
+SAVED = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "rsyncnet-keys"
+REMOTE = ".ssh/authorized_keys"
+LISTING = "rclone lsf --dirs-only -R --max-depth 2 --format tp --time-format RFC3339 ."
+PENDING = "-"
+PLAIN_KEY = r"ssh-ed25519 [A-Za-z0-9+/]+=*"
+YUBIKEY_KEY = r"sk-ssh-ed25519@openssh\.com [A-Za-z0-9+/]+=*"
+
+
+@dataclass(frozen=True)
+class Login:
+    access: str
+    repository: str
+    holder: str
+    key: str
+
+    @property
+    def key_file(self) -> Path:
+        """Where the holder's ssh looks for it: the `rsyncnet-*` block in nix/home/common.nix."""
+        return SSH_DIR / f"rsyncnet-{'list' if self.access == 'list' else self.repository.removeprefix('restic-')}"
+
+    @property
+    def options(self) -> str:
+        match self.access:
+            case "push":
+                return f'restrict,command="rclone serve restic --stdio --append-only ./{self.repository}" '
+            case "list":
+                return f'restrict,command="{LISTING}" '
+            case _:
+                return ""
+
+    def __str__(self) -> str:
+        return f"{self.access:<8}{self.repository:<18}{self.holder:<12}{self.key}"
+
+
+# --- the commands
+
+
+@dataclass(frozen=True)
+class Print:
+    """The authorized_keys the file gives. A login whose key is not made yet is left out, and named on stderr."""
+
+    def run(self) -> None:
+        print(authorized_keys(read_logins()), end="")
+
+
+@dataclass(frozen=True)
+class Make:
+    """Make this machine's keys that do not exist yet, and print its lines of the file with their public halves.
+
+    The private halves stay in ~/.ssh, without a passphrase, so that a backup waits for nobody."""
+
+    def run(self) -> None:
+        for login in read_logins():
+            if login.holder != os.uname().nodename or login.access == "admin":
+                continue
+            if not login.key_file.exists():
+                subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"{login.key_file.name}@{login.holder}",
+                                "-f", login.key_file], check=True, stdin=subprocess.DEVNULL)
+            public = subprocess.run(["ssh-keygen", "-y", "-f", login.key_file], check=True, capture_output=True, text=True)
+            print(replace(login, key=" ".join(public.stdout.split()[:2])))
+
+
+@dataclass(frozen=True)
+class Fill:
+    """Read lines of the file on stdin and put their keys into it. A line for a login the file does not have is refused."""
+
+    def run(self) -> None:
+        new = {(l.access, l.repository, l.holder): l for l in parse(sys.stdin.read(), "stdin")}
+        lines = KEYS_FILE.read_text().splitlines()
+        for number, line in enumerate(lines):
+            if login := parse_line(line, f"{KEYS_FILE}:{number + 1}"):
+                lines[number] = str(new.pop((login.access, login.repository, login.holder), login))
+        if new:
+            die(f"{KEYS_FILE} has no login {', '.join(' '.join(k) for k in new)}")
+        text = "\n".join(lines) + "\n"
+        check(parse(text, "the result"))
+        KEYS_FILE.write_text(text)
+
+
+@dataclass(frozen=True)
+class Install:
+    """Put the generated authorized_keys on rsync.net, and take it back if it does not let max in.
+
+    It logs in once and holds that session, saves the file it finds there, writes the new one, then logs in afresh. If
+    the fresh login fails, the held session puts the old file back. Each login takes a YubiKey touch."""
+
+    file: Path | None = None
+    """Install this file instead of the generated one: a saved copy, to go back."""
+    dry_run: bool = False
+    """Print the difference to the live file and change nothing."""
+
+    def run(self) -> None:
+        wanted = self.file.read_text() if self.file else authorized_keys(read_logins())
+        with session() as ssh:
+            live = remote(ssh, f"cat {REMOTE}")
+            print("".join(difflib.unified_diff(live.splitlines(True), wanted.splitlines(True), "live", "new"))
+                  or "rsync.net already has this file", flush=True)
+            if self.dry_run or live == wanted:
+                return
+            SAVED.mkdir(parents=True, exist_ok=True)
+            saved = SAVED / f"authorized_keys.{time.strftime('%Y%m%d-%H%M%S')}"
+            saved.write_text(live)
+            print(f"The file it replaces is saved. To go back: rsyncnet-keys install --file {saved}", flush=True)
+            try:
+                write(ssh, wanted)
+                print("Logging in afresh. Touch the YubiKey when it blinks.", flush=True)
+                fresh = remote(["ssh", "-o", "ControlPath=none", "rsyncnet"], f"cat {REMOTE}")
+                if fresh != wanted:
+                    raise RemoteError("the file read back is not the one written")
+            except (RemoteError, KeyboardInterrupt) as error:
+                write(ssh, live)
+                die(f"the new file does not work, so the old one is back: {error or 'interrupted'}")
+        print("Installed.")
+
+
+@dataclass(frozen=True)
+class Snapshots:
+    """When each repository last got or lost a snapshot, without opening any: `<repository><TAB><time>` a line.
+
+    Read through this machine's `list` key, for the repositories whose push key another machine holds."""
+
+    def run(self) -> None:
+        try:
+            listing = remote(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "rsyncnet-list"], LISTING)
+        except RemoteError as error:
+            die(str(error))
+        for line in listing.splitlines():
+            when, _, path = line.partition(";")
+            if path.endswith("/snapshots/"):
+                print(f"{path.removesuffix('/snapshots/')}\t{when}")
+
+
+@dataclass(frozen=True)
+class LoginMethods:
+    """The ways rsync.net offers to log in, one per line: anything beside `publickey` is a password by some name."""
+
+    def run(self) -> None:
+        asked = subprocess.run(["ssh", "-o", "PreferredAuthentications=none", "-o", "BatchMode=yes", "-o", "ControlPath=none",
+                                "rsyncnet", "true"], capture_output=True, text=True)
+        if not (offered := re.search(r"Permission denied \(([^)]*)\)", asked.stderr)):
+            die(f"rsync.net did not say how it lets anyone in: {asked.stderr.strip() or f'ssh exited {asked.returncode}'}")
+        print("\n".join(offered[1].split(",")))
+
+
+COMMANDS = {"print": Print, "make": Make, "fill": Fill, "install": Install, "snapshots": Snapshots,
+            "login-methods": LoginMethods}
+
+
+def main() -> None:
+    command = Union[tuple(Annotated[kind, subcommand(name, prefix_name=False)] for name, kind in COMMANDS.items())]
+    tyro.cli(command, description=__doc__).run()
+
+
+def die(message: str) -> NoReturn:
+    print(f"rsyncnet-keys: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+# --- the file
+
+
+def read_logins() -> list[Login]:
+    logins = parse(KEYS_FILE.read_text(), str(KEYS_FILE))
+    check(logins)
+    return logins
+
+
+def parse(text: str, where: str) -> list[Login]:
+    return [login for n, line in enumerate(text.splitlines(), 1) if (login := parse_line(line, f"{where}:{n}"))]
+
+
+def parse_line(line: str, where: str) -> Login | None:
+    if not (fields := line.partition("#")[0].split()):
+        return None
+    if len(fields) < 4:
+        die(f"{where}: expected '<access> <repository> <holder> <key>', got: {line}")
+    login = Login(*fields[:3], key=" ".join(fields[3:]))
+    if login.access not in ("push", "list", "admin"):
+        die(f"{where}: no access '{login.access}' (push, list or admin)")
+    if not re.fullmatch(r"restic-[a-z0-9-]+" if login.access == "push" else "-", login.repository):
+        die(f"{where}: a push login names a repository 'restic-<name>', any other '-', got: {login.repository}")
+    if not re.fullmatch(r"[a-z0-9-]+", login.holder):
+        die(f"{where}: bad holder '{login.holder}'")
+    kind = YUBIKEY_KEY if login.access == "admin" else PLAIN_KEY
+    if login.key != PENDING and not re.fullmatch(kind, login.key):
+        die(f"{where}: {login.access} takes {'a YubiKey-held sk-ssh-ed25519' if login.access == 'admin' else 'an ssh-ed25519'}"
+            f" key or '{PENDING}', got: {login.key}")
+    return login
+
+
+def check(logins: list[Login]) -> None:
+    keys = [login.key for login in logins if login.key != PENDING]
+    # sshd takes the first line a key is on, so a second one would grant nothing.
+    if twice := {key for key in keys if keys.count(key) > 1}:
+        die(f"one key is on two lines: {', '.join(twice)}")
+
+
+def authorized_keys(logins: list[Login]) -> str:
+    made = [login for login in logins if login.key != PENDING]
+    for login in logins:
+        if login.key == PENDING:
+            print(f"no key yet: {login.access} {login.repository} {login.holder}", file=sys.stderr)
+    if not any(login.access == "admin" for login in made):
+        die(f"{KEYS_FILE} has no admin key, so nobody could change the file again")
+    return "".join(f"{l.options}{l.key} {l.access}:{l.repository}@{l.holder}\n" for l in made)
+
+
+# --- rsync.net
+
+
+class RemoteError(Exception):
+    pass
+
+
+def remote(ssh: list[str], command: str, stdin: str = "") -> str:
+    done = subprocess.run([*ssh, command], input=stdin, capture_output=True, text=True)
+    if done.returncode:
+        raise RemoteError(done.stderr.strip() or f"'{command}' exited {done.returncode}")
+    return done.stdout
+
+
+def write(ssh: list[str], text: str) -> None:
+    """Beside the live file, then over it in one step, so no login ever meets half a file."""
+    remote(ssh, f"dd of={REMOTE}.new", text)
+    if remote(ssh, f"cat {REMOTE}.new") != text:
+        raise RemoteError("the upload arrived damaged")
+    remote(ssh, f"mv {REMOTE}.new {REMOTE}")
+
+
+@contextmanager
+def session() -> Iterator[list[str]]:
+    """One held login to the whole account. The ssh command it gives runs in it, and needs no key of its own."""
+    with tempfile.TemporaryDirectory() as scratch:
+        control = ["-o", f"ControlPath={scratch}/ssh"]
+        print("Logging in to rsync.net. Touch the YubiKey when it blinks.", flush=True)
+        if subprocess.run(["ssh", "-M", "-N", "-f", *control, "-o", "ControlPersist=no", "rsyncnet"]).returncode:
+            die("no login to rsync.net that may change it. It takes max's touch on a YubiKey plugged into this machine.")
+        try:
+            yield ["ssh", *control, "-o", "ControlMaster=no", "rsyncnet"]
+        finally:
+            subprocess.run(["ssh", *control, "-O", "exit", "rsyncnet"], capture_output=True)
+
+
+if __name__ == "__main__":
+    main()
