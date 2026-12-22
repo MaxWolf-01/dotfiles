@@ -63,11 +63,16 @@ done < <(ps -a -o ppid= -o pid= -o args=)
 
 # The command that resumes each running session someone sits at, by its pid. Where
 # mx is missing, a session's pane keeps its own command.
+# mx's own failure to list them saves nothing, so the last state, which has their
+# resumes, stays the one a restore reads.
 declare -A resume=()
+listed='[]'
+if adapters=$(mx-adapters); then
+    listed=$(python3 "$adapters/live-sessions" --released .release.json) || { echo "tmux-save: the running sessions could not be listed; the last save stands" >&2; exit 1; }
+fi
 while IFS=$d read -r pid id restore; do
     resume[$pid]=": session $id; $restore"
-done < <(adapters=$(mx-adapters) && python3 "$adapters/live-sessions" --released .release.json \
-    | jq -r '.[] | select(.interactive) | "\(.pid)\t\(.id)\t\(.restore)"')
+done < <(jq -r '.[] | select(.interactive) | "\(.pid)\t\(.id)\t\(.restore)"' <<<"$listed")
 
 # Grouped sessions: the first session of a group is the original and is saved
 # like any other; each later one becomes a grouped_session line pointing at it.
