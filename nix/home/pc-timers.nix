@@ -439,14 +439,14 @@ in
   };
 
   # --- mx plugin update ---
-  # Claude Code updates its plugins only when an interactive session starts,
+  # Claude Code updates its plugins only when an interactive session starts, agy never,
   # and max may open none on pc for weeks while the hub reads the plugin's files.
   # ~/.nix-profile/bin first, so claude is the wrapper in front of the real one
   # in ~/.local/bin; git is what the marketplace update fetches with.
 
   systemd.user.services.mx-plugin-update = {
     Unit = {
-      Description = "Update the mx plugin in max's Claude profiles";
+      Description = "Update the mx plugin in max's base harnesses";
       After = [ "network-online.target" ];
       Wants = [ "network-online.target" ];
     };
