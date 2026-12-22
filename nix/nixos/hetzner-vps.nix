@@ -76,6 +76,7 @@
       X11Forwarding = false;
     };
   };
+
   virtualisation.docker = {
     enable = true;
     autoPrune.enable = true;

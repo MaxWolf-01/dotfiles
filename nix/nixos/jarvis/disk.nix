@@ -17,7 +17,7 @@ let
       else
         cryptsetup open --key-file=- ${luks} data
       fi
-      systemctl start data.mount jarvis-data.target
+      systemctl start jarvis-data.target
       # For a restore, before he runs on what it brings back.
       if [ "''${1:-}" = --mount-only ]; then
         echo "jarvis: /data unlocked, Jarvis left down"
