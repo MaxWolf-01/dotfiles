@@ -26,12 +26,10 @@ import urllib.parse
 from functools import cache
 from pathlib import Path
 
-from check import BIN, bin_module, skip  # tests/ is on sys.path in every test that imports this
+from check import BIN, bin_module, mx_adapters  # tests/ is on sys.path in every test that imports this
 
-ADAPTERS = subprocess.run([BIN / "mx-adapters"], capture_output=True, text=True, check=False).stdout.strip()
-"""mx's adapters, which the hub reads every session through, found before a world moves HOME."""
-if not ADAPTERS:
-    skip("no mx with adapters/front_end.py on this host, which MX_ADAPTERS can name")
+ADAPTERS = str(mx_adapters())
+"""The hub reads every session through them; found before a world moves HOME."""
 os.environ["MX_ADAPTERS"] = ADAPTERS
 
 LOADS = itertools.count()
