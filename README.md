@@ -92,7 +92,7 @@ sudo reboot
 gh auth login -w
 ./setup secrets                # clones secrets repo, decrypts SSH key + secrets
 restore-working                # restore data from rsync.net backup
-./setup get_claude             # after restore to avoid .claude/ conflicts
+./setup get_claude             # after restore to avoid .claude/ conflicts; again for a new private skill
 ./setup get_agy                # max's instructions, status line and mx in agy
 ./setup get_pi                 # max's instructions in pi
 systemctl --user enable --now working-rsyncnet.timer working-pc.timer working-xmg19.timer # re-enable backups
