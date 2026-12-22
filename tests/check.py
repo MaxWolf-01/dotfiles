@@ -81,8 +81,9 @@ def mx_adapters() -> Path:
     """mx's adapters, in the agents checkout: $MX_ADAPTERS, else the worktree a dispatched run holds beside this one,
     else where every machine keeps it. Skips the file where there is none."""
     here = Path(__file__).resolve().parents[1]
-    places = [Path(os.environ.get("MX_ADAPTERS") or "/nonexistent"), here.parent / here.name.replace("dotfiles-", "agents-", 1) / "mx/adapters",
-              Path.home() / "repos/github/MaxWolf-01/agents/mx/adapters"]
+    named = os.environ.get("MX_ADAPTERS")
+    places = [Path(named)] if named else [here.parent / here.name.replace("dotfiles-", "agents-", 1) / "mx/adapters",
+                                          Path.home() / "repos/github/MaxWolf-01/agents/mx/adapters"]
     return next((p for p in places if (p / "base_harness.py").is_file()), None) or skip("no agents checkout to read a plan through")
 
 
