@@ -139,7 +139,7 @@ def notes(conv: dict, context: str = "", model: str = "opus", progress: Progress
                     f"Notes:\n{json.dumps(draft, ensure_ascii=False, indent=1)}\n\n"
                     f"Cited turns:\n{transcript_lines([by_id[i] for i in cited], lambda t: names[t['spk']])}",
                     ANALYSIS_SCHEMA, model, progress, "editing the notes")
-    # the model claude -p resolved the alias to, as its two results report it
+    # the model the alias resolved to, as its two results report it
     ids = sorted({u.get("canonicalModel", m) for r in progress.calls[-2:] for m, u in r.get("modelUsage", {}).items()})
     return {**fit_notes(edited, conv), "generated": {
         "model": model, **({"model_id": ", ".join(ids)} if ids else {}), "at": dt.datetime.now().isoformat(timespec="seconds")}}
