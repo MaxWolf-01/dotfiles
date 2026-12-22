@@ -47,7 +47,7 @@
     requestEncryptionCredentials = false;
   };
   # No cgroup counts the ARC; the cap bounds how much of what the workers'
-  # ceiling (memoryMax, above) leaves the rest of pc it can take. Of pc's 15.5G
+  # ceiling (memoryMax, above; GPU jobs count under it) leaves the rest of pc it can take. Of pc's 15.5G
   # that is 5.5G, and Jarvis's VM takes up to 3.5G of it, unswappable.
   boot.kernelParams = [ "zfs.zfs_arc_max=${toString (1024 * 1024 * 1024)}" ];
 

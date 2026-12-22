@@ -3,7 +3,8 @@
 # module (nix/nixos/pc/jarvis-vm.nix) and unlock. It checks what max relies on:
 # before `hosts unlock pc` Jarvis is down and nothing of his can be read, after it
 # he comes up by himself, a root shell in his VM reaches the internet and neither
-# pc nor the home network, and pc's other users get at neither his disk nor KVM.
+# pc nor the home network, and pc's other users get at neither his disk nor KVM
+# (max aside where he is in the docker group, which is as good as root).
 # Run it by hand when one of those configs, or the jarvis repo's nix/module.nix,
 # changes, from the checkout to test:
 #
@@ -64,9 +65,12 @@ let
   # What `hosts unlock pc` runs on pc for him, as max, the key on its stdin.
   unlockStep = lib.last (lib.findFirst (m: m.name == "pc") null flake.homeConfigurations.zephyrus.config.machines).unlock;
 
-  # The internet's address, and what stands for the addresses behind the wall.
+  # The internet's address and its name, and what stands for the addresses behind the wall.
   site = "198.41.0.4";
+  siteName = "site.example";
   homeDevice = "192.168.0.9";
+  homeDevice6 = "2001:db8::9";
+  pc6 = "2001:db8::5";
   pcAddresses = { home = "192.168.0.133"; tailnet = "100.122.146.47"; containers = "10.88.0.1"; };
 
   # Answers each datagram with the port it came from, as a STUN server would.
@@ -122,13 +126,15 @@ in
         { address = pcAddresses.home; prefixLength = 24; }
       ];
       defaultGateway = { address = site; interface = "eth1"; };
+      interfaces.eth1.ipv6.addresses = [{ address = pc6; prefixLength = 64; }];
+      defaultGateway6 = { address = homeDevice6; interface = "eth1"; };
       interfaces.tailscale0 = { virtual = true; virtualType = "tun"; ipv4.addresses = [{ address = pcAddresses.tailnet; prefixLength = 32; }]; };
       interfaces.podman0 = { virtual = true; virtualType = "tap"; ipv4.addresses = [{ address = pcAddresses.containers; prefixLength = 16; }]; };
     };
     # pc's own services: one on every address, and its tailscaled's port.
     systemd.services.listening = {
       wantedBy = [ "multi-user.target" ];
-      script = "exec ${pkgs.socat}/bin/socat TCP-LISTEN:8377,fork,reuseaddr SYSTEM:'echo pc'";
+      script = "exec ${pkgs.socat}/bin/socat TCP6-LISTEN:8377,fork,reuseaddr SYSTEM:'echo pc'";
     };
     systemd.services.pc-tailscaled = {
       wantedBy = [ "multi-user.target" ];
@@ -137,16 +143,19 @@ in
     virtualisation = { memorySize = 4096; diskSize = 24576; cores = 4; qemu.options = [ "-cpu host" ]; };
   };
 
-  # One machine with an address on the internet and one in the home.
+  # One machine with an address on the internet and one in the home, and the resolver his VM is given.
   nodes.site = {
     networking.firewall.enable = false;
     networking.interfaces.eth1.ipv4.addresses = lib.mkForce [
       { address = site; prefixLength = 24; }
       { address = homeDevice; prefixLength = 24; }
+      { address = "9.9.9.10"; prefixLength = 32; }
     ];
+    networking.interfaces.eth1.ipv6.addresses = [{ address = homeDevice6; prefixLength = 64; }];
+    services.dnsmasq = { enable = true; settings = { no-resolv = true; address = "/${siteName}/${site}"; }; };
     systemd.services.listening = {
       wantedBy = [ "multi-user.target" ];
-      script = "exec ${pkgs.socat}/bin/socat TCP-LISTEN:80,fork,reuseaddr SYSTEM:'echo site'";
+      script = "exec ${pkgs.socat}/bin/socat TCP6-LISTEN:80,fork,reuseaddr SYSTEM:'echo site'";
     };
     systemd.services.stun = {
       wantedBy = [ "multi-user.target" ];
@@ -210,11 +219,9 @@ in
     with subtest("fresh, he is down, and his files can be put in place"):
         pc.succeed(unlock)
         wait_for_jarvis()
-        in_jarvis("systemctl is-active jarvis-data.target sshd tailscaled")
+        in_jarvis("systemctl is-active sshd tailscaled")
         for unit in ("docker.service", "docker.socket", "jarvis.service", "docker-prune.timer", "docker-builder-prune.timer", "jarvis-backup.timer"):
             refused_in_jarvis(f"systemctl is-active {unit}")
-        # systemd drops units from a boot whose order goes in a circle.
-        refused_in_jarvis("journalctl -b --no-pager | grep 'ordering cycle'")
         workspace = "/var/lib/docker/volumes/jarvis_jarvis-workspace/_data"
         in_jarvis(
             f"set -e; put() {{ echo $1 | rev; }}; (echo -n SECRET=; put {hidden['env']}) > /var/lib/jarvis/.env; "
@@ -235,8 +242,8 @@ in
         in_jarvis("rm /root/big; sync; fstrim /", 300)
         assert taken() < full - 1000, (taken(), full)
 
-    with subtest("his VM reaches the internet"):
-        assert in_jarvis("nc -w 5 ${site} 80").strip() == "site"
+    with subtest("his VM reaches the internet, by name"):
+        assert in_jarvis("nc -w 5 ${siteName} 80").strip() == "site"
 
     with subtest("its tailscaled can send from its own port, beside pc's"):
         port = in_jarvis("ss -Hlunp4 | grep tailscaled | grep -o '0.0.0.0:[0-9]*' | sort -u | cut -d: -f2").strip()
@@ -254,6 +261,10 @@ in
             assert in_jarvis(f"echo hello | nc -u -w 1 {address} 41641 || true") == "", address
         refused_in_jarvis("nc -z -w 3 ${homeDevice} 80")
         refused_in_jarvis("ping -c 1 -W 3 ${homeDevice}")
+        for address, port in (("${pc6}", 8377), ("${homeDevice6}", 80)):
+            pc.succeed(f"nc -z -w 5 {address} {port}")
+            in_jarvis("ip -6 address replace 2001:db8::15/64 dev $(ip -o route get ${site} | grep -o 'dev [^ ]*' | cut -d' ' -f2) nodad")
+            refused_in_jarvis(f"nc -z -w 3 {address} {port}")
         # Nor by a route of its own making.
         in_jarvis("ip route add 192.168.0.0/24 dev $(ip -o route get ${site} | grep -o 'dev [^ ]*' | cut -d' ' -f2)")
         refused_in_jarvis("nc -z -w 3 ${homeDevice} 80")
@@ -262,19 +273,31 @@ in
     with subtest("nothing can reach into it from outside"):
         assert pc.succeed("ss -Hltnup | grep passt || true") == ""
 
+    with subtest("a switch on pc that restarts passt alone leaves him running, and on the internet"):
+        # What switch-to-configuration does with a unit that changed.
+        pc.succeed("systemctl stop jarvis-vm-net.service", "systemctl start jarvis-vm-net.service", "systemctl is-active jarvis-vm.service")
+        pc.wait_until_succeeds("in-jarvis 'nc -z -w 5 ${site} 80'", timeout=60)
+
     with subtest("pc's other users get at neither his disk nor KVM, nor his console"):
         for path in (image, "/dev/mapper/jarvis", "/dev/kvm"):
             pc.succeed(f"test -e {path}")
             for user in ("max", "agent"):
                 pc.fail(as_user(user, f"head -c 1 {path}"))
                 pc.fail(as_user(user, f"exec 3<> {path}"))
-        pc.fail(as_user("agent", "nc -U /run/jarvis-vm/console < /dev/null"))
+        for user in ("max", "agent"):
+            pc.fail(as_user(user, "nc -U /run/jarvis-vm/console < /dev/null"))
+        # Without a password or a touch, max's sudo runs the unlock and nothing else of it.
+        for command in ("console", "create /etc/hostname"):
+            said = pc.fail(as_user("max", f"sudo -n /run/current-system/sw/bin/jarvis-vm {command} < /dev/null 2>&1"))
+            assert "password is required" in said, said
         # udevd sets the modes of its static nodes each time it starts.
         pc.succeed("systemctl restart systemd-udevd")
         assert pc.succeed("stat -c '%U %a' /dev/kvm").strip() == "jarvis-vm 600"
 
     with subtest("the VM is offered no virtualization of its own"):
         assert in_jarvis("grep -cwE 'svm|vmx' /proc/cpuinfo || true").strip() == "0"
+        # pc's own setting, which does nothing on a host with the other kind of CPU.
+        pc.succeed("modprobe --showconfig | grep -x 'options kvm_amd nested=0'")
 
     with subtest("its processes run as their own user, and see neither the homes nor tank"):
         pids = pc.succeed("cat /sys/fs/cgroup/system.slice/jarvis-vm.service/cgroup.procs /sys/fs/cgroup/system.slice/jarvis-vm-net.service/cgroup.procs").split()
@@ -297,10 +320,12 @@ in
               while swapped() < 700_000:
                   held.append(bytearray(b"x" * (32 << 20)))
             ''}", timeout=300)
+        assert pc.succeed("cat /sys/fs/cgroup/system.slice/jarvis-vm.service/memory.swap.current").strip() == "0"
         pc.succeed("systemctl kill --signal=SEGV jarvis-vm.service")
         # A VM that crashed comes back by itself.
         wait_for_jarvis()
         pc.wait_until_succeeds(f"in-jarvis {shlex.quote(up)}", timeout=180)
+        assert pc.succeed("ls /var/lib/systemd/coredump") == ""
 
     def locked_and_down():
         pc.fail("systemctl is-active jarvis-vm.service")

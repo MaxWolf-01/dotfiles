@@ -73,7 +73,7 @@ let
             cryptsetup open --key-file=- --allow-discards ${image} jarvis
           fi
           systemctl start jarvis-vm.service
-          echo "jarvis: disk unlocked, his VM is running"
+          echo "jarvis: disk unlocked, his VM is starting"
           ;;
         "console 1")
           echo "jarvis-vm: Ctrl-] leaves the console; Enter shows its prompt" >&2
@@ -128,7 +128,9 @@ in
 
   systemd.services.jarvis-vm = {
     description = "Jarvis's VM";
-    requires = [ "jarvis-vm-net.service" ];
+    # Not `requires`: a switch that restarts passt alone would stop the VM for good,
+    # where QEMU takes the new passt by itself.
+    wants = [ "jarvis-vm-net.service" ];
     after = [ "jarvis-vm-net.service" ];
     serviceConfig = confined // {
       ExecStart = toString [
