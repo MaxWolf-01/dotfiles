@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Drop the snapshots a repository's retention no longer keeps, and the data only they held.
 #
-# Usage: restic-prune [--dry-run] <unit|target>...
+# Usage: restic-prune [--dry-run] [--allow-backdated] <unit|target>...
 #
 #   restic-prune rsyncnet                              every rsync.net repository
 #   restic-prune working-rsyncnet                      one repository
@@ -15,9 +15,22 @@
 # one touch, on zephylux, for the whole run: when the key blinks.
 #
 # Retention is the keep_within* durations in the dataset's _common. Whoever holds
-# a machine that backs up can add snapshots, back-dated ones too, and one planted
-# late on a day takes that day's place. Before pruning, look for planted ones:
-# *Prune* in secrets/backup/README.md.
+# a machine that backs up can add a snapshot with any date, and one planted late
+# on a day takes that day's place. So a repository on rsync.net is refused, and
+# nothing in it pruned, while it holds a snapshot whose own time is more than 24
+# hours from when rsync.net received its file. The refusal names the snapshots.
+#
+# restic dates a snapshot when the run starts and uploads it when the run ends,
+# so an honest gap is as long as the run: minutes, whatever the hour, retried
+# uploads included. 24 hours leaves room for a run that uploads some hundred GB,
+# and lets a planted snapshot reach back one day at most.
+#
+#   --allow-backdated   prune all the same, once each named snapshot is explained:
+#                       an upload that took days, `restic copy` or `restic
+#                       rewrite`, which keep the old time on a new file
+#
+# The copies on pc and xmg19 are not checked: who can write there can delete
+# there, and set a file's time.
 #
 # Each repository's run is recorded as <unit>-prune in the run log (bin/run-log),
 # which overdue-check reads against its bound; a dry run records nothing.
@@ -30,12 +43,16 @@ usage() { awk 'NR>1 && !/^#/{exit} NR>1{sub(/^# ?/,""); print}' "$0"; }
 bin_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 conf_dir="$HOME/.dotfiles/secrets/backup/restic"
 
+MAX_UPLOAD_GAP_S=$((24 * 3600))
+
 dry_run=false
+allow_backdated=false
 confs=()
 for arg in "$@"; do
     case $arg in
         -h|--help) usage; exit 0 ;;
         --dry-run) dry_run=true; continue ;;
+        --allow-backdated) allow_backdated=true; continue ;;
         -*) echo "restic-prune: unknown option: $arg" >&2; exit 2 ;;
     esac
     found=false
@@ -82,6 +99,27 @@ prune() (  # <conf>
         [ "$dry_run" = true ] || "$bin_dir/run-log" "$unit-prune" fail --reason "$1"
         exit 1
     }
+    # A line for each snapshot whose own time is far from its upload, or whose
+    # upload rsync.net does not list.
+    backdated() {
+        local listing snapshots when id own host
+        local -A uploaded=()
+        listing=$(ssh -o ControlPath="$socket" rsyncnet \
+            rclone lsf --format tp --time-format RFC3339 "${repo_path#rclone:}/snapshots" 2>"$log") || return 1
+        snapshots=$(restic_repo snapshots --json --no-lock 2>"$log") || return 1
+        while IFS=';' read -r when id; do
+            [ -z "$id" ] || uploaded[$id]=$when
+        done <<<"$listing"
+        while read -r id own host; do
+            [ -n "$id" ] || continue
+            when=${uploaded[$id]:-}
+            if [ -n "$when" ]; then
+                local gap=$(( $(date -d "$when" +%s) - $(date -d "$own" +%s) ))
+                [ "${gap#-}" -gt "$MAX_UPLOAD_GAP_S" ] || continue
+            fi
+            echo "  ${id:0:8} of $host says $(date -d "$own" '+%F %T'), uploaded ${when:-at no known time}"
+        done < <(jq -r '.[] | "\(.id) \(.time) \(.hostname)"' <<<"$snapshots")
+    }
     for var in keep_within keep_within_daily keep_within_weekly keep_within_monthly; do
         [ -n "${!var:-}" ] || fail_out "missing config variable $var"
     done
@@ -91,6 +129,13 @@ prune() (  # <conf>
         --keep-within-weekly "$keep_within_weekly" --keep-within-monthly "$keep_within_monthly")
 
     echo "== $unit ($repo_path)"
+    if [[ "$repo_path" == rclone:* ]] && [ "$allow_backdated" = false ]; then
+        suspects=$(backdated) || fail_out "could not compare snapshot times with upload times: $(tail -1 "$log")"
+        if [ -n "$suspects" ]; then
+            echo "$suspects" >&2
+            fail_out "refused: $(wc -l <<<"$suspects") snapshot(s) dated more than $((MAX_UPLOAD_GAP_S / 3600)) h from their upload. Explain each, then: restic-prune --allow-backdated $unit"
+        fi
+    fi
     if [ "$dry_run" = true ]; then
         restic_repo forget --dry-run --no-lock "${policy[@]}" || fail_out "restic forget --dry-run exited $?"
         exit 0
