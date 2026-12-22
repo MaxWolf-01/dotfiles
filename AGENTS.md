@@ -211,7 +211,7 @@ reads from the copy `jarvis-sync` ships. The backup key stays on the laptop.
 
 ## Pictures
 
-`picture-store` keeps the index of the phone's files on pc, keyed by content hash; `picture-index-ship` (hourly, pc) pushes a copy of it to Jarvis's container and `picture-index-pull` (hourly, zephylux) copies it to the laptop, where `lifelog pictures` reads it; `lifelog pictures --help` says how to search it.
+`picture-store` keeps the index of the phone's files on pc, keyed by content hash; `picture-index-ship` (hourly, pc) pushes a copy of it to Jarvis's container and `picture-index-pull` (hourly, zephylux) copies it to the laptop. On the laptop `lifelog pictures` searches pc's index itself, over ssh, and reads the copy only with `LIFELOG_PICTURES=copy`; `lifelog pictures --help` says how to search it.
 
 ## Recordings
 
