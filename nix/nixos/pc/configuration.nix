@@ -20,6 +20,7 @@
       ];
     })
     ./container-hub.nix
+    ./ratings.nix
     ./host-unlock.nix
     ../host-recorder.nix
     ./hardware-alerts.nix
