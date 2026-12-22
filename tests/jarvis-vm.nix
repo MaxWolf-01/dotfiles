@@ -40,6 +40,9 @@ let
   };
 
   key = "the-volumes-key";
+  # What `hosts unlock jarvis` runs on him, the key on its stdin.
+  receive = lib.escapeShellArgs (lib.concatMap (step: step.run)
+    (lib.findFirst (m: m.name == "jarvis") null flake.homeConfigurations.zephyrus.config.machines).unlock);
   host = nixpkgs.lib.nixosSystem {
     system = "x86_64-linux";
     specialArgs = { self = flake; inherit agents; };
@@ -65,7 +68,7 @@ let
 
   checks = ''
     markers = {name: f"private-{name}-7f3a" for name in ("memory", "letter", "auth", "env", "tmp", "journal")}
-    unlock = "printf %s ${key} | host-unlock-receive"
+    unlock = "printf %s ${key} | ${receive}"
     up = "docker exec jarvis-jarvis-1 cat /workspace/memory"
 
     def on_disk(*texts):

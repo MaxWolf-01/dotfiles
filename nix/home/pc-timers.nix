@@ -472,7 +472,7 @@ in
   };
 
   # --- Jarvis's backup repository, rsync.net → PC ---
-  # He pushes it there at 3 himself (nix/nixos/jarvis/backup.nix). The copy is on
+  # He pushes it there himself, some hours earlier (nix/nixos/jarvis/backup.nix). The copy is on
   # tank/max/restic, which the cold disks carry.
 
   systemd.user.services.jarvis-repo-copy = {
@@ -485,7 +485,7 @@ in
     Service = {
       Type = "oneshot";
       TimeoutStartSec = "6h";
-      Environment = [ "PATH=${lib.makeBinPath (with pkgs; [ bash coreutils findutils gnugrep gawk jq openssh rclone ])}" ];
+      Environment = [ "PATH=${lib.makeBinPath (with pkgs; [ bash coreutils findutils gnugrep gnused gawk jq openssh rclone util-linux ])}" ];
       ExecStart = "${dotfiles}/backup/jarvis_repo_copy.sh";
     };
   };

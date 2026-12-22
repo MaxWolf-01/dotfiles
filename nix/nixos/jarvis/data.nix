@@ -4,8 +4,8 @@
 # jarvis-data.target alone mounts his data and leaves him down.
 #
 # The services keep the paths they know, each bound to its directory on /data,
-# so what reads them from another machine (the backups, the hypervisor's
-# mailbox) needs to know nothing of the volume.
+# so what reaches them from another machine (the push of the documents, the
+# hypervisor's mailbox) needs to know nothing of the volume.
 { config, pkgs, lib, utils, ... }:
 
 let
