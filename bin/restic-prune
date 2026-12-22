@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Drop the snapshots a repository's retention no longer keeps, and the data only they held.
+#
+# Usage: restic-prune [--dry-run] <unit|target>...
+#
+#   restic-prune rsyncnet                              every rsync.net repository
+#   restic-prune working-rsyncnet                      one repository
+#   ssh pc .dotfiles/bin/restic-prune pc xmg19         the copies on pc and xmg19
+#   restic-prune --dry-run rsyncnet                    list what would go, delete nothing
+#
+# A unit is <dataset>-<target>, after secrets/backup/restic/<dataset>/<target>.conf;
+# a target alone is every dataset's repository there.
+#
+# rsync.net lets only a login held on a YubiKey delete, so its repositories need
+# one touch, on zephylux, for the whole run: when the key blinks.
+#
+# Retention is the keep_within* durations in the dataset's _common. Whoever holds
+# a machine that backs up can add snapshots, back-dated ones too, and one planted
+# late on a day takes that day's place. Before pruning, look for snapshots no run
+# log knows: /backup-audit.
+#
+# Each repository's run is recorded as <unit>-prune in the run log (bin/run-log),
+# which overdue-check reads against its bound; a dry run records nothing.
+# Exits 1 when a repository could not be pruned, 2 on a bad argument.
+
+set -uo pipefail
+
+usage() { awk 'NR>1 && !/^#/{exit} NR>1{sub(/^# ?/,""); print}' "$0"; }
+
+bin_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+conf_dir="$HOME/.dotfiles/secrets/backup/restic"
+
+dry_run=false
+confs=()
+for arg in "$@"; do
+    case $arg in
+        -h|--help) usage; exit 0 ;;
+        --dry-run) dry_run=true; continue ;;
+        -*) echo "restic-prune: unknown option: $arg" >&2; exit 2 ;;
+    esac
+    found=false
+    for conf in "$conf_dir"/*/*.conf; do
+        if [ "$("$bin_dir/restic-config-name" "$conf")" = "$arg" ] || [ "$(basename "$conf" .conf)" = "$arg" ]; then
+            confs+=("$conf")
+            found=true
+        fi
+    done
+    [ "$found" = true ] || { echo "restic-prune: no unit or target '$arg' under $conf_dir" >&2; exit 2; }
+done
+[ ${#confs[@]} -gt 0 ] || { usage >&2; exit 2; }
+
+work=$(mktemp -d)
+socket="$work/ssh"
+cleanup() {
+    [ ! -S "$socket" ] || ssh -o ControlPath="$socket" -O exit rsyncnet 2>/dev/null
+    rm -rf "$work"
+}
+trap cleanup EXIT
+
+# One connection for every rsync.net repository, so one touch covers them all.
+if grep -q '^repo_path="rclone:' "${confs[@]}"; then
+    echo "Touch the YubiKey when it blinks."
+    if ! ssh -M -N -f -o ControlPath="$socket" -o ControlPersist=no rsyncnet; then
+        echo "restic-prune: no login to rsync.net that may delete, so nothing was pruned. It takes max's touch on a YubiKey plugged into this machine." >&2
+        exit 1
+    fi
+fi
+
+# Runs in a subshell, so one config's values cannot leak into the next.
+prune() (  # <conf>
+    unit="$("$bin_dir/restic-config-name" "$1")"
+    source "$1"
+    [ -z "${repo_path_local:-}" ] || [ ! -d "$repo_path_local" ] || repo_path="$repo_path_local"
+    log="$work/$unit.log"
+
+    restic_repo() {
+        restic "$@" --repo "$repo_path" --password-command "$password_command" \
+            --option "rclone.program=ssh -o ControlPath=$socket rsyncnet rclone"
+    }
+    fail_out() {  # <reason>
+        echo "$unit: $1" >&2
+        [ "$dry_run" = true ] || "$bin_dir/run-log" "$unit-prune" fail --reason "$1"
+        exit 1
+    }
+    for var in keep_within keep_within_daily keep_within_weekly keep_within_monthly; do
+        [ -n "${!var:-}" ] || fail_out "missing config variable $var"
+    done
+    # By host alone: grouped by paths too, restic's default, an edited dirs.txt
+    # starts a second pool, and the first one's snapshots stay forever.
+    policy=(--group-by host --keep-within "$keep_within" --keep-within-daily "$keep_within_daily"
+        --keep-within-weekly "$keep_within_weekly" --keep-within-monthly "$keep_within_monthly")
+
+    echo "== $unit ($repo_path)"
+    if [ "$dry_run" = true ]; then
+        restic_repo forget --dry-run --no-lock "${policy[@]}" || fail_out "restic forget --dry-run exited $?"
+        exit 0
+    fi
+    started=$(date +%s)
+    before=$(restic_repo snapshots --json --no-lock 2>"$log" | jq length)
+    [[ "$before" =~ ^[0-9]+$ ]] || fail_out "could not read the repository: $(tail -1 "$log")"
+    restic_repo unlock 2>/dev/null
+    # A backup may hold the lock when this starts.
+    restic_repo forget --prune --retry-lock 30m "${policy[@]}" 2>&1 | tee "$log"
+    status=${PIPESTATUS[0]}
+    [ "$status" -eq 0 ] || fail_out "restic forget --prune exited $status: $(grep -m1 -E 'Fatal|failed|error' "$log" || tail -1 "$log")"
+    after=$(restic_repo snapshots --json --no-lock 2>/dev/null | jq length)
+    "$bin_dir/run-log" "$unit-prune" ok --stats "$(jq -n --argjson snapshots_before "$before" \
+        --argjson snapshots_after "${after:-null}" --argjson duration_s "$(( $(date +%s) - started ))" '$ARGS.named')"
+)
+
+failed=0
+for conf in "${confs[@]}"; do
+    prune "$conf" || failed=1
+done
+exit "$failed"
