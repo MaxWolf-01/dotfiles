@@ -63,12 +63,15 @@ done < <(ps -a -o ppid= -o pid= -o args=)
 
 # The command that resumes each running session someone sits at, by its pid. Where
 # mx is missing, a session's pane keeps its own command.
-# mx's own failure to list them saves nothing, so the last state, which has their
-# resumes, stays the one a restore reads.
+# Where mx fails to list them, or is missing under a last state that has their
+# resumes, nothing is saved, so that state stays the one a restore reads.
 declare -A resume=()
 listed='[]'
 if adapters=$(mx-adapters); then
     listed=$(python3 "$adapters/live-sessions" --released .release.json) || { echo "tmux-save: the running sessions could not be listed; the last save stands" >&2; exit 1; }
+elif grep -q "^pane$d.*$d:: session " "$dir/last" 2>/dev/null; then
+    echo "tmux-save: the last save has sessions to resume, which only mx can list; it stands until mx is back or $dir/last is removed" >&2
+    exit 1
 fi
 while IFS=$d read -r pid id restore; do
     resume[$pid]=": session $id; $restore"

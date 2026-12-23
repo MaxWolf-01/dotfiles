@@ -19,8 +19,8 @@
 # sessions' commits; curl fetches trellis on first use, and asks a page on
 # another origin whether it allows framing; the tracker it reads comes from the
 # newest mx plugin a base harness installed, and is a uv script too. mx's
-# adapters, which it reads every session through, come from where
-# bin/mx-adapters finds them. diffview, which renders a ticket's recorded
+# adapters, which it reads every session through, come from the agents
+# checkout: without mx/adapters/front_end.py there, the hub exits at its start. diffview, which renders a ticket's recorded
 # ranges, sits beside the hub in bin/.
 #
 # The hub types the user's answers into a session's tmux pane. It needs the
@@ -28,8 +28,8 @@
 # server's protocol, and that server's socket, which tmux.nix puts under
 # TMUX_TMPDIR=%t.
 #
-# Restart=always, not on-failure: the hub never exits on its own, so any exit,
-# a clean one included, leaves every agent's pages opening as plain tabs.
+# Restart=always, not on-failure: any exit, a clean one included, leaves every
+# agent's pages opening as plain tabs.
 #
 # A peer is another host's hub this one relays (the hub's --peer): every other
 # host that runs max's sessions (./machines.nix) trusted as much as this one
