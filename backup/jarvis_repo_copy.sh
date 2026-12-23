@@ -4,8 +4,8 @@
 #
 # Usage: jarvis_repo_copy.sh [--help]
 #
-# The login (`jarvis-repo` in nix/home/common.nix) may read that one directory
-# over sftp and nothing else. The copy only ever grows: what is deleted or
+# The login (`jarvis-repo` in nix/home/common.nix) runs one fixed rsync, which
+# sends that one directory and nothing else. The copy only ever grows: what is deleted or
 # overwritten on rsync.net stays here as it was.
 #
 # Restic names a file by its SHA-256, so the copy is checked without the
@@ -22,8 +22,12 @@ case ${1:-} in -h|--help) awk 'NR>1 && !/^#/{exit} NR>1{sub(/^# ?/,""); print}' 
 
 UNIT=jarvis-repo-copy
 MAX_AGE_HOURS=48
-from=':sftp,ssh="ssh jarvis-repo",shell_type=none,disable_hashcheck=true:'
+# The login's forced command on rsync.net is the server's half of exactly this call, written in
+# secrets/backup/README.md: an option that changes that half (`rsync -vv` prints it) has to change there too.
+pull=(rsync -rt jarvis-repo:)
 to=$HOME/data/restic/jarvis
+# What a run fetched waits here until it is known to be whole; a run cut off leaves it, and the next one goes on.
+incoming=$to.incoming
 run_log="$(cd "$(dirname "$(readlink -f "$0")")/../bin" && pwd)/run-log"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -37,41 +41,48 @@ fail() {
     log_run fail --reason "$1"
     exit 1
 }
-# --immutable: a file already here that rsync.net holds differently is an error, never an update.
-copy() {
-    rclone --config "" copy --immutable "$@" "$from" "$to" 2>"$work/err" ||
-        fail "copying from rsync.net failed: $(tail -1 "$work/err")"
+fetch() { # fetch FILTER...: what the copy lacks or holds differently
+    "${pull[@]}" --compare-dest="$to" "$@" "$incoming/" 2>"$work/err" ||
+        fail "copying from rsync.net failed: $(grep -v '^rsync' "$work/err" | tail -1) $(tail -1 "$work/err")"
 }
-# rclone writes a file under a .partial name first, and a run cut off leaves that behind.
-whole() {
-    local damaged
-    (cd "$to" && find "$@" -type f ! -name '*.partial' -printf '%f  %p\n' | sha256sum --check --quiet) >"$work/err" 2>&1 && return
+# rsync writes a file under a name with a leading dot first, which a run cut off leaves behind.
+whole() { # whole ROOT DIR...
+    local damaged root=$1; shift
+    (cd "$root" && mkdir -p "$@" && find "$@" -type f ! -name '.*' -printf '%f  %p\n') >"$work/names"
+    [ -s "$work/names" ] || return 0
+    (cd "$root" && sha256sum --check --quiet "$work/names") >"$work/err" 2>&1 && return
     damaged=$(sed -n 's/: FAILED$//p' "$work/err")
-    [ -z "$damaged" ] || (cd "$to" && xargs -d '\n' rm -f -- <<<"$damaged")
+    [ -z "$damaged" ] || (cd "$root" && xargs -d '\n' rm -f -- <<<"$damaged")
     fail "a file of the copy was not what its name says, so it was removed: $(head -1 "$work/err")"
 }
 
 start=$(date +%s)
 # The dataset the cold disks carry; without it the copy would land on the system disk.
 mountpoint -q "${to%/*}" || fail "${to%/*} is not mounted"
-# Asked of ssh itself first, since rclone does not pass its reason on.
-ssh jarvis-repo </dev/null >/dev/null 2>"$work/err" || fail "rsync.net could not be reached: $(tail -1 "$work/err")"
-# Named before the data is copied: everything these refer to was uploaded before them.
-rclone --config "" lsf -R --files-only --include '/{index,snapshots}/**' "$from" >"$work/named" 2>"$work/err" ||
-    fail "rsync.net could not be read: $(tail -1 "$work/err")"
-grep '^index/' "$work/named" >"$work/index" || fail "the repository on rsync.net has no index"
-grep '^snapshots/' "$work/named" >"$work/snapshots" || fail "the repository on rsync.net has no snapshot"
+mkdir -p "$to" "$incoming"
+# The index and the snapshots before the data: everything they refer to was uploaded before them.
+fetch --include='/index/***' --include='/snapshots/***' --exclude='*'
+fetch --exclude=/locks --exclude=/index --exclude=/snapshots
+whole "$incoming" data index keys snapshots
+# In the other order here, so that a snapshot is in the copy only with all it refers to.
+for part in config keys data index snapshots; do
+    [ -e "$incoming/$part" ] || continue
+    while IFS= read -r -d '' file; do
+        if [ ! -e "$to/$file" ]; then
+            mkdir -p "$(dirname "$to/$file")" && mv "$incoming/$file" "$to/$file"
+        elif ! cmp -s "$incoming/$file" "$to/$file"; then
+            rm -f "$incoming/$file"
+            fail "rsync.net holds another version of $file, which is here already and stays as it is"
+        fi
+    done < <(cd "$incoming" && find "$part" -type f ! -name '.*' -print0)
+done
+rm -rf "$incoming"
+whole "$to" data index keys snapshots
 
-copy --exclude '/{locks,index,snapshots}/**'
-copy --files-from "$work/index"
-whole data index keys
-copy --files-from "$work/snapshots"
-whole snapshots
-
-newest=$(find "$to/snapshots" -type f ! -name '*.partial' -printf '%T@\n' | sort -n | tail -1)
+newest=$(find "$to/snapshots" -type f ! -name '.*' -printf '%T@\n' | sort -n | tail -1)
 age=$(( ($(date +%s) - ${newest%.*}) / 3600 ))
 [ "$age" -le "$MAX_AGE_HOURS" ] ||
     fail "Jarvis's newest snapshot is $((age / 24)) days old, so his backup has stopped: ssh jarvis journalctl -u jarvis-backup (a touch), or pc has not been unlocked since its last boot (hosts unlock pc)"
 log_run ok --stats "$(jq -n --argjson duration_s $(($(date +%s) - start)) \
-    --argjson repo_snapshots "$(find "$to/snapshots" -type f ! -name '*.partial' | wc -l)" \
+    --argjson repo_snapshots "$(find "$to/snapshots" -type f ! -name '.*' | wc -l)" \
     --argjson repo_size "$(du -sb "$to" | cut -f1)" '$ARGS.named')"
