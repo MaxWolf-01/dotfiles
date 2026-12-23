@@ -136,7 +136,8 @@ See `docs/nixos-new-machine.md` (disko + nixos-facter + nixos-anywhere).
 `hosts` shows every worker user with its machine's live state, and its
 subcommands act on the machines (`hosts --help`). `hosts unlock <host>`, run on
 zephylux, unlocks what a rebooted xmg19 or pc keeps locked: run it whenever
-either was rebooted. What each one's unlock opens is its
+either was rebooted. Jarvis runs in a VM on pc (`nix/nixos/pc/jarvis-vm.nix`) and
+is down until pc is unlocked. What each one's unlock opens is its
 `unlock` in `nix/home/machines.nix`.
 
 ## sudo by a YubiKey touch

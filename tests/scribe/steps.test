@@ -21,6 +21,7 @@ Examples:
     tests/scribe/steps.test --only clock --keep
 """
 
+import contextlib
 import datetime as dt
 import email.parser
 import hashlib
@@ -28,6 +29,7 @@ import http.server
 import json
 import math
 import os
+import pty
 import re
 import shlex
 import subprocess
@@ -106,6 +108,8 @@ class Service(http.server.ThreadingHTTPServer):
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(handler) -> None:
                 body = handler.rfile.read(int(handler.headers["Content-Length"]))
+                if not handler.path.startswith("/v1/"):
+                    return handler.send_error(404)
                 message = email.parser.BytesParser().parsebytes(f"Content-Type: {handler.headers['Content-Type']}\r\n\r\n".encode() + body)
                 audio = next(p.get_payload(decode=True) for p in message.get_payload() if p.get_filename())
                 with tempfile.NamedTemporaryFile(suffix=".flac") as f:
@@ -145,6 +149,7 @@ class Work:
         self.stubs = stubs
         self.calls = root / "calls.log"
         self.calls.touch()
+        (root / "no-voices.json").write_text("[]")
         self.recordings = root / "recordings"
         self.recordings.mkdir()
         self.service = Service()
@@ -158,10 +163,21 @@ class Work:
                 "UV_OFFLINE": "1", **extra}
 
     def scribe(self, *args: str, stdin: str | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
-        (self.root / "no-voices.json").write_text("[]")
         r = subprocess.run([str(SCRIBE), *args], env=self.env(**(env or {})), input=stdin, capture_output=True, text=True, timeout=600)
         expect(r.returncode == 0, f"scribe {' '.join(args)} exited {r.returncode}: {(r.stderr or r.stdout)[-1500:]}")
         return r
+
+    def on_a_terminal(self, *args: str, env: dict | None = None) -> tuple[int, str]:
+        """scribe with a terminal as its stderr, as max runs it: its exit code and what the terminal was sent."""
+        ours, theirs = pty.openpty()
+        p = subprocess.Popen([str(SCRIBE), *args], env=self.env(**(env or {})), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=theirs)
+        os.close(theirs)
+        sent = b""
+        with contextlib.suppress(OSError):  # Linux reports the last writer closing a terminal as EIO
+            while chunk := os.read(ours, 65536):
+                sent += chunk
+        os.close(ours)
+        return p.wait(), sent.decode()
 
     def recording(self, rid: str, start: dt.datetime, lengths: list[float], running: bool = False, gaps: list[float] = (),
                   tone: int = 0, phone: bool = False) -> Path:
@@ -318,6 +334,24 @@ def reruns(w: Work) -> None:
     expect(len(paid) == 1 and "nothing" not in paid[0], f"one recording paid for before and one new: {paid}")
     expect("claude: 1 call\n" in r.stderr, f"one call is counted as {re.findall('claude: .*', r.stderr)}")
     expect(re.search(r"guests nobody named: Guest 1, Guest 2\n +scribe rename \S+ 'Guest 1=NAME'\n", r.stderr), f"make ended {r.stderr[-400:]}")
+
+
+@prop("on a terminal, make shows the upload and each Claude call as they run and ends each step on a line saying what came of it, "
+      "a second make says what is unchanged, and a failure's message has a line of its own")
+def terminal(w: Work) -> None:
+    w.recording("tty", DAY.replace(hour=21), [5.0], tone=900)
+    out = w.project("tty", 'recordings = ["tty"]\nwant = ["transcript", "notes", "clean"]\n')
+    code, sent = w.on_a_terminal("make", str(out))
+    expect(code == 0, f"make on a terminal exited {code}: {sent[-1500:]}")
+    for what in ("uploading ", "drafting the notes", "editing the notes", "cleaning turns "):
+        expect(what in sent, f"the terminal was never shown {what!r}: {sent!r}")
+    done = [re.sub(r"\033\[[\d;]*m", "", x).split() for x in re.findall(r"\033\[K(  \033\[32m✓.*)\r\n", sent)]
+    expect([x[1] for x in done] == ["words", "voices", "notes", "clean", "audio", "page"], f"the steps that ended with a tick: {done}")
+    expect(done[0][3:] == ["tty", "5", "words", "in", "0:05"], f"the words step said {done[0]}")
+    _, sent = w.on_a_terminal("make", str(out))
+    expect(sent.count("unchanged") == 5 and "✓" not in sent, f"a second make on a terminal said {sent!r}")
+    code, sent = w.on_a_terminal("make", str(out), "--again", "words", env={"SCRIBE_API_URL": w.service.url.replace("/v1/", "/refused/")})
+    expect(code == 1 and re.search(r"\n(\033\[1;31m)?scribe:(\033\[0m)? ElevenLabs answered 404", sent), f"a refused upload exited {code}: {sent[-1500:]!r}")
 
 
 @prop("a recording transcribed while it runs and again once it has ended sends no second twice, and no word is lost or doubled")

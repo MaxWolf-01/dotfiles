@@ -471,6 +471,35 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
+  # --- Jarvis's backup repository, rsync.net → PC ---
+  # He pushes it there himself, some hours earlier (nix/nixos/jarvis/backup.nix). The copy is on
+  # tank/max/restic, which the cold disks carry.
+
+  systemd.user.services.jarvis-repo-copy = {
+    Unit = {
+      Description = "Copy Jarvis's backup repository from rsync.net";
+      X-SwitchMethod = "keep-old";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      TimeoutStartSec = "6h";
+      Environment = [ "PATH=${lib.makeBinPath (with pkgs; [ bash coreutils findutils gnugrep gnused gawk jq openssh rsync util-linux diffutils ])}" ];
+      ExecStart = "${dotfiles}/backup/jarvis_repo_copy.sh";
+    };
+  };
+
+  systemd.user.timers.jarvis-repo-copy = {
+    Unit.Description = "Daily copy of Jarvis's backup repository";
+    Timer = {
+      OnCalendar = "*-*-* 06:00:00";
+      Persistent = true;
+      RandomizedDelaySec = "30m";
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
   # --- Overdue watchdog ---
   # The only scheduled alerter; what it watches and why is in bin/overdue-check.
   # No offset here: this host reaches its bounds first, and the laptop runs the

@@ -40,7 +40,7 @@ SCHEMA = {"type": "object", "required": ["turns"], "properties": {
 
 def clean(conv: dict, before: dict | None = None, context: str = "", model: str = "opus", effort: str = "low",
           progress: Progress | None = None, going_on: bool = False) -> dict:
-    progress = progress or Progress([])
+    progress = progress or Progress()
     turns = conv["turns"][:-1] if going_on else conv["turns"]
     names = labels(conv["speakers"])
     raw = [hashlib.sha256(json.dumps([t["id"], t["text"]]).encode()).hexdigest()[:16] for t in turns]

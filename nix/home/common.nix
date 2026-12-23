@@ -1,4 +1,7 @@
 { config, pkgs, lib, rime, system, ... }:
+let
+  jarvisAddress = "100.66.144.19";
+in
 {
   imports = [
     ./machines.nix
@@ -32,6 +35,13 @@
   # Ubuntu the result fails to load (DuckDB has no 3.15 wheel). Raise it once
   # DuckDB publishes wheels for the next version.
   xdg.configFile."uv/.python-version".text = "3.14\n";
+  # A release reaches uv two days after it is uploaded, as with npm below. uv writes
+  # the cooldown into every uv.lock it resolves, so a CI job that runs `uv sync
+  # --locked` without the same cooldown refuses that lock, unless the project's own
+  # pyproject.toml sets it too. One call skips it with `--exclude-newer 0d`.
+  xdg.configFile."uv/uv.toml".text = ''
+    exclude-newer = "2 days"
+  '';
   home.file.".vimrc".source =
     config.lib.file.mkOutOfStoreSymlink "${config.home.homeDirectory}/.dotfiles/vim/vimrc";
   home.file.".pythonrc".source =
@@ -351,8 +361,27 @@
         Port = 8022;
       };
       jarvis = {
-        HostName = "100.124.185.86";
+        HostName = jarvisAddress;
         User = "root";
+      };
+      # Logins of jobs nobody is there for, each by a key of its own that can do
+      # nothing but the job: the push of the documents (nix/nixos/jarvis/sync.nix),
+      # and pc's reading of Jarvis's backup repository (backup/jarvis_repo_copy.sh).
+      jarvis-sync = {
+        HostName = jarvisAddress;
+        User = "jarvis-sync";
+        IdentityFile = "~/.ssh/jarvis-sync";
+        IdentityAgent = "none";
+        BatchMode = "yes";
+        StrictHostKeyChecking = "accept-new";
+      };
+      jarvis-repo = {
+        HostName = "zh5684.rsync.net";
+        User = "zh5684";
+        IdentityFile = "~/.ssh/jarvis-repo";
+        IdentityAgent = "none";
+        BatchMode = "yes";
+        StrictHostKeyChecking = "accept-new";
       };
       yapit-prod = {
         HostName = "100.64.187.19";

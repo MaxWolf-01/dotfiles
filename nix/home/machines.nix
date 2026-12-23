@@ -143,7 +143,7 @@ in
         trust = 2;
         sessions = true;
         # The age key, the SSH key in the agent, the ZFS datasets, then copyparty
-        # and the backups' catch-up (../nixos/pc/host-unlock.nix).
+        # and the backups' catch-up (../nixos/pc/host-unlock.nix), and Jarvis's VM.
         unlock = [
           { run = [ "host-unlock-receive" "age-key" ]; ageKey = true; }
           { run = [ "host-unlock-receive" "ssh-key" ]; secret = "ssh-passphrase-pc"; }
@@ -151,6 +151,8 @@ in
           { run = [ "host-unlock-receive" "zfs" "general" ]; secret = "zfs-phone-general"; }
           { run = [ "host-unlock-receive" "zfs" "encrypted" ]; secret = "zfs-encrypted"; }
           { run = [ "host-unlock-receive" "finish" ]; }
+          # Last, so that his VM failing to open holds nothing else up.
+          { run = [ "host-unlock-receive" "jarvis" ]; secret = "jarvis-vm-luks"; }
         ];
         timers = "nix/home/pc-timers.nix";
         workers = [
