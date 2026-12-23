@@ -92,8 +92,9 @@
 #
 #   0  the command exited 0
 #   1  the command exited non-zero
-#   4  the runner died without writing a status line, after a killed pane, a
-#      reboot, or the OOM killer
+#   4  no status line will tell the end: the runner died without writing one,
+#      after a killed pane, a reboot, or the OOM killer, or the job was removed
+#      or replaced before the wait saw one
 #
 # Reach for --deadline first. It asks the one question you can always answer,
 # which is how long you are willing to go without looking:
@@ -113,8 +114,6 @@
 #                        you can predict exactly, like `loss=nan` or a server's
 #                        ready line. Picking the pattern by guesswork means you
 #                        wanted a deadline.
-#
-#   --interval SECS   how often to poll (default 5)
 #
 # Messages. A job started by an agent tells that agent how it goes, through
 # mx's `session-message`, found on the caller's PATH: once when it ends, and
@@ -171,7 +170,6 @@ state_root=${JOB_STATE_DIR:-$HOME/.local/state/jobs}
 
 die() { echo "job: $1" >&2; exit 64; }
 now() { date +%s; }
-usecs() { echo "${EPOCHREALTIME//[.,]/}"; }
 tmux() { command tmux ${JOB_TMUX_SOCKET:+-S "$JOB_TMUX_SOCKET"} "$@"; }
 iso() { date -Iseconds; }
 
@@ -200,7 +198,7 @@ metaval() { sed -n "s/^$1=//p" "$2" 2>/dev/null | head -1; }
 redact() {
     perl -pe 's{(?<![A-Za-z0-9+/=_])(?=[A-Za-z0-9+/=_]*\d)(?=[A-Za-z0-9+/=_]*[A-Za-z])[A-Za-z0-9+/=_]{32,}}{$& =~ /^[0-9a-f]{40}$/ ? $& : "[redacted]"}ge'
 }
-exit_of() { sed -n 's/.*exit=\([0-9]*\).*/\1/p' "$1"; }
+exit_of() { sed -n 's/.*exit=\([0-9]*\).*/\1/p' "$@"; }
 
 # running | done | gone. The status file is the runner's last act, which makes
 # it the only authority on a finished job; a live pid is what separates a job
@@ -231,10 +229,8 @@ cmd_run() {
     # A command that dies at once, as a server on a taken port does, is a
     # failed start, not a started job: the caller would otherwise go on to
     # measure whatever already holds the port.
-    for _ in $(seq 10); do
-        [ -f "$status" ] && break
-        sleep 0.1
-    done
+    ends_in 1
+    until_event job "$dir" ends "$ends"
     if [ -f "$status" ]; then
         if [ "$(exit_of "$status")" != 0 ]; then
             echo "job: $name failed at once  $(cat "$status")" >&2
@@ -270,18 +266,16 @@ cmd_call() {
     # The stopping trap goes in before the held signal is looked at, so no signal lands between the two.
     trap '( cmd_stop "$name" ) >/dev/null 2>&1; exit 130' INT TERM HUP
     [ -n "$interrupted" ] && { ( cmd_stop "$name" ) >/dev/null 2>&1; exit 130; }
-    pid=$(metaval pid "$meta")
-    ends=$(( $(usecs) + within * 1000000 ))
-    while [ ! -f "$status" ]; do
-        [ "$window" = 1 ] && [ "$(usecs)" -ge "$ends" ] && break
-        [ "$(metaval tty "$meta")" = 1 ] && break
-        if [ "$(job_state "$status" "$pid")" = gone ]; then
-            output "exit 4, " ""
-            echo "job: $name's runner $pid died without a status line" >&2
-            exit 4
-        fi
-        sleep 0.1
-    done
+    ends=
+    [ "$window" = 0 ] || ends_in "$within"
+    until_event job "$dir" asks 1 ends "$ends"
+    case $event in
+        gone)    output "exit 4, " ""
+                 echo "job: $name's runner $detail died without a status line" >&2
+                 exit 4 ;;
+        removed) echo "job: $name was removed before this call saw its end" >&2
+                 exit 4 ;;
+    esac
     trap - INT TERM HUP
     # Whichever of the call and the runner takes `claim` first says how the end is told: the runner, once its status
     # line is written, so the call returns the output; the call, once its window is over or the command waits for
@@ -323,6 +317,7 @@ output() {
 start() {
     [ -d "$cwd" ] || die "no such directory: $cwd"
     type -P tmux >/dev/null || die "tmux is not installed"
+    type -P perl >/dev/null || die "perl is not installed"
     [ -e "$dir" ] && retire
 
     mkdir -p "$dir" || die "cannot create $dir"
@@ -350,10 +345,8 @@ start() {
 
     # The runner writes meta within its first moments; its absence means the
     # line never ran, after a dead shell, a bad path, or the wrong pane.
-    for _ in $(seq 200); do
-        [ -s "$meta" ] && break
-        sleep 0.05
-    done
+    ends_in 10
+    until_event file "$meta" ends "$ends"
     if [ ! -s "$meta" ]; then
         tmux capture-pane -p -J -t "=$session:" -S -15 >&2
         tmux kill-session -t "=$session"
@@ -498,7 +491,8 @@ cmd_exec() {
         set +m
         # The runner gives tee up to 2 s to copy the last lines before the status
         # line says the job is done, without waiting on a child still writing.
-        for _ in $(seq 20); do kill -0 "$copy" 2>/dev/null && sleep 0.1 || break; done
+        ends_in 2
+        ! kill -0 "$copy" 2>/dev/null || until_event pid "$copy" ends "$ends"
     fi
     [ "$notifies" = 0 ] || as_caller notify withdraw "job-$name"
     [ -z "$reminder" ] || kill_tree "$reminder"
@@ -609,72 +603,49 @@ kill_tree() {
 # --- wait
 
 cmd_wait() {
-    stall= deadline= watch= interval=5 pid= name=
+    stall= deadline= watch= pid= name= ends=
     status= log=
     if [ $# -ge 1 ] && [ "${1:0:2}" != "--" ]; then
         paths "$1"; shift
         [ -d "$dir" ] || die "no job '$name' under $state_root"
-        pid=$(metaval pid "$meta")
     fi
     while [ $# -gt 0 ]; do
         case $1 in
-            --status)   status=${2:-};   shift 2 ;;
-            --log)      log=${2:-};      shift 2 ;;
-            --pid)      pid=${2:-};      shift 2 ;;
-            --stall)    stall=${2:-};    shift 2 ;;
-            --deadline) deadline=${2:-}; shift 2 ;;
-            --watch)    watch=${2:-};    shift 2 ;;
-            --interval) interval=${2:-}; shift 2 ;;
+            --status)   status=${2:-} ;;
+            --log)      log=${2:-} ;;
+            --pid)      pid=${2:-} ;;
+            --stall)    stall=${2:-} ;;
+            --deadline) deadline=${2:-} ;;
+            --watch)    watch=${2:-} ;;
             *) die "wait: unknown flag '$1'" ;;
         esac
+        shift 2 || die "wait: $1 needs a value"
     done
     [ -n "$status" ] || die "wait needs a job name or --status"
+    [[ $stall$deadline =~ ^[0-9]*$ ]] || die "wait: --stall and --deadline take whole seconds"
     [ -n "$log" ] || log=/dev/null
-    began=$(now)
-    # The first poll reads the log whole and every later one only the bytes
-    # since the last, so a log growing to gigabytes costs no more per poll than
-    # a small one, and --watch still means "the log contains this" rather than
-    # "this arrives after I asked" -- a server that printed its ready line
-    # before the wait was armed is the common case, not an edge one.
-    offset=0
-
-    while :; do
-        if [ -f "$status" ]; then
-            code=$(exit_of "$status")
-            verdict "done" "$(cat "$status")" "$log"
-            [ "${code:-1}" = 0 ] && exit 0 || exit 1
-        fi
-        if [ -n "$watch" ]; then
-            size=$(stat -c %s "$log" 2>/dev/null || echo 0)
-            if [ "$size" -gt "$offset" ]; then
-                if tail -c "+$((offset + 1))" "$log" 2>/dev/null | grep -qE -e "$watch"; then
-                    verdict "watch" "pattern matched: $watch" "$log"
-                    exit 3
-                fi
-                offset=$size
-            fi
-        fi
-        if [ -n "$stall" ]; then
-            quiet=$(( $(now) - $(stat -c %Y "$log" 2>/dev/null || now) ))
-            if [ "$quiet" -ge "$stall" ]; then
-                verdict "stalled" "nothing written to the log for ${quiet}s" "$log"
-                exit 2
-            fi
-        fi
-        if [ -n "$deadline" ] && [ $(( $(now) - began )) -ge "$deadline" ]; then
-            verdict "deadline" "not finished ${deadline}s into this wait" "$log"
-            exit 5
-        fi
-        if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
-            # The runner exits a moment after writing its status file, so one
-            # more look settles whether this is a clean finish or a real death.
-            sleep 2
-            [ -f "$status" ] && continue
-            verdict "gone" "runner $pid died without a status line" "$log"
-            exit 4
-        fi
-        sleep "$interval"
-    done
+    type -P perl >/dev/null || die "perl is not installed"
+    if [ -n "$watch" ]; then
+        grep -qE -e "$watch" </dev/null
+        [ $? -le 1 ] || die "wait: --watch takes an extended regex, not '$watch'"
+    fi
+    [ -z "$deadline" ] || ends_in "$deadline"
+    if [ -n "$name" ]; then what=(job "$dir"); else what=(file "$status" pid "$pid"); fi
+    until_event "${what[@]}" log "$log" watch "$watch" stall "$stall" ends "$ends"
+    case $event in
+        done)     verdict "done" "$detail" "$log"
+                  [ "$(exit_of <<<"$detail")" = 0 ] && exit 0 || exit 1 ;;
+        watch)    verdict "watch" "pattern matched: $watch" "$log"
+                  exit 3 ;;
+        stalled)  verdict "stalled" "nothing written to the log for ${detail}s" "$log"
+                  exit 2 ;;
+        deadline) verdict "deadline" "not finished ${deadline}s into this wait" "$log"
+                  exit 5 ;;
+        gone)     verdict "gone" "runner $detail died without a status line" "$log"
+                  exit 4 ;;
+        removed)  echo "gone  the job was removed or replaced before this wait saw its end"
+                  exit 4 ;;
+    esac
 }
 
 # The wake-up carries the answer: whoever armed the wait should not need a
@@ -685,6 +656,191 @@ verdict() { # <state> <detail> <log>
         echo "-- log tail"
         tail -n 10 "$3" | redact
     fi
+}
+
+# --- waiting on events
+
+# Sets `ends` to <secs> from now, in hundredths on the clock that runs on while the machine is suspended.
+ends_in() {
+    local up
+    read -r up _ < /proc/uptime
+    ends=$(( 10#${up/./} + $1 * 100 ))
+}
+
+# until_event <key> <value> ...: sleeps until what the waiter below is given happens, and sets `event` and `detail`.
+# In the background, as bash runs a trap during `wait` and not during a command in the foreground. A waiter that ends
+# without an answer was killed: all it goes by is on disk, so another takes over, after a pause that keeps a host out
+# of processes or memory from being asked for more in a loop.
+until_event() {
+    local said caller=$BASHPID
+    while :; do
+        exec {said}< <(waiter caller "$caller" "$@")
+        wait "$!"
+        event= detail=
+        read -r event detail <&"$said"
+        exec {said}<&-
+        [ -z "$event" ] || return 0
+        sleep 1
+    done
+}
+
+# Prints the first of these that holds, and ends; an empty value is a key not given:
+#   done <line>     the status line of the job in directory <job>, or the first line of <file>, is written
+#   asks            the <job> waits for input in its pane, where <asks> is given
+#   removed         <job> was removed or holds another run now, or <file>'s directory is gone
+#   gone <pid>      the job's runner, or process <pid>, ended without writing one
+#   watch           <log> holds a match of the extended regex <watch>
+#   stalled <secs>  <log> was last written <stall> seconds ago or more
+#   deadline        <ends> has passed
+# It ends with process <caller>, silent.
+waiter() {
+    # A caller's broken locale is not for perl to complain of in a call's output.
+    PERL_BADLANG=0 exec perl - "$@" <<'PERL'
+use strict;
+use Config;
+my %o = @ARGV;
+delete $o{$_} for grep { $o{$_} eq '' } keys %o;
+my ($job, $file, $pid, $log) = @o{qw(job file pid log)};
+$file = "$job/status" if $job;
+sub beside { my ($in) = shift =~ m{^(.*/)}s; $in // './' }
+my $dir = beside($file // '');
+
+# Seconds for which a wait goes without looking, in case the kernel failed to tell of an event, and for which it does
+# where the kernel refused to be asked at all, as with the user's inotify instances used up.
+my ($BACKSTOP, $REFUSED) = (60, 1);
+my $LOG_GAP = 0.5;   # seconds between two reads of a growing log
+my $SETTLE = 0.2;    # seconds an end without a status line has to hold: its files may be half moved or half removed
+my $START = 15;      # seconds a job may go without a runner: `start` gives it 10
+
+# Linux's numbers for calls perl has no function for; pidfd_open has one number everywhere.
+my ($INOTIFY_INIT1, $INOTIFY_ADD_WATCH, $TIMERFD_CREATE, $TIMERFD_SETTIME) =
+    $Config{archname} =~ /^x86_64/ ? (294, 254, 283, 286) : $Config{archname} =~ /^aarch64/ ? (26, 27, 85, 86) : ();
+my $PIDFD_OPEN = 434;
+my ($MODIFY, $CLOSE_WRITE, $MOVED_TO, $CREATE, $DELETE_SELF, $MOVE_SELF) = (0x2, 0x8, 0x80, 0x100, 0x400, 0x800);
+my $NONBLOCK_CLOEXEC = 0x80800;
+my ($BOOTTIME, $CLOEXEC) = (7, 0x80000);
+
+my $refused;
+sub fd { my $fd = shift; return $fd if $fd >= 0; $refused = 1; undef }
+sub notices { $INOTIFY_INIT1 ? fd(syscall $INOTIFY_INIT1, $NONBLOCK_CLOEXEC) : fd(-1) }
+sub on { my ($fd, $path, $mask) = @_; defined $fd and syscall($INOTIFY_ADD_WATCH, $fd, $path, $mask) < 0 and -e $path and $refused = 1 }
+
+# Processes, each by a pidfd, readable once it has ended.
+my %pidfd;
+sub ended {
+    my $p = shift;
+    return !-d "/proc/$p" if exists $pidfd{$p} && !defined $pidfd{$p};
+    if (!exists $pidfd{$p}) {
+        my $fd = syscall $PIDFD_OPEN, $p + 0, 0;
+        return 1 if $fd < 0 && !-d "/proc/$p";
+        $pidfd{$p} = fd($fd);
+        return 0 if !defined $pidfd{$p};
+    }
+    vec(my $r = '', $pidfd{$p}, 1) = 1;
+    select($r, undef, undef, 0) > 0;
+}
+
+sub up { open my $in, '<', '/proc/uptime' or die; (split ' ', <$in>)[0] }
+sub text { open my $in, '<', shift or return ''; local $/; <$in> // '' }
+
+# The log goes to one grep for the whole wait, which ends at a match. A last line still without its newline is given
+# one, so that a prompt counts, and is sent again once it has grown.
+my ($grep, $to, $sent, $line, $read) = (undef, undef, 0, 0, 0);
+sub matches {
+    if ($grep && waitpid($grep, 1) == $grep) {
+        my $rc = $?;
+        delete $pidfd{$grep};
+        return 1 if $rc == 0;
+        ($grep, $sent, $line) = (undef, 0, 0);
+    }
+    my $size = -s $log // 0;
+    return 0 if $size == $sent || up() < $read + $LOG_GAP;
+    if (!$grep) { $grep = open $to, '|-', 'grep', '-qE', '-e', $o{watch} or return 0; ended($grep); $to->autoflush }
+    local $SIG{PIPE} = 'IGNORE';   # grep ends at a match, with the rest unread
+    $read = up();
+    open my $in, '<:raw', $log or return 0;
+    $line = 0 if $size < $line;
+    seek $in, $line, 0;
+    my ($at, $last) = ($line, "\n");
+    while ($at < $size and my $n = read $in, my $part, $size - $at < 1 << 20 ? $size - $at : 1 << 20) {
+        print $to $part;
+        my $newline = rindex $part, "\n";
+        $line = $at + $newline + 1 if $newline >= 0;
+        $at += $n;
+        $last = substr $part, -1;
+    }
+    print $to "\n" if $last ne "\n";
+    $sent = $at;
+    0;
+}
+
+my $born = up();
+my @due;
+# What has happened, and whether it stands at the first look.
+sub look {
+    @due = ();
+    my $meta = $job ? text("$job/meta") : '';
+    my ($runner) = $meta =~ /^pid=(\d+)\n/;
+    $pid //= $runner if $job;
+    # Asked before the status line is looked for: a runner that has ended wrote it before.
+    my $ended = defined $pid && ended($pid);
+    if (defined $file) {
+        return ('removed', 0) if !-d $dir || $job && defined $pid && $runner != $pid;
+        if (-e $file) { my ($line) = text($file) =~ /^(.*)/; return ("done $line", $line ne '') }
+    }
+    return ('asks', 1) if $o{asks} && $meta =~ /^tty=(.*)/m && $1 eq '1';
+    return ('watch', 1) if defined $o{watch} && matches();
+    return ("gone $pid", !defined $file) if $ended;
+    if ($job && !defined $pid) { push @due, my $by = $born + $START; return ('gone (none)', 1) if up() >= $by }
+    if (defined $o{stall} and my $written = (Time::HiRes::stat($log))[9]) {
+        my $quiet = Time::HiRes::time() - $written;
+        return ('stalled ' . int $quiet, 1) if $quiet >= $o{stall};
+        push @due, up() + $o{stall} - $quiet;
+    }
+    if (defined $o{ends}) { return ('deadline', 1) if up() * 100 >= $o{ends}; push @due, $o{ends} / 100 }
+    ();
+}
+
+require Time::HiRes if defined $o{stall};
+require IO::Handle if defined $o{watch};
+my $files = defined $file ? notices() : undef;
+my $grows = defined $o{watch} ? notices() : undef;
+my $timer = $TIMERFD_CREATE ? fd(syscall $TIMERFD_CREATE, $BOOTTIME, $CLOEXEC) : fd(-1);
+my ($files_in, $grows_in, $settled);
+open $files_in, '<&=', $files if defined $files;
+open $grows_in, '<&=', $grows if defined $grows;
+while (1) {
+    exit if ended($o{caller}) || getppid != $o{caller};
+    # The kernel is asked to tell of a change before the look that would miss it.
+    on($files, $dir, $CREATE | $MOVED_TO | $DELETE_SELF | $MOVE_SELF);
+    for my $empty (grep { defined($_) && -e $_ && !-s _ } $file, $job && "$job/meta") { on($files, $empty, $MODIFY | $CLOSE_WRITE) }
+    if (defined $grows) {
+        on($grows, beside($log), $CREATE | $MOVED_TO) if !-e $log;
+        on($grows, $log, $MODIFY);
+    }
+    my ($event, $sure) = look();
+    if (defined $event) {
+        $settled //= up() + $SETTLE;
+        if ($sure || up() >= $settled) { print "$event\n"; exit }
+        push @due, $settled;
+    } else { undef $settled }
+
+    # A log still to be read is read once its gap is over, and more of it is no news until then.
+    my $unread = defined $o{watch} && (-s $log // 0) != $sent;
+    push @due, $read + $LOG_GAP if $unread;
+    my ($next) = sort { $a <=> $b } @due;
+    my $left = defined $next ? $next - up() : undef;
+    $left = 0.01 if defined $left && $left < 0.01;
+    # The timer runs on through a suspend, which select's own timeout does not.
+    syscall $TIMERFD_SETTIME, $timer, 0, pack('q4', 0, 0, int($left // 0), int(($left // 0) * 1e9) % 1e9), 0 if defined $timer;
+    my $look = $refused ? $REFUSED : $BACKSTOP;
+    $look = $left if !defined $timer && defined $left && $left < $look;
+    my $r = '';
+    vec($r, $_, 1) = 1 for grep { defined } $files, $timer, ($settled ? () : values %pidfd), ($unread ? () : $grows);
+    select $r, undef, undef, $look;
+    for my $in (grep { defined } $files_in, $grows_in) { 1 while sysread $in, my $told, 65536 }
+}
+PERL
 }
 
 # --- the rest
@@ -748,10 +904,12 @@ cmd_stop() {
     for group in $(job_groups "$pid"); do
         kill -TERM -- "-$group"
     done
-    for _ in $(seq 60); do
-        [ -f "$status" ] && { echo "stopped $name  $(cat "$status")"; return; }
-        sleep 0.5
-    done
+    ends_in 30
+    until_event job "$dir" ends "$ends"
+    case $event in
+        done)         echo "stopped $name  $detail"; return ;;
+        gone|removed) die "$name's runner ended without writing a status line" ;;
+    esac
     die "$name wrote no status line 30s after TERM; \`tmux attach -t $session\` shows what it is doing"
 }
 
