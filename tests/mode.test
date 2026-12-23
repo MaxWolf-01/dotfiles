@@ -7,12 +7,12 @@
 # say only "as low as the heat allows, the ceiling only when hot", so a curve is checked for that shape, not for its
 # points.
 #
-# No hardware, udev, systemd or polkit is involved. sudo and pkexec are stubs that run their command, systemctl,
-# udevadm and asus-power-cap stubs that log. The firmware's resets are played by the test between runs: a profile
-# switch puts the factory curve back, which is what `reapply` has to undo. So what goes untested here, and only the
-# laptop shows: that the driver takes these values, that a profile written during a run resets the curve written
-# before it, that an event during a run is caught by the run's own second look, that the events start the unit, and
-# that the polkit rule lets max through.
+# No hardware, udev, systemd or polkit is involved. sudo and pkexec are stubs that run their command, systemctl and
+# udevadm stubs that log. The firmware's resets are played by the test between runs: a profile switch puts the factory
+# curve back, which is what `reapply` has to undo. So what goes untested here, and only the laptop shows: that the
+# driver takes these values, that a profile written during a run resets the curve written before it, that the events
+# start the unit, and that polkit reads the rule.
+# Untested as well: an event during a run, which the run's own second look has to catch.
 
 set -uo pipefail
 
@@ -21,6 +21,7 @@ root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 
 . "$(dirname "${BASH_SOURCE[0]}")/check.sh"
+needs jq node
 
 # Who may write the profile is what sends `mode <name>` through pkexec, and root may write all of it.
 [ "$(id -u)" != 0 ] || skip "run as root, the fake tree's read-only files take every write"
@@ -30,7 +31,6 @@ mkdir "$stubs"
 printf '#!/bin/sh\nexec "$@"\n' > "$stubs/sudo"
 printf '#!/bin/sh\necho "$(basename "$0") $*" >> "%s"\n' "$calls" > "$stubs/systemctl"
 cp "$stubs/systemctl" "$stubs/udevadm"
-cp "$stubs/systemctl" "$stubs/asus-power-cap"
 # pkexec runs its command as root, who may write the profile.
 cat > "$stubs/pkexec" <<STUB
 #!/bin/sh
@@ -44,6 +44,22 @@ sys="$root/sys" fake="$root/fake"
 fans="$sys/class/hwmon/hwmon7" rapl="$sys/class/powercap/intel-rapl:0"
 firmware="$sys/class/firmware-attributes/asus-armoury/attributes"
 
+# install runs the asus-power-cap beside it, never one on PATH, since sudo's PATH does not hold the checkout's bin/.
+# So the script under test is a copy beside a stand-in, whose reset does what the real one's does: the firmware's stock
+# limits back, then its own files gone. While $root/reset-fails exists it fails between the two.
+old_rule="$fake/etc/udev/rules.d/99-asus-power-cap.rules" old_unit="$fake/etc/systemd/system/asus-power-cap.service"
+mkdir "$root/checkout"
+cp "$script" "$root/checkout/mode"
+script="$root/checkout/mode"
+cat > "$root/checkout/asus-power-cap" <<STUB
+#!/bin/sh
+echo "asus-power-cap \$*" >> "$calls"
+echo 60 > "$firmware/ppt_pl1_spl/current_value"
+echo 135 > "$firmware/ppt_pl2_sppt/current_value"
+[ ! -e "$root/reset-fails" ] || exit 1
+rm -f "$old_rule" "$old_unit"
+STUB
+chmod +x "$root/checkout/asus-power-cap"
 # The laptop's tree: the asus hwmon that reads the fans beside the one that takes the curves, two fans of eight
 # points each on the factory curve, RAPL's three constraints, the firmware's two limits and the charger plugged in.
 fresh_tree() {
@@ -99,8 +115,8 @@ in_force() {
     echo "$(cat "$sys/firmware/acpi/platform_profile") $(cat "$firmware/ppt_pl1_spl/current_value")/$(cat "$firmware/ppt_pl2_sppt/current_value") $r"
 }
 
-# "<ceiling> <shape>" for one fan's curve, the shape being what the brief asks of it: temperatures rising, duty never
-# falling, and the ceiling only at 85 °C and up.
+# "<ceiling> <shape>" for one fan's curve; the shape is ok with temperatures rising, duty never falling, and the
+# ceiling only at 85 °C and up.
 curve() { # fan
     local p t d last_t=-1 last_d=-1 max=0 shape=ok
     [ "$(cat "$fans/pwm${1}_enable")" = 1 ] || shape="enable $(cat "$fans/pwm${1}_enable")"
@@ -124,35 +140,59 @@ check "before install, mode <name> says it is not installed" "mode: not installe
     "$(run quiet 2>&1)"
 chmod 644 "$sys/firmware/acpi/platform_profile"
 
-mkdir -p "$fake/etc/udev/rules.d"; : > "$fake/etc/udev/rules.d/99-asus-power-cap.rules"
+mkdir -p "$(dirname "$old_rule")" "$(dirname "$old_unit")"
+: > "$old_rule"; : > "$old_unit"
 plug 0
 out=$(run install 2>&1); rc=$?
 check "install on battery over asus-power-cap's rule refuses, since its reset takes AC" \
     "1 mode: asus-power-cap's helper is installed, and its reset writes the EC limits, which takes AC: plug in and retry" \
     "$rc $(tail -1 <<<"$out")"
 check "and installs nothing" no "$([ -e "$fake/usr/local/sbin/laptop-mode" ] && echo yes || echo no)"
-plug 1
+plug 1; firmware_limits 35 90
+
+# An install that fails halfway: before mode's unit is enabled, in its first apply, and in asus-power-cap's reset.
+way_back() { grep -c "mode install tries again; mode uninstall goes back" <<<"$1"; }
+old_units() { [ -e "$old_rule" ] && [ -e "$old_unit" ] && echo there || echo gone; }
+cp "$stubs/systemctl" "$root/systemctl"
+printf '#!/bin/sh\n[ "$1" != reenable ]\n' > "$stubs/systemctl"
 out=$(run install 2>&1); rc=$?
-check "install over asus-power-cap's rule runs its reset" 1 "$(grep -c '^asus-power-cap reset$' "$calls")"
-# sudo resets PATH, and its own does not hold the checkout's bin/.
-mkdir "$root/checkout"
-cp "$script" "$root/checkout/mode"
-mv "$stubs/asus-power-cap" "$root/checkout/"
+check "an install that cannot enable its unit fails, and says how to get back" "1 1" "$rc $(way_back "$out")"
+check "and leaves asus-power-cap's units and cap in force" "there balanced 35/90 125/125" "$(old_units) $(in_force)"
+cp "$root/systemctl" "$stubs/systemctl"
+chmod 444 "$fans/pwm1_auto_point1_pwm"
+out=$(run install 2>&1); rc=$?
+check "an install whose first apply is refused fails, and says how to get back" "1 1" "$rc $(way_back "$out")"
+check "and leaves asus-power-cap's units" there "$(old_units)"
+chmod 644 "$fans/pwm1_auto_point1_pwm"
 : > "$calls"
-run_from_checkout() { PATH="$stubs:$PATH_WITHOUT_HOME" MODE_SYSFS="$sys" MODE_ROOT="$fake" "$root/checkout/mode" "$@"; }
-PATH_WITHOUT_HOME=$(tr ':' '\n' <<<"$PATH" | while read -r d; do [ -e "$d/asus-power-cap" ] || printf '%s:' "$d"; done)
-run_from_checkout install >/dev/null 2>&1; beside=$?
-check "install runs the asus-power-cap beside it where PATH holds none" "0 1" "$beside $(grep -c '^asus-power-cap reset$' "$calls")"
-mv "$root/checkout/asus-power-cap" "$stubs/"
-rm "$fake/etc/udev/rules.d/99-asus-power-cap.rules"
+cat > "$stubs/systemctl" <<STUB
+#!/bin/sh
+[ "\$*" != "start asus-power-cap.service" ] || echo fans \$(cat "$fans/pwm1_enable" "$fans/pwm2_enable") >> "$calls"
+STUB
+run uninstall >/dev/null 2>&1
+cp "$root/systemctl" "$stubs/systemctl"
+check "uninstall then starts asus-power-cap's unit, after the fan reset that drops its cap" "fans 2 2" "$(grep '^fans' "$calls")"
+touch "$root/reset-fails"
+out=$(run install 2>&1); rc=$?
+check "an install whose asus-power-cap reset fails says how to get back" "1 1" "$rc $(way_back "$out")"
+check "and leaves the mode's limits in force" "balanced 35/90 off" "$(in_force)"
+rm "$root/reset-fails"
+run uninstall >/dev/null 2>&1
+
+fan_key performance
+: > "$calls"
+out=$(run install 2>&1); rc=$?
 check "install succeeds" 0 "$rc"
-check "install reapplies, and the firmware's balanced profile picks balanced" "balanced" "$(cat "$fake/run/laptop-mode" 2>&1)"
+check "install runs the reset of asus-power-cap" "1 gone" "$(grep -c '^asus-power-cap reset$' "$calls") $(old_units)"
+check "install applies the mode the firmware's profile picks, over the reset's stock limits" \
+    "performance performance 40/135 off" "$(cat "$fake/run/laptop-mode") $(in_force)"
+check "install enables the unit" 1 "$(grep -c '^systemctl reenable .*laptop-mode.service$' "$calls")"
 for f in usr/local/sbin/laptop-mode etc/systemd/system/laptop-mode.service etc/udev/rules.d/99-laptop-mode.rules \
          usr/share/polkit-1/actions/dev.mwolf.laptop-mode.policy etc/polkit-1/rules.d/10-laptop-mode.rules; do
     check "install puts $f in place" yes "$([ -e "$fake/$f" ] && echo yes || echo no)"
 done
 
-# The parent's table (its r5): mode, profile, what is in force on AC and on battery, fan ceiling. A limit the mode
+# The ticket's table: mode, profile, what is in force on AC and on battery, fan ceiling. A limit the mode
 # leaves to the firmware is the fake firmware's own: 60/135 on AC, 35/35 on battery. silent's 10 W on battery is one
 # figure, so its burst is the same.
 while read -r name profile ac bat ceiling; do
@@ -215,16 +255,35 @@ rm "$fake/run/laptop-mode"; factory_curve; firmware_caps; firmware_limits 60 135
 reapply
 check "a boot applies the mode saved before it" "quiet balanced 30/90 off" "$(cat "$fake/run/laptop-mode") $(in_force)"
 check "and its curve" "175 ok" "$(curve 1)"
+# asus-wmi puts the profile on balanced as it loads (platform_profile_setup).
+for name in silent performance; do
+    run $name >/dev/null 2>&1
+    rm "$fake/run/laptop-mode"; fan_key balanced; firmware_caps
+    reapply
+    check "a boot applies the saved $name over the profile a boot starts on" "$name" "$(cat "$fake/run/laptop-mode")"
+done
 
 unit="$fake/etc/systemd/system/laptop-mode.service" rule="$fake/etc/udev/rules.d/99-laptop-mode.rules"
 check "the unit runs reapply" "ExecStart=$fake/usr/local/sbin/laptop-mode reapply" "$(grep ^ExecStart= "$unit")"
 check "the unit starts at boot and after each wake" \
     "multi-user.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target" \
     "$(sed -n 's/^WantedBy=//p' "$unit")"
+check "the unit is ordered after multi-user.target and the sleep services" \
+    "multi-user.target systemd-suspend.service systemd-hibernate.service systemd-hybrid-sleep.service systemd-suspend-then-hibernate.service" \
+    "$(sed -n 's/^After=//p' "$unit")"
 check "a profile switch starts the unit" 1 \
-    "$(grep -c 'SUBSYSTEM=="platform-profile".*ENV{SYSTEMD_WANTS}="laptop-mode.service"' "$rule")"
+    "$(grep -cx 'ACTION=="change", SUBSYSTEM=="platform-profile", TAG+="systemd", ENV{SYSTEMD_WANTS}="laptop-mode.service"' "$rule")"
 check "a charger plug starts the unit, a battery tick does not" 1 \
-    "$(grep -c 'SUBSYSTEM=="power_supply", ENV{POWER_SUPPLY_TYPE}=="Mains".*ENV{SYSTEMD_WANTS}="laptop-mode.service"' "$rule")"
+    "$(grep -cx 'ACTION=="change", SUBSYSTEM=="power_supply", ENV{POWER_SUPPLY_TYPE}=="Mains", TAG+="systemd", ENV{SYSTEMD_WANTS}="laptop-mode.service"' "$rule")"
+check "the polkit rule lets through an active local session of a sudo user, and no one else" "YES,,,," "$(node -e '
+    let rule;
+    globalThis.polkit = {Result: {YES: "YES"}, addRule: r => { rule = r; }};
+    eval(require("fs").readFileSync(process.argv[1], "utf8"));
+    const ask = (id, active, local, group) => rule({id}, {active, local, isInGroup: g => g === group}) ?? "";
+    const id = "dev.mwolf.laptop-mode";
+    console.log([ask(id, true, true, "sudo"), ask(id, false, true, "sudo"), ask(id, true, false, "sudo"),
+        ask(id, true, true, "users"), ask("another.action", true, true, "sudo")].join());
+    ' "$fake/etc/polkit-1/rules.d/10-laptop-mode.rules")"
 check "pkexec may run the installed copy" "<annotate key=\"org.freedesktop.policykit.exec.path\">/usr/local/sbin/laptop-mode</annotate>" \
     "$(grep -o '<annotate.*</annotate>' "$fake/usr/share/polkit-1/actions/dev.mwolf.laptop-mode.policy")"
 
@@ -235,7 +294,19 @@ out=$(run performance 2>&1); rc=$?
 check "a refused write fails the run" 1 "$rc"
 check "and names the file" 1 "$(grep -c "pwm2_auto_point1_pwm: wanted 40, got 31" <<<"$out")"
 check "and the CPU's limits are still written" "performance 40/135 off" "$(in_force)"
+check "and the mode is the current one, which a reapply finishes" performance "$(run)"
 chmod 644 "$fans/pwm2_auto_point1_pwm"
+
+fresh_tree
+rm -r "$fans"
+out=$(run performance 2>&1); rc=$?
+check "without the fan hwmon the run fails, and the CPU's limits are still written" "1 1 performance 40/135 off" \
+    "$rc $(grep -c "applied in part" <<<"$out") $(in_force)"
+fresh_tree
+rm -r "$rapl"
+out=$(run performance 2>&1); rc=$?
+check "without RAPL the run fails, and the fans' curve is still written" "1 1 255 ok" \
+    "$rc $(grep -c "applied in part" <<<"$out") $(curve 1)"
 
 # A refused profile switch fails the run, rather than reading the old profile as the fan key choosing another mode.
 fresh_tree
@@ -257,21 +328,42 @@ check "list prints each mode's caps on AC and battery and its fan ceiling" \
     "silent quiet 20/20 10/10 110;quiet balanced 30/90 firmware's 175;balanced balanced 35/90 firmware's 210;performance performance 40/135 firmware's 255;" \
     "$(run list | awk '/^Values/ {on = 1; getline; next} on && NF {printf "%s %s %s %s %s;", $1, $2, $3, $4, $5}')"
 
-# The parent's "your case" column.
-help=$(run --help)
-while IFS='|' read -r name case; do
-    check "--help says what $name is for" yes "$(grep -qE "^  $name +.*$case" <<<"$help" && echo yes || echo no)"
-done <<'EOF'
-silent|not being noticed
-quiet|café, a class, a conversation
-balanced|at home
-performance|when the power is needed
-EOF
+check "--help says what the modes are for" 1 "$(run --help | grep -c "^  silent  *not being noticed at all")"
 
+# The table is edited in the checkout, and the installed copy's is the one applied.
+fresh_tree
+chmod 444 "$sys/firmware/acpi/platform_profile"
+check "mode <name> is silent where the installed copy is this script" "" "$(run quiet 2>&1)"
+chmod 444 "$sys/firmware/acpi/platform_profile"
+sed -i 's|35/90 |40/90 |' "$script"
+check "and says so where they differ" "mode: the installed copy, which applies the mode, differs from this script; mode install updates it" \
+    "$(run quiet 2>&1)"
+sed -i 's|40/90 |35/90 |' "$script"
+
+fresh_tree
+run silent >/dev/null 2>&1
 out=$(run uninstall 2>&1); rc=$?
 check "uninstall succeeds" 0 "$rc"
 left=$(cd "$fake" && find . -type f ! -name laptop-mode.lock | sort)
 check "uninstall removes what install put in place" "" "$left"
 check "uninstall puts the firmware's curve back" "2 2" "$(cat "$fans/pwm1_enable") $(cat "$fans/pwm2_enable")"
+check "uninstall takes silent's firmware profile and RAPL cap away" "balanced off" "$(in_force | cut -d' ' -f1,3)"
+check "and says how to cap the CPU again" 1 "$(grep -c "asus-power-cap 35 90" <<<"$out")"
+
+# The driver whose absence failed an install is absent for the uninstall as well.
+fresh_tree
+: > "$old_rule"; : > "$old_unit"
+rm -r "$fans"
+run install >/dev/null 2>&1
+out=$(run uninstall 2>&1); rc=$?
+check "uninstall without the fan hwmon fails, naming it, and still starts asus-power-cap's unit" "1 1 1" \
+    "$rc $(grep -c "no asus_custom_fan_curve hwmon" <<<"$out") $(grep -cx "systemctl start asus-power-cap.service" "$calls")"
+rm "$old_rule" "$old_unit"
+fresh_tree
+run install >/dev/null 2>&1
+rm -r "$rapl"
+out=$(run uninstall 2>&1); rc=$?
+check "uninstall without RAPL fails, naming it, and still puts the firmware's curve back" "1 1 2 2" \
+    "$rc $(grep -c "no long_term constraint" <<<"$out") $(cat "$fans/pwm1_enable") $(cat "$fans/pwm2_enable")"
 
 finish

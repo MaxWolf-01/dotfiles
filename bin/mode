@@ -20,7 +20,9 @@
 #
 # The current mode is in /run/laptop-mode, and kept across boots in
 # /var/lib/laptop-mode/mode. The firmware's limits on AC are the ones
-# asus-power-cap sets; `install` removes what asus-power-cap installed.
+# asus-power-cap sets; `install` removes what asus-power-cap installed, once a
+# mode is applied. The installed copy does not follow edits made here: `mode
+# <name>` says when the two differ, `install` updates it.
 #
 # Usage:
 #   mode                print the current mode
@@ -32,7 +34,9 @@
 #                       profile picks; what the boot, wake and udev events run
 #   mode install        install the copy, its unit, the udev rule and the
 #                       polkit action and rule, then reapply
-#   mode uninstall      remove them and put the firmware's fan curve back
+#   mode uninstall      remove them, go back to the firmware's balanced profile
+#                       and fan curve, and take the CPU's own limit out of the
+#                       way
 #
 # Examples:
 #   mode quiet
@@ -41,10 +45,10 @@
 #   asus-power-cap status    # the firmware's limits in force
 #
 # JSON schema (list --json): [{"name": "str", "for": "str", "fan_rpm": int,
-#   "fan_duty": int, "ac_watts": "<sustained>/<burst>",
+#   "ac_watts": "<sustained>/<burst>",
 #   "battery_watts": "<sustained>/<burst>"|null}]
-# fan_rpm is the speed measured at the fan ceiling's duty; battery_watts is
-# null where the firmware's own limits on battery stand.
+# fan_rpm is the speed measured at the fan ceiling; battery_watts is null where
+# the firmware's own limits on battery stand.
 
 set -euo pipefail
 
@@ -92,6 +96,7 @@ RULE_PATH=$ROOT/etc/udev/rules.d/99-laptop-mode.rules
 ACTION_ID=dev.mwolf.laptop-mode
 ACTION_PATH=$ROOT/usr/share/polkit-1/actions/$ACTION_ID.policy
 POLKIT_RULE_PATH=$ROOT/etc/polkit-1/rules.d/10-laptop-mode.rules
+CAP_UNIT_NAME=asus-power-cap.service
 SLEEP_TARGETS="suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target"
 SLEEP_SERVICES="systemd-suspend.service systemd-hibernate.service systemd-hybrid-sleep.service systemd-suspend-then-hibernate.service"
 PROFILE=$SYS/firmware/acpi/platform_profile
@@ -129,10 +134,10 @@ list_json() {
         duty=${curve##*:}
         rpm=$(tr ' ' '\n' <<<"$DUTY_RPM" | awk -F: -v d="$duty" '$1 == d {print $2}')
         [ -n "$rpm" ] || die "$name's fan ceiling, duty $duty, has no rpm in DUTY_RPM: measure it"
-        jq -n --arg name "$name" --arg for "$(purpose "$name")" --argjson duty "$duty" --argjson rpm "$rpm" \
+        jq -n --arg name "$name" --arg for "$(purpose "$name")" --argjson rpm "$rpm" \
             --arg ac "$(ac_watts "$firmware" "$rapl_ac")" --arg bat "${rapl_bat/#-/}" \
-            '{name: $name, for: $for, fan_rpm: $rpm, fan_duty: $duty,
-              ac_watts: $ac, battery_watts: ($bat | if . == "" then null else . end)}'
+            '{name: $name, for: $for, fan_rpm: $rpm, ac_watts: $ac,
+              battery_watts: ($bat | if . == "" then null else . end)}'
     done < <(modes) | jq -s .
 }
 
@@ -195,11 +200,11 @@ put() { # file value
 
 # Writes one mode: the profile first, since switching it resets the fan curve.
 write_mode() { # name
-    local name profile firmware rapl_ac rapl_bat curve rapl fans long short en f i point
+    local name profile firmware rapl_ac rapl_bat curve rapl fans long short='' en f i point
     read -r name profile firmware rapl_ac rapl_bat curve < <(row "$1")
-    fans=$(fan_curve_dir)
-    long=$(constraint long_term)
-    short=$(constraint short_term)
+    # A missing driver is named like a refused write, and its part skipped.
+    fans=$(fan_curve_dir) || refused+=("the fan curve: no hwmon takes it")
+    long=$(constraint long_term) && short=$(constraint short_term) || refused+=("the CPU's own limits: no RAPL constraint")
     [ "$(cat "$PROFILE")" = "$profile" ] || put "$PROFILE" "$profile"
     if on_ac; then
         rapl=$rapl_ac
@@ -213,7 +218,7 @@ write_mode() { # name
         rapl=$rapl_bat
     fi
     [ "$rapl" != - ] || rapl=$RAPL_OFF
-    for en in "$fans"/pwm*_enable; do
+    for en in ${fans:+"$fans"/pwm*_enable}; do
         f=${en##*/}; f=${f%_enable}
         i=0
         for point in $curve; do
@@ -223,17 +228,22 @@ write_mode() { # name
         done
         put "$en" 1
     done
-    put "$RAPL/enabled" 1
-    put "$long" $((${rapl%/*} * 1000000))
-    put "$short" $((${rapl#*/} * 1000000))
+    if [ -n "$short" ]; then
+        put "$RAPL/enabled" 1
+        put "$long" $((${rapl%/*} * 1000000))
+        put "$short" $((${rapl#*/} * 1000000))
+    fi
 }
 
 # The mode to apply now: the saved one, unless the firmware profile has moved
-# off the one it sits on, which is the fan key or another tool choosing.
+# off the one it sits on, which is the fan key or another tool choosing. The
+# first apply of a boot has no $STATE yet, and the profile is then nobody's
+# choice: asus-wmi sets balanced as it loads (platform_profile_setup).
 wanted() {
     local saved profile mode_profile pair
     saved=$(cat "$SAVED" 2>/dev/null || echo balanced)
     row "$saved" >/dev/null || saved=balanced
+    if [ -e "$SAVED" ] && [ ! -e "$STATE" ]; then echo "$saved"; return; fi
     profile=$(cat "$PROFILE")
     mode_profile=$(row "$saved" | awk '{print $2}')
     [ "$profile" = "$mode_profile" ] && { echo "$saved"; return; }
@@ -280,20 +290,22 @@ current() {
 
 # The units, the rule and pkexec run as root, so they run a root-owned copy: a
 # script under $HOME is writable by every process of the user.
+# asus-power-cap's units go last, so an install that fails before a mode is
+# applied leaves them in force.
 install_all() {
+    local capped='' reset=ok
     if [ -e "$ROOT/etc/udev/rules.d/99-asus-power-cap.rules" ] || [ -e "$ROOT/usr/local/sbin/asus-power-cap-apply" ]; then
+        capped=yes
         on_ac || die "asus-power-cap's helper is installed, and its reset writes the EC limits, which takes AC: plug in and retry"
-        echo "mode: removing asus-power-cap's helper, unit and rule; the EC limits go back to the firmware's"
-        # sudo's PATH does not hold the checkout's bin/.
-        PATH="$PATH:$(dirname "$(readlink -f "$0")")" asus-power-cap reset >/dev/null
     fi
+    trap 'echo "mode: install did not finish; mode install tries again; mode uninstall goes back" >&2' EXIT
     sudo mkdir -p "$(dirname "$INSTALLED")" "$(dirname "$UNIT_PATH")" "$(dirname "$RULE_PATH")" \
         "$(dirname "$ACTION_PATH")" "$(dirname "$POLKIT_RULE_PATH")"
     sudo install -m 755 "$0" "$INSTALLED"
     sudo tee "$UNIT_PATH" >/dev/null <<EOF
 [Unit]
 Description=Apply the laptop mode again after a boot, a wake, a profile switch or a charger plug
-After=$SLEEP_SERVICES
+After=multi-user.target $SLEEP_SERVICES
 # A profile switch and a charger plug can each raise several events at once.
 StartLimitIntervalSec=0
 
@@ -336,10 +348,21 @@ polkit.addRule(function(action, subject) {
     }
 });
 EOF
+    sudo "$INSTALLED" reapply
+    if [ -n "$capped" ]; then
+        echo "mode: removing asus-power-cap's helper, unit and rule"
+        "$(dirname "$(readlink -f "$0")")/asus-power-cap" reset >/dev/null || reset=failed
+        # The reset puts the firmware's stock limits back.
+        sudo "$INSTALLED" reapply
+        [ $reset = ok ] || die "asus-power-cap reset failed, so its units may still write the CPU's limits beside mode's"
+    fi
+    trap - EXIT
 }
 
+# A missing driver may be what made an install fail, so its part is skipped here
+# and the rest still done.
 uninstall() {
-    local f en
+    local f en fans long short missing=''
     if [ -f "$UNIT_PATH" ]; then
         sudo systemctl disable --quiet $UNIT_NAME
         sudo rm "$UNIT_PATH"
@@ -352,10 +375,32 @@ uninstall() {
     for f in "$INSTALLED" "$ACTION_PATH" "$POLKIT_RULE_PATH" "$STATE" "$SAVED"; do
         if [ -e "$f" ]; then sudo rm "$f"; fi
     done
+    # Only a boot would reset RAPL, so silent's cap would outlive the uninstall.
+    if long=$(constraint long_term) && short=$(constraint short_term); then
+        echo $((${RAPL_OFF%/*} * 1000000)) | sudo tee "$long" >/dev/null
+        echo $((${RAPL_OFF#*/} * 1000000)) | sudo tee "$short" >/dev/null
+    else
+        missing=yes
+    fi
+    # What a boot starts on; silent's profile holds the CPU near 1 GHz.
+    echo balanced | sudo tee "$PROFILE" >/dev/null
     # 2 is the firmware's own curve (asus-wmi's fan_curve_enable_store).
-    for en in "$(fan_curve_dir)"/pwm*_enable; do
-        echo 2 | sudo tee "$en" >/dev/null
-    done
+    if fans=$(fan_curve_dir); then
+        for en in "$fans"/pwm*_enable; do
+            echo 2 | sudo tee "$en" >/dev/null
+        done
+    else
+        missing=yes
+    fi
+    # Left by an install that did not finish. The writes above set the firmware
+    # profile again, which drops the cap asus-power-cap had set.
+    if [ -e "$ROOT/etc/systemd/system/$CAP_UNIT_NAME" ]; then
+        sudo systemctl start $CAP_UNIT_NAME
+        echo "mode: asus-power-cap's units are still installed, and cap the CPU"
+    else
+        echo "mode: nothing caps the CPU now; on AC, asus-power-cap $(row balanced | awk '{sub("/", " ", $3); print $3}') does"
+    fi
+    [ -z "$missing" ] || die "uninstalled, but what the driver named above holds was not put back"
 }
 
 case "${1:-}" in
@@ -377,13 +422,12 @@ case "${1:-}" in
         ;;
     install)
         install_all
-        sudo "$INSTALLED" reapply
         echo "installed $UNIT_NAME, $(basename "$RULE_PATH"), the polkit action $ACTION_ID and its rule, and $INSTALLED"
         echo "mode: $(cat "$STATE")"
         ;;
     uninstall)
         uninstall
-        echo "removed what install put in place; the fans are on the firmware's curve, and the CPU's limits stay until the next profile switch or boot"
+        echo "removed what install put in place; the firmware's balanced profile and fan curve are back"
         ;;
     -*)
         die "unknown option '$1' (see --help)"
@@ -394,6 +438,8 @@ case "${1:-}" in
             apply "$1"
         else
             [ -x "$INSTALLED" ] || die "not installed: mode install puts the helper in place"
+            cmp -s "$0" "$INSTALLED" ||
+                echo "mode: the installed copy, which applies the mode, differs from this script; mode install updates it" >&2
             pkexec "$INSTALLED" "$1"
         fi
         ;;
