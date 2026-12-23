@@ -29,7 +29,8 @@ def microphone(device: int, name: str, description: str, priority: int, *inputs:
     return [
         {"id": device, "type": "PipeWire:Interface:Device",
          "info": {"params": {"EnumRoute": routes + [{"index": 9, "direction": "Output", "name": "analog-output",
-                                                     "available": "yes"}]}}},
+                                                     "available": "yes"}],
+                             "Route": [{"direction": "Input", "props": {"mute": False}}]}}},
         {"id": device + 1000, "type": "PipeWire:Interface:Node",
          "info": {"props": {"media.class": "Audio/Source", "node.name": name, "node.description": description,
                             "priority.session": priority, "device.id": device}}},
@@ -89,7 +90,12 @@ class Stage:
         (self.root / "mic-sends").write_text(what)
 
     def plug(self, nodes: list[dict]) -> None:
-        (self.root / "nodes.json").write_text(json.dumps(nodes))
+        new = self.root / "nodes.json.new"
+        new.write_text(json.dumps(nodes))
+        new.rename(self.root / "nodes.json")
+
+    def mute(self, mic: list[dict], muted: bool = True) -> None:
+        subprocess.run([str(FAKES / "wpctl"), "set-mute", str(mic[1]["id"]), str(int(muted))], env=self.env, check=True)
 
     def rec(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run([str(BIN / "rec"), *args], env=self.env, capture_output=True, text=True, timeout=60)
