@@ -25,6 +25,7 @@ set -uo pipefail
 #                 gone after it is a failure. Read from the environment as well as the config,
 #                 so a caller that owns the mount can pass it (backup/sshfs_backup.sh)
 # backup_opts - (optional) Extra flags for `restic backup`, word-split (e.g. "--ignore-inode")
+# unused - (optional) Why the set has nothing to back up now: the run is a skip that gives it
 # read_back_host - (optional) ssh host whose <unit>-check this run starts once it is done
 
 # Reached relative to this script, not through PATH: the systemd units pin
@@ -73,6 +74,12 @@ fi
 source "$config_file"
 
 config_name="$("$bin_dir/restic-config-name" "$config_file")" || exit 1
+
+if [ -n "${unused:-}" ]; then
+    echo "Skipping $config_name: $unused"
+    log_run skip --reason "$unused"
+    exit 0
+fi
 
 # Validate required variables before using them (set -u would exit silently otherwise)
 required_vars="repo_path password_command backup_dirs_file base_path compression keep_last keep_daily keep_weekly keep_monthly"

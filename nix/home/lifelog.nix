@@ -658,6 +658,9 @@ in
       mount = if onPc then mount else null;
       # The machine that carries its own files there.
       push = if onPc then laptop else null;
+      # Lifelog's package there, as the laptop's checkout last held it, which pc's own does not
+      # follow: lifelog-carry puts it there, for Jarvis's copy and the two pages.
+      package = if onPc then "${pcHome}/.cache/lifelog-pushed/lifelog" else null;
       # The units that run where the store is.
       units = lib.attrNames jobs.services ++ [ "protonmail-bridge" ];
     };
@@ -674,16 +677,7 @@ in
           (lib.mapAttrs inLifelogHome jobs.services)
           { browsing-dash = daemon; protonmail-bridge = lib.mkMerge [ daemon bridge ]; }
         ];
-        timers = lib.mkMerge [
-          jobs.timers
-          # The store's only daily copy off pc.
-          {
-            encrypted-rsyncnet = {
-              Unit.Description = lib.mkForce "Daily backup to rsync.net (encrypted data)";
-              Timer.OnCalendar = lib.mkForce "daily";
-            };
-          }
-        ];
+        timers = jobs.timers;
         # What an unlock starts, beside the backups that waited for it. keep-old
         # and StopWhenUnneeded: for the reason timers.nix gives above its catch-up target.
         targets.lifelog.Unit = {
