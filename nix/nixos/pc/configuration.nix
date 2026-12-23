@@ -140,7 +140,8 @@
   # User
   users.users.max = {
     isNormalUser = true;
-    extraGroups = [ "wheel" "docker" ];
+    # Not docker, whose members are root without a touch: `sudo docker` takes one.
+    extraGroups = [ "wheel" ];
     shell = pkgs.zsh;
     linger = true;
     openssh.authorizedKeys.keys = [
