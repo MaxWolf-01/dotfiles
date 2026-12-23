@@ -324,8 +324,8 @@ start() {
     mkdir -p "$dir" || die "cannot create $dir"
     : > "$log"
     # The pane's shell descends from the tmux server, not from this caller, so
-    # the caller's environment crosses in a file the runner loads and deletes,
-    # and so do the --as text and the command's words, after it. Not on the
+    # the caller's environment crosses in a file the runner loads and the command's start
+    # deletes, and the --as text and the command's words in another. Not on the
     # line tmux types or `tmux new-session -e`: a dev shell's environment, or
     # a command line of a few kilobytes, outgrows what a pane takes as input.
     ( umask 077; printf '%s\0' "${caller_env[@]}" > "$dir/env"; printf '%s\0' "$as" "$@" > "$dir/argv" )
@@ -394,14 +394,13 @@ retire() {
     done
 }
 
-# What `run` saved of its caller's environment, read into caller_env and deleted. The command runs in exactly that
+# What `run` saved of its caller's environment, read into caller_env. The command runs in exactly that
 # environment, and so do notify and session-message, which the runner starts on the caller's behalf, but that `notify
 # raise` has the pane's $TMUX: its button goes to the server the session is on. The runner itself keeps the pane's, and
 # takes from the caller's only what it reads by name, its PATH included.
 load_caller_env() {
     caller_env=()
     [ -f "$dir/env" ] && mapfile -d '' -t caller_env < "$dir/env"
-    rm -f "$dir/env"
 }
 
 # caller_var <key>: the value of <key> in the caller's environment.
@@ -410,7 +409,14 @@ caller_var() {
     for kv in "${caller_env[@]}"; do [ "${kv%%=*}" = "$1" ] && { printf '%s' "${kv#*=}"; return; }; done
 }
 
-as_caller() { env -i -- "${caller_env[@]}" "$@"; }
+# perl -e "$in_env" <file> <command>...: becomes the command in the environment <file> holds, which it deletes. The
+# environment, tokens in it, is on no command line, which every user of the host can read; and a file rather than a
+# descriptor, since systemd-inhibit closes those.
+in_env='my $from = shift; open my $f, "<", $from or die "job: $from: $!\n"; local $/ = "\0"; %ENV = ();
+    while (<$f>) { chomp; my ($name, $value) = split /=/, $_, 2; $ENV{$name} = $value } close $f; unlink $from;
+    exec { $ARGV[0] } @ARGV; print STDERR "job: $ARGV[0]: $!\n"; exit($!{ENOENT} ? 127 : 126)'
+
+as_caller() { PERL_BADLANG=0 perl -e "$in_env" <(printf '%s\0' "${caller_env[@]}") "$@"; }
 
 # The in-pane half of `run`, never typed by hand. It owns the two files that
 # make a job readable afterwards, and writes the status line whatever happens,
@@ -448,8 +454,7 @@ cmd_exec() {
     # no-op where there is nothing to inhibit, so it costs nothing to always
     # ask for it and saves the run that would have been suspended mid-flight.
     # --why, because the command line nosleep would otherwise show is this
-    # wrapper plus whatever environment the caller stuffed in: several hundred
-    # characters of PATH in front of the part that identifies it. `nosleep
+    # wrapper, in front of the part that identifies it. `nosleep
     # --list` is where that string is read, when a hold is refusing a suspend
     # and the question is whose it is.
     wrap=()
@@ -458,7 +463,7 @@ cmd_exec() {
         # In the foreground, in the runner's process group, so Ctrl-C in the
         # pane and `job stop` reach it and the runner alike.
         tmux pipe-pane -t "$TMUX_PANE" "cat >> $(printf %q "$log")"
-        "${wrap[@]}" env -i -- "${caller_env[@]}" "$@"
+        "${wrap[@]}" env PERL_BADLANG=0 perl -e "$in_env" "$dir/env" "$@"
         rc=$?
         tmux pipe-pane -t "$TMUX_PANE"
     else
@@ -481,7 +486,7 @@ cmd_exec() {
         # hangup, when its session is killed, reach the foreground group
         # alone, the runner's, which hands them on.
         set -m
-        "${wrap[@]}" bash -c 'exec "$@" </dev/null 2>&1' job-exec env -i -- "${caller_env[@]}" "$@" >&"$out" {out}>&- &
+        "${wrap[@]}" bash -c 'exec "$@" </dev/null 2>&1' job-exec env PERL_BADLANG=0 perl -e "$in_env" "$dir/env" "$@" >&"$out" {out}>&- &
         command=$!
         exec {out}>&-
         trap 'hand_on INT' INT
@@ -497,6 +502,10 @@ cmd_exec() {
     fi
     [ "$notifies" = 0 ] || as_caller notify withdraw "job-$name"
     [ -z "$reminder" ] || kill_tree "$reminder"
+    # `job rm` leaves a command its time to end on the hangup, and the name may be another run's by then.
+    [ "$(run_dir)" = "$dir" ] || exit "$rc"
+    # Still there where the command never started.
+    rm -f "$dir/env"
     # Written aside and moved into place, so whoever sees the file sees it whole.
     secs=$(( $(now) - started ))
     printf 'exit=%s ended=%s secs=%s\n' "$rc" "$(iso)" "$secs" > "$status.new"
@@ -510,6 +519,13 @@ cmd_exec() {
     # nothing can follow.
     tmux set-option -t "$TMUX_PANE" destroy-unattached on
     exit "$rc"
+}
+
+# The directory this runner's run is in: the job's, or its prev/ once a later run took the name; none once it is removed.
+run_dir() {
+    local at
+    for at in "$dir" "$dir/prev"; do [ "$(metaval pid "$at/meta")" = $$ ] && { echo "$at"; return; }; done
+    return 1
 }
 
 # hand_on <signal>: gives the command, and all it started in the pane's session, the signal the runner got.
@@ -571,10 +587,10 @@ remind() {
 
 # message <text> <secs>: gives the agent <text> within <secs>, or keeps it under why it did not reach the agent.
 message() {
-    local why=$dir/.why-$BASHPID
-    as_caller session-message send "$1" --to "$agent" --deadline "$2" >/dev/null 2>"$why" ||
-        printf '%s  not sent: %s\n%s\n' "$(iso)" "$(tail -n 1 "$why")" "$1" >> "$kept"
-    rm -f "$why"
+    local why at
+    why=$(as_caller session-message send "$1" --to "$agent" --deadline "$2" 2>&1 >/dev/null) && return
+    at=$(run_dir) &&
+        printf '%s  not sent: %s\n%s\n' "$(iso)" "$(tail -n 1 <<<"$why")" "$1" >> "$at/${kept##*/}"
 }
 
 # The command on one line, as a message names it: its secret-shaped tokens
