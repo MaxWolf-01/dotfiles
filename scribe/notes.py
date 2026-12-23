@@ -127,7 +127,7 @@ BARE_ID = re.compile(r"\bt(\d+)(?:\s*(?:-|–|to)\s*t(\d+))?\b")
 
 def notes(conv: dict, context: str = "", model: str = "opus", progress: Progress | None = None) -> dict:
     """Two Claude calls, the draft and the edit, then the checks code enforces in fit_notes."""
-    progress = progress or Progress([])
+    progress = progress or Progress()
     me = conv["meta"].get("me")
     reader = f"{me}, one of the speakers," if me else "the person who recorded it"
     names = labels(conv["speakers"])
