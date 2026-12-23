@@ -4,7 +4,7 @@
 # Until the air monitor reports to pc's broker (../nixos/pc/qingping.nix), it
 # uploads to Qingping's cloud, and this reads its readings back hourly, beside
 # the broker's frames, where qingping-pull copies both into
-# lifelog. Imported by the host that runs lifelog's collectors. What a run
+# lifelog. pc imports it, since the broker's frames are there. What a run
 # records, and what counts as a skip or a fail: `qingping-cloud-collect --help`;
 # the App Key and Secret it reads: bin/qingping-cloud-setup. Forty past: ahead of
 # qingping-pull's :48.

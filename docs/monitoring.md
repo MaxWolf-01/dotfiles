@@ -113,8 +113,10 @@ is reported, not skipped. The mechanics are in the comments at the top of
 
 ## Dashboards
 
-Five pages, all in `~/Documents/dashboards/`: `backups.html`, `dns-vpn.html`,
-`yapit.html`, `activity.html`, `finance.html`.
+Five pages: `backups.html`, `dns-vpn.html`, `yapit.html`, `activity.html` and `finance.html`, each in
+`~/Documents/dashboards/`.
+The activity and finance pages are rebuilt where lifelog runs (`nix/home/lifelog.nix`): on pc they lie in the
+lifelog home, and pc's hub lists them.
 The index of them, and of every other page a job rewrites (the retros, the
 update review), is the reports entry on the container hub's home. A job adds its
 page by naming it in its run log line (`run-log --page`). A click on a report's
@@ -123,11 +125,10 @@ not on it: a server renders it on request, so no run line names it. The pages
 do not link each other.
 
 Each page is one self-contained file written by its own collector,
-`secrets/scripts/dashboard-<topic>`, on a timer in `nix/home/timers.nix`,
-or in `nix/home/lifelog.nix` for the activity and finance pages, which are rebuilt
-where lifelog runs and listed by that machine's hub —
-hourly, except the two pages that re-read years of records each run: the activity
-page goes daily, the finance page twice a day, after each Erste fetch.
+`secrets/scripts/dashboard-<topic>`, on a timer.
+Three go hourly.
+The two that re-read years of records each run go less often: the activity
+page daily, the finance page twice a day, after each Erste fetch.
 `dashboard-<topic> --help` says what that page reads and from where;
 `--json` prints the same data unrendered, where the collector has one. They live
 in `~/Documents` because Firefox runs firejailed and can see that directory, and

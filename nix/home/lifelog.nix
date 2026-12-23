@@ -122,8 +122,8 @@ let
       Unit.Description = "Calendars collection (every 3 hours)";
       Timer = {
         # Ten to: the hourly uv jobs have the hour, ten and twenty past, twenty to
-        # and quarter to, and each resolves a uv environment on a laptop that has
-        # just woken up.
+        # and quarter to, and each resolves a uv environment, on a machine that
+        # may have just woken up.
         OnCalendar = "00/3:50:00";
         Persistent = true;
       };
@@ -211,7 +211,7 @@ let
         ];
         ExecStart = "${secrets}/scripts/google-health-collect fetch";
         # Three days are about 140 requests, a minute at the API's pace; a fetch after
-        # the laptop was off for weeks reads every day since, some minutes more.
+        # the machine was off for weeks reads every day since, some minutes more.
         TimeoutStartSec = "1h";
         Nice = 10;
       };
@@ -528,7 +528,7 @@ let
     timers.dashboard-activity = {
       Unit.Description = "Daily activity dashboard refresh";
       Timer = {
-        # Late morning: yesterday is complete by then, and the laptop is usually up,
+        # Late morning: yesterday is complete by then, and a laptop is usually up,
         # so Persistent rarely has to catch the run up after a suspend.
         OnCalendar = "*-*-* 11:40:00";
         Persistent = true;
@@ -592,11 +592,27 @@ let
     Unit.ConditionPathExists = "${lifelogHome}/Documents/lifelog";
   };
 
+  # Home Manager's unit belongs to a desktop session, which pc has none of.
+  bridge = let
+    wrapped = inLifelogHome "protonmail-bridge" {
+      Service = {
+        Environment = [ "PATH=${lib.makeBinPath (with pkgs; [ gnupg pass protonmail-bridge ])}" ];
+        ExecStart = "${dotfiles}/bin/proton-bridge --noninteractive";
+      };
+    };
+  in {
+    Unit.After = lib.mkForce [ "network-online.target" ];
+    Unit.Wants = [ "network-online.target" ];
+    Install.WantedBy = lib.mkForce [ "default.target" ];
+    Service = wrapped.Service // { ExecStart = lib.mkForce wrapped.Service.ExecStart; };
+  };
+
   push = {
     services.lifelog-push = {
       Unit = {
         Description = "Carry what only the laptop has into the lifelog home on pc";
-        After = [ "network-online.target" ];
+        # Both timers catch up at once after a suspend, and this carries what that run wrote.
+        After = [ "network-online.target" "browsing-archive.service" ];
         Wants = [ "network-online.target" ];
       };
       Service = {
@@ -637,15 +653,11 @@ in
     description = "What lifelogOn comes to on this host, which ~/.config/lifelog-home.json tells the scripts.";
     default = {
       inherit on here;
-      # The ssh destination that reaches it, an alias of common.nix's ssh hosts.
-      ssh = on;
       home = lifelogHome;
       # The mountpoint that has to be there first.
       mount = if onPc then mount else null;
       # The machine that carries its own files there.
       push = if onPc then laptop else null;
-      # The lifelog home pc has or would have, for the move there and back.
-      pc = { ssh = "pc"; home = pcHome; inherit mount; };
       # The units that run where the store is.
       units = lib.attrNames jobs.services ++ [ "protonmail-bridge" ];
     };
@@ -660,12 +672,17 @@ in
       systemd.user = {
         services = lib.mkMerge [
           (lib.mapAttrs inLifelogHome jobs.services)
-          { browsing-dash = daemon; protonmail-bridge = daemon; }
+          { browsing-dash = daemon; protonmail-bridge = lib.mkMerge [ daemon bridge ]; }
         ];
         timers = lib.mkMerge [
           jobs.timers
           # The store's only daily copy off pc.
-          { encrypted-rsyncnet.Timer.OnCalendar = lib.mkForce "daily"; }
+          {
+            encrypted-rsyncnet = {
+              Unit.Description = lib.mkForce "Daily backup to rsync.net (encrypted data)";
+              Timer.OnCalendar = lib.mkForce "daily";
+            };
+          }
         ];
         # What an unlock starts, beside the backups that waited for it. keep-old
         # and StopWhenUnneeded: for the reason timers.nix gives above its catch-up target.

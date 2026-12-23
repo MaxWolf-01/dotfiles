@@ -14,10 +14,7 @@
 # itself still accepts IMAP writes and SMTP (127.0.0.1:1025) from anything
 # holding the Bridge password, which any process running as max can decrypt.
 #
-# One-time login, while the service is stopped (Bridge refuses to run twice).
-# On pc, where there is no desktop, `proton-bridge` stands for `protonmail-bridge`
-# (bin/proton-bridge says why), each command runs through `lifelog-home`, and ~ is
-# the lifelog home:
+# One-time login, while the service is stopped (Bridge refuses to run twice):
 #   systemctl --user stop protonmail-bridge
 #   protonmail-bridge --cli
 #     login                         Proton password, then 2FA
@@ -28,6 +25,16 @@
 #   rm ~/.config/proton-bridge/key.pem
 #   systemctl --user start protonmail-bridge
 #   proton-mail-mirror
+#
+# On pc, where there is no desktop, bin/proton-bridge stands for protonmail-bridge,
+# and the files are in the lifelog home. From the laptop:
+#   ssh pc systemctl --user stop protonmail-bridge
+#   lifelog-home proton-bridge --cli          as above; cert export into
+#                                             ~/data/encrypted/lifelog/.config/proton-bridge/
+#   ssh -t pc sops '~/.dotfiles/secrets/creds/raw/proton-bridge'
+#   lifelog-home rm .config/proton-bridge/key.pem
+#   ssh pc systemctl --user start protonmail-bridge
+#   ssh pc systemctl --user start proton-mail-mirror
 #
 # mbsync knows a mail by the number this machine's Bridge gave it. A Bridge logged
 # in anew numbers them anew, so its first pull goes into an empty Maildir.
@@ -116,18 +123,6 @@ in
     })
 
     (lib.mkIf (here && onPc) {
-      # Home Manager's unit belongs to a desktop session, which pc has none of.
-      systemd.user.services.protonmail-bridge = {
-        Unit.After = lib.mkForce [ "network-online.target" ];
-        Unit.Wants = [ "network-online.target" ];
-        Install.WantedBy = lib.mkForce [ "default.target" ];
-        Service = {
-          Environment = [ "PATH=${lib.makeBinPath (with pkgs; [ bash coreutils util-linux jq gnupg pass protonmail-bridge ])}" ];
-          ExecStart = lib.mkForce "${user}/.dotfiles/bin/lifelog-home -- ${user}/.dotfiles/bin/proton-bridge --noninteractive";
-          MemorySwapMax = 0;
-          LimitCORE = 0;
-        };
-      };
       home.packages = [ pkgs.gnupg pkgs.pass ];
     })
 
