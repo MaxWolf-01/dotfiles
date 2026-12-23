@@ -31,13 +31,13 @@ pkgs.testers.runNixOSTest {
   name = "jarvis-backup";
 
   nodes.storage = {
-    environment.systemPackages = [ pkgs.rclone ];
+    environment.systemPackages = [ pkgs.rclone pkgs.rsync ];
     services.openssh.enable = true;
     users.users.zh5684 = {
       isNormalUser = true;
       openssh.authorizedKeys.keys = [
         ''restrict,command="rclone serve restic --stdio --append-only ./restic-jarvis" ${public "push"}''
-        ''restrict,command="rclone serve sftp --stdio --read-only ./restic-jarvis" ${public "copy"}''
+        ''restrict,command="rsync --server --sender -tre.iLsfxCIvu . restic-jarvis/" ${public "copy"}''
         (public "admin")
       ];
     };
@@ -53,7 +53,7 @@ pkgs.testers.runNixOSTest {
     networking.hosts.${nodes.storage.networking.primaryIPAddress} = [ "zh5684.rsync.net" ];
     users.users.max = { isNormalUser = true; uid = 1000; };
     virtualisation.fileSystems."/home/max/data/restic" = { fsType = "tmpfs"; device = "tmpfs"; options = [ "uid=1000" ]; };
-    environment.systemPackages = [ pkgs.restic pkgs.jq ];
+    environment.systemPackages = [ pkgs.restic pkgs.jq pkgs.rsync ];
   };
 
   testScript = ''
@@ -126,10 +126,11 @@ pkgs.testers.runNixOSTest {
         assert pc.succeed(f"echo kelp-ferry-7f3a | restic -r {copy} --no-cache --no-lock dump latest /workspace/vault/note").strip() == "remembered"
 
     with subtest("pc's key can only read, and only the repository"):
-        sftp = "su max -c 'cd; echo \"{}\" | timeout 10 sftp -b - jarvis-repo'"
-        pc.succeed(sftp.format("get config got"))
-        for request in ("put got config", "put got planted", "rm config", "rename config gone", "get ../other", "get /home/zh5684/other"):
-            pc.fail(sftp.format(request))
+        as_max = "su max -c 'cd; {}'"
+        pc.succeed(as_max.format("rsync -rt jarvis-repo:/home/zh5684/ got"))
+        assert files(pc, "/home/max/got") == files(storage, repo), "whatever path it asks for, it gets the repository"
+        for request in ("rsync got/config jarvis-repo:planted", "rsync -rt --delete got/keys/ jarvis-repo:", "echo ls | timeout 10 sftp -b - jarvis-repo"):
+            pc.fail(as_max.format(request))
         pc.execute("su max -c 'timeout 4 ssh jarvis-repo rm -rf restic-jarvis </dev/null'")
         assert files(pc, copy) == files(storage, repo)
 

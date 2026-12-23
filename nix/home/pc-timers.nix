@@ -485,7 +485,7 @@ in
     Service = {
       Type = "oneshot";
       TimeoutStartSec = "6h";
-      Environment = [ "PATH=${lib.makeBinPath (with pkgs; [ bash coreutils findutils gnugrep gnused gawk jq openssh rclone util-linux ])}" ];
+      Environment = [ "PATH=${lib.makeBinPath (with pkgs; [ bash coreutils findutils gnugrep gnused gawk jq openssh rsync util-linux diffutils ])}" ];
       ExecStart = "${dotfiles}/backup/jarvis_repo_copy.sh";
     };
   };
