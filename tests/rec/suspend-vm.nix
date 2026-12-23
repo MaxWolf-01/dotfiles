@@ -19,6 +19,7 @@ let
       ./fake-bin/notify
       ./fake-bin/pw-dump
       ./fake-bin/pw-record
+      ./fake-bin/wpctl
       ./stage.py
       ./suspended.py
     ];
