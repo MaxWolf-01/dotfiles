@@ -152,12 +152,12 @@ def week_limit(used: float, resets_at: float | None) -> dict:
 def kept_status(home: Path, session: str, account: Path | str, at: float, context: tuple[float, int] = (0, 0),
                 limits: list[dict] | None = None, harness: str = "claude", effort: str = "", limits_at: float | None = None) -> None:
     """What mx's status line keeps of a session's last render, in the shape `keep_status` in its
-    `adapters/operation_status.py` writes: agy's has no account of its own. `limits_at` is when its limits came; one
-    kept before the status line recorded that has none."""
+    `adapters/operation_status.py` writes: agy's has no account of its own. `limits_at` is when its limits came, None
+    where nothing told."""
     page(home / ".local/state/mx/status" / f"{session}.json", json.dumps({
         "harness": harness, "session": session, "home": str(account), "account": "" if harness == "agy" else Path(account).name, "at": at,
         "model": "Opus", "effort": effort, "context": {"used": context[0], "tokens": context[1]}, "limits": limits or [],
-        **({"limits_at": limits_at} if limits_at else {})}))
+        "limits_at": limits_at}))
 
 
 def job(home: Path, name: str, session: str | None, tty: bool = True, pid: int | None = None,
