@@ -11,6 +11,9 @@
   # Only the tailnet reaches this sshd, so there are no guesses to slow down.
   services.openssh.settings.PerSourcePenalties = false;
 
+  # Else Ghostty copies it over in a login of its own, which waits for a touch and hides that it does.
+  environment.systemPackages = [ pkgs.ghostty.terminfo ];
+
   # Shown before the login is decided, so it is what a refused one reads.
   services.openssh.extraConfig = ''
     Match User root
