@@ -1,6 +1,6 @@
 { config, pkgs, lib, rime, system, ... }:
 let
-  jarvisAddress = "100.124.185.86";
+  jarvisAddress = "100.66.144.19";
 in
 {
   imports = [
