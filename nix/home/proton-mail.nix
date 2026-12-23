@@ -31,73 +31,104 @@
 # machine logs in again.
 { config, lib, pkgs, ... }:
 let
-  home = config.home.homeDirectory;
+  inherit (config.lifelog) here home;
+  user = config.home.homeDirectory;
+  onPc = config.lifelog.mount != null;
   maildir = "${home}/data/proton-mail";
 in
 {
-  services.protonmail-bridge.enable = true;
+  config = lib.mkMerge [
+    (lib.mkIf here {
+      services.protonmail-bridge.enable = true;
 
-  home.packages = [ pkgs.isync pkgs.notmuch ];
+      home.packages = [ pkgs.isync pkgs.notmuch ];
 
-  # mbsync creates the folders inside the Maildir but not the Maildir itself.
-  # Every message in it is decrypted, so only max may read it.
-  home.activation.protonMaildir = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
-    run mkdir -p ${maildir}
-    run chmod 700 ${maildir}
-  '';
+      # Mirror, not archive: a message deleted on Proton leaves the Maildir on the
+      # next run, and the restic snapshots keep what the Maildir held. "All Mail"
+      # holds every message a second time. Labels/* and Starred do too, for the
+      # messages they tag, and stay in because those copies are the labels.
+      xdg.configFile."isyncrc".text = ''
+        IMAPAccount proton
+        Host 127.0.0.1
+        Port 1143
+        User maxwolf01@protonmail.com
+        PassCmd "sops -d ${user}/.dotfiles/secrets/creds/raw/proton-bridge"
+        TLSType STARTTLS
+        # Bridge's certificate is self-signed; mbsync trusts it by exact match.
+        CertificateFile ${home}/.config/proton-bridge/cert.pem
 
-  # Mirror, not archive: a message deleted on Proton leaves the Maildir on the
-  # next run, and the restic snapshots keep what the Maildir held. "All Mail"
-  # holds every message a second time. Labels/* and Starred do too, for the
-  # messages they tag, and stay in because those copies are the labels.
-  xdg.configFile."isyncrc".text = ''
-    IMAPAccount proton
-    Host 127.0.0.1
-    Port 1143
-    User maxwolf01@protonmail.com
-    PassCmd "sops -d ${home}/.dotfiles/secrets/creds/raw/proton-bridge"
-    TLSType STARTTLS
-    # Bridge's certificate is self-signed; mbsync trusts it by exact match.
-    CertificateFile ${home}/.config/proton-bridge/cert.pem
+        IMAPStore proton-remote
+        Account proton
 
-    IMAPStore proton-remote
-    Account proton
+        MaildirStore proton-local
+        Path ${maildir}/
+        Inbox ${maildir}/INBOX
+        SubFolders Verbatim
 
-    MaildirStore proton-local
-    Path ${maildir}/
-    Inbox ${maildir}/INBOX
-    SubFolders Verbatim
+        Channel proton
+        Far :proton-remote:
+        Near :proton-local:
+        Patterns * !"All Mail"
+        Sync Pull
+        Create Near
+        Remove Near
+        Expunge Near
+        SyncState *
+      '';
 
-    Channel proton
-    Far :proton-remote:
-    Near :proton-local:
-    Patterns * !"All Mail"
-    Sync Pull
-    Create Near
-    Remove Near
-    Expunge Near
-    SyncState *
-  '';
+      # The index lives outside the Maildir, so the backup carries mail, not a
+      # database `notmuch new` rebuilds.
+      xdg.configFile."notmuch/default/config".text = ''
+        [database]
+        path=${home}/.local/share/notmuch/proton
+        mail_root=${maildir}
 
-  # The index lives outside the Maildir, so the backup carries mail, not a
-  # database `notmuch new` rebuilds.
-  xdg.configFile."notmuch/default/config".text = ''
-    [database]
-    path=${home}/.local/share/notmuch/proton
-    mail_root=${maildir}
+        [user]
+        name=Max Wolf
+        primary_email=max@mwolf.dev
+        other_email=maxwolf01@protonmail.com
 
-    [user]
-    name=Max Wolf
-    primary_email=max@mwolf.dev
-    other_email=maxwolf01@protonmail.com
+        # No inbox tag: `folder:INBOX` says where a message is, and the tag would
+        # land on Sent and Archive too.
+        [new]
+        tags=unread;
+        ignore=.mbsyncstate;.mbsyncstate.journal;.mbsyncstate.new;.mbsyncstate.lock;.uidvalidity
 
-    # No inbox tag: `folder:INBOX` says where a message is, and the tag would
-    # land on Sent and Archive too.
-    [new]
-    tags=unread;
-    ignore=.mbsyncstate;.mbsyncstate.journal;.mbsyncstate.new;.mbsyncstate.lock;.uidvalidity
+        [search]
+        exclude_tags=deleted;spam;
+      '';
+    })
 
-    [search]
-    exclude_tags=deleted;spam;
-  '';
+    (lib.mkIf (here && !onPc) {
+      # mbsync creates the folders inside the Maildir but not the Maildir itself.
+      # Every message in it is decrypted, so only max may read it. On pc
+      # `lifelog-carry move` makes it, the dataset not being there at every switch.
+      home.activation.protonMaildir = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+        run mkdir -p ${maildir}
+        run chmod 700 ${maildir}
+      '';
+    })
+
+    (lib.mkIf (here && onPc) {
+      # Home Manager's unit belongs to a desktop session, which pc has none of.
+      systemd.user.services.protonmail-bridge = {
+        Unit.After = lib.mkForce [ "network-online.target" ];
+        Unit.Wants = [ "network-online.target" ];
+        Install.WantedBy = lib.mkForce [ "default.target" ];
+        Service = {
+          Environment = [ "PATH=${lib.makeBinPath (with pkgs; [ bash coreutils util-linux jq gnupg pass protonmail-bridge ])}" ];
+          ExecStart = lib.mkForce "${user}/.dotfiles/bin/lifelog-home -- ${user}/.dotfiles/bin/proton-bridge --noninteractive";
+          MemorySwapMax = 0;
+          LimitCORE = 0;
+        };
+      };
+      home.packages = [ pkgs.gnupg pkgs.pass ];
+    })
+
+    # Where the mail is not, `notmuch` typed there still asks the machine that has it.
+    (lib.mkIf (!here) {
+      home.packages = lib.optional (config.lifelog.push == config.containerHub.host)
+        (pkgs.writeShellScriptBin "notmuch" ''exec "${user}/.dotfiles/bin/lifelog-home" notmuch "$@"'');
+    })
+  ];
 }

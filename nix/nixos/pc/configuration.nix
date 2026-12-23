@@ -22,6 +22,7 @@
     ./container-hub.nix
     ./host-unlock.nix
     ./jarvis-vm.nix
+    ./lifelog.nix
     ../host-recorder.nix
     ./hardware-alerts.nix
     ./cold-backup.nix

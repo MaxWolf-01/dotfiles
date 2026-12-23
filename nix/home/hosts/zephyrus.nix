@@ -79,9 +79,9 @@ in
     ../gnome.nix
     ../greyline.nix
     ../helferline-mirror.nix
+    ../lifelog.nix
     ../metered-wifi.nix
     ../proc-load.nix
-    ../proton-mail.nix
     ../sudo-touch.nix
     ../timers.nix
     ../vibe-typer.nix
