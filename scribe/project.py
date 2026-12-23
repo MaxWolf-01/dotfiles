@@ -43,6 +43,7 @@ import shutil
 import subprocess
 import tempfile
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -51,7 +52,7 @@ from scribe import notes as notes_step
 from scribe import people as people_store
 from scribe import voices as voices_step
 from scribe import words as words_step
-from scribe.common import LOG, Failed, Progress, read_json, recording_date, run_cmd, sha256_of, slug, write_json
+from scribe.common import LOG, Failed, Progress, encode, hms, read_json, recording_date, run_cmd, sha256_of, slug, write_json
 from scribe.conversation import labels, people, shape_of, with_surnames
 from scribe.page import render_folder
 
@@ -92,7 +93,7 @@ def make(folder: Path, again: list[str] = (), audio: Path | None = None, video: 
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise Failed(f"another scribe make is working on {folder}; this one would only repeat it")
-    m = Make(folder, read_project(folder), again, audio, video, model, progress or Progress([]))
+    m = Make(folder, read_project(folder), again, audio, video, model, progress or Progress())
     m.run()
     return folder
 
@@ -139,20 +140,29 @@ class Make:
 
     # ------------------------------------------------------------ bookkeeping
 
-    def step(self, name: str, key: str, outputs: list[Path], work) -> bool:
-        """Runs work when the outputs are missing or were made from something else; True when it ran."""
+    def step(self, name: str, key: str, outputs: list[Path], work: Callable[[], str]) -> bool:
+        """Runs work, which says what came of it, when the outputs are missing or were made from something else; True when it ran."""
         here = all(p.exists() for p in outputs)
         if name.split()[0] not in self.again and here and self.records.get(name, key) == key:
             if name not in self.records:
                 LOG.write(f"{name}: taken as made from what is there now")
                 self.record(name, key)
+            self.progress.unchanged(name)
             return False
-        self.progress.say(f"{name} ...")
         LOG.write(f"{name}: making")
-        work()
+        with self.progress.step(name, self.to_come(name.split()[0])):
+            self.progress.outcome = work()
         self.ran.append(name)
         self.record(name, key)
         return True
+
+    def to_come(self, name: str) -> list[str]:
+        """The steps after this one whose output is not there yet, so they are sure to run."""
+        makes = {"voices": "conversation.json", "clean": "clean.json", "notes": "analysis.json", "slides": "figures.json", "page": "report.html"}
+        wanted = {"voices", *(self.want & {"clean", "notes"}), *({"slides"} if "slides" in self.want and self.video_file else ()),
+                  *({"page"} if self.want & {"transcript", "page"} else ())}
+        order = ["words", "voices", "notes", "clean", "slides", "page"]
+        return [s for s in order[order.index(name) + 1 :] if s in wanted and not (self.folder / makes[s]).exists()]
 
     def record(self, name: str, value) -> None:
         if self.records.get(name) == value:
@@ -172,7 +182,7 @@ class Make:
         shape = shape_of(conv)
         if "notes" in self.want:
             self.step("notes", digest(shape, self.p.get("context", ""), self.p.get("me", "")), [self.folder / "analysis.json"],
-                      lambda: write_json(self.folder / "analysis.json", notes_step.notes(read_json(conv_path), self.p.get("context", ""), self.model, self.progress)))
+                      lambda: self.notes(conv_path))
         if "clean" in self.want:
             going_on = self.going_on()
             self.step("clean", digest(shape, self.p.get("context", ""), going_on), [self.folder / "clean.json"], lambda: self.clean(conv_path, going_on))
@@ -182,12 +192,15 @@ class Make:
         if self.want & {"transcript", "page"}:
             inputs = [read_json(p) if p.exists() else None for p in (conv_path, self.folder / "analysis.json", self.folder / "figures.json")]
             outs = [self.folder / f"{self.folder.name}.md", self.folder / "report.html", self.folder / "analysis.md"]
-            self.step("page", digest(inputs, (self.folder / "audio.opus").exists()), outs, lambda: render_folder(self.folder))
+            self.step("page", digest(inputs, (self.folder / "audio.opus").exists()), outs, lambda: self.page())
         if "clean" in self.want and (self.folder / "clean.json").exists():
             md = clean_step.markdown(read_json(conv_path), read_json(self.folder / "clean.json"), self.title())
             if not (self.folder / "clean.md").exists() or (self.folder / "clean.md").read_text() != md:
                 (self.folder / "clean.md").write_text(md)
-        self.progress.say("made " + ", ".join(self.ran) if self.ran else "nothing to make: everything is up to date")
+        if not self.ran:
+            self.progress.say(f"{chr(10) + '    ' if self.progress.live else ''}nothing to make: everything is up to date")
+        elif not self.progress.live:  # a terminal shows each step's own line
+            self.progress.say("made " + ", ".join(self.ran))
 
     def voices_key(self) -> str:
         v = read_verdicts(self.folder)
@@ -227,8 +240,13 @@ class Make:
         lang = self.p.get("language", "auto")
         out = self.folder / "cache" / "words" / f"{slug(name, 80)}.json"
         key = digest([a.sha256 for a in audio], span, lang, terms, running)
-        self.step(f"words {name}" if name != "talk" else "words", key, [out], lambda: write_json(out, words_step.transcribe(
-            audio, running, span, lang, terms, fresh="words" in self.again, key=fetch_key, progress=self.progress)))
+
+        def transcribe() -> str:
+            got = words_step.transcribe(audio, running, span, lang, terms, fresh="words" in self.again, key=fetch_key, progress=self.progress)
+            write_json(out, got)
+            return f"{sum(w['type'] == 'word' for w in got['words']):,} words in {hms(got['to'] - got['from'])}"
+
+        self.step(f"words {name}" if name != "talk" else "words", key, [out], transcribe)
         return read_json(out)
 
     def talk_audio(self) -> Entry:
@@ -345,7 +363,7 @@ class Make:
             LOG.write("audio.opus kept as it is until the recording ends")
             return
         part = self.folder / "cache" / "audio.opus.part"
-        with tempfile.TemporaryDirectory(prefix="scribe-opus-") as tmp:
+        with self.progress.step("audio", self.to_come("slides")), tempfile.TemporaryDirectory(prefix="scribe-opus-") as tmp:
             try:
                 if self.p.get("url"):
                     src = self.talk_file()[0].path
@@ -354,15 +372,25 @@ class Make:
                     build_audio(self.entries(), read_json(self.folder / "cache" / "words.json")["stretches"], src)
             except Failed as exc:
                 LOG.write(f"audio.opus not made: {exc}")
+                self.progress.outcome = "none, so the page has no player"
                 return
-            run_cmd(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(src), "-map", "0:a:0", "-vn", "-ac", "1", "-c:a", "libopus", "-b:a", "24k",
-                     "-application", "voip", "-f", "opus", str(part)], "making audio.opus")
+            encode(src, part, 24, "compressing it for the page", self.progress)
+            self.progress.outcome = f"{part.stat().st_size / 1e6:.1f} MB"
         part.replace(opus)
         self.record("opus", key)
 
     # ------------------------------------------------------------ the steps past words
 
-    def voices(self, words: Path) -> None:
+    def notes(self, conv_path: Path) -> str:
+        got = notes_step.notes(read_json(conv_path), self.p.get("context", ""), self.model, self.progress)
+        write_json(self.folder / "analysis.json", got)
+        return f"{counted(got['chapters'], 'chapter')}, {counted(got['quotes'], 'quote')}, {counted(got['mentions'], 'mention')}"
+
+    def page(self) -> str:
+        render_folder(self.folder)
+        return "report.html"
+
+    def voices(self, words: Path) -> str:
         """conversation.json, the voices heard before not heard again and their names kept, unless --again voices."""
         names = [(people_store.known(x) or {"name": x})["name"] for x in self.p.get("people", [])]
         w = read_json(words)
@@ -384,6 +412,7 @@ class Make:
         if w.get("stretches"):
             conv["stretches"] = w["stretches"]
         write_json(self.folder / "conversation.json", conv)
+        return counted(people(conv), "speaker")
 
     def follow_project(self, conv_path: Path) -> None:
         """The date, url and reader project.toml gives, in the conversation, without hearing it again."""
@@ -413,11 +442,12 @@ class Make:
             write_json(an, notes_step.fit_notes(notes_step.rename_in_notes(read_json(an), with_surnames(to)), conv))
         LOG.write("names followed: " + ", ".join(f"{a} to {b}" for a, b in to.items()))
 
-    def clean(self, conv_path: Path, going_on: bool) -> None:
+    def clean(self, conv_path: Path, going_on: bool) -> str:
         out = self.folder / "clean.json"
         before = read_json(out) if out.exists() and "clean" not in self.again else None
         got = clean_step.clean(read_json(conv_path), before, self.p.get("context", ""), self.model, progress=self.progress, going_on=going_on)
         write_json(out, got)
+        return counted(got["turns"], "turn")
 
     def slides(self) -> None:
         figures = self.folder / "figures.json"
@@ -429,14 +459,21 @@ class Make:
         if not video.is_file():
             raise Failed(f"no such file: {video}")
 
-        def find():
-            figures.write_text(subprocess_in(self.folder, [str(SLIDES), str(video), "--out", "slides", "--name", self.folder.name]))
+        def find() -> str:
+            self.progress.doing("looking through the video for slides")
+            found = subprocess_in(self.folder, [str(SLIDES), str(video), "--out", "slides", "--name", self.folder.name])
+            figures.write_text(found)
+            return counted({f["file"] for f in json.loads(found)}, "slide")
 
         self.step("slides", sha256_of(video), [figures], find)
 
 
-def who(folder: Path) -> str:
-    """Who is heard in a project, by what is left to do about each, with the command that does it."""
+def counted(things, name: str) -> str:
+    return f"{len(things):,} {name}{'' if len(things) == 1 else 's'}"
+
+
+def who(folder: Path) -> list[tuple[str, str, str | None]]:
+    """Who is heard in a project, by what is left to do about each: what that is, the names, the command that does it."""
     folder = folder.expanduser().resolve()
     conv = read_json(folder / "conversation.json")
     label = labels(conv["speakers"])
@@ -462,8 +499,7 @@ def who(folder: Path) -> str:
         "unheard": ("named before voices were compared", lambda g: f"scribe make {shlex.quote(str(folder))} --again voices"),
         "guests": ("guests nobody named", name_one),
     }
-    return "\n".join(line for g, (what, command) in says.items() if g in of
-                     for line in (f"{what}: {', '.join(of[g])}", *([f"  {command(g)}"] if command else [])))
+    return [(what, ", ".join(of[g]), command(g) if command else None) for g, (what, command) in says.items() if g in of]
 
 
 def read_verdicts(folder: Path) -> dict:

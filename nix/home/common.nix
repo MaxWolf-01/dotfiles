@@ -1,4 +1,7 @@
 { config, pkgs, lib, rime, system, ... }:
+let
+  jarvisAddress = "100.66.144.19";
+in
 {
   imports = [
     ./machines.nix
@@ -391,8 +394,27 @@
         Port = 8022;
       };
       jarvis = {
-        HostName = "100.124.185.86";
+        HostName = jarvisAddress;
         User = "root";
+      };
+      # Logins of jobs nobody is there for, each by a key of its own that can do
+      # nothing but the job: the push of the documents (nix/nixos/jarvis/sync.nix),
+      # and pc's reading of Jarvis's backup repository (backup/jarvis_repo_copy.sh).
+      jarvis-sync = {
+        HostName = jarvisAddress;
+        User = "jarvis-sync";
+        IdentityFile = "~/.ssh/jarvis-sync";
+        IdentityAgent = "none";
+        BatchMode = "yes";
+        StrictHostKeyChecking = "accept-new";
+      };
+      jarvis-repo = {
+        HostName = "zh5684.rsync.net";
+        User = "zh5684";
+        IdentityFile = "~/.ssh/jarvis-repo";
+        IdentityAgent = "none";
+        BatchMode = "yes";
+        StrictHostKeyChecking = "accept-new";
       };
       yapit-prod = {
         HostName = "100.64.187.19";
