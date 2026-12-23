@@ -369,11 +369,12 @@ exit 1
         self.registered(session, pid=gone.pid, started=None, **extra)
 
     def statusline(self, session: str, at: float, config_dir: Path | str | None = None, context: tuple | None = None,
-                   seven_day: tuple | None = None) -> None:
+                   seven_day: tuple | None = None, **kept) -> None:
         """What the statusline keeps of a render: Claude Code's statusline input as received, with the account it ran
-        under and when it ran added. The week's window is (used percentage, resets at); a pro account's input carries none."""
+        under and when it ran added, and in `kept` when its limits came (`limits_at`), which one from before the
+        statusline kept that lacks. The week's window is (used percentage, resets at); a session with no answer yet has none."""
         data = {"session_id": session, "model": {"id": "claude-opus-5-5", "display_name": "Opus"},
-                "workspace": {"current_dir": str(self.home)}, "config_dir": str(config_dir or self.home / ".claude"), "written_at": at,
+                "workspace": {"current_dir": str(self.home)}, "config_dir": str(config_dir or self.home / ".claude"), "written_at": at, **kept,
                 **({"context_window": {"used_percentage": context[0], "total_input_tokens": context[1],
                                        "context_window_size": 200000}} if context else {}),
                 "rate_limits": {"seven_day": {"used_percentage": seven_day[0], "resets_at": seven_day[1]}} if seven_day else {}}
