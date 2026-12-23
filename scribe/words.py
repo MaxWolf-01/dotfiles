@@ -228,25 +228,21 @@ def request(audio: list[Audio], a: float, b: float, language: str, keyterms: lis
         flac = Path(tmp) / "audio.flac"
         pcm(audio, a, b, flac)
         total = flac.stat().st_size
-        progress.say(f"sending {hms(b - a)} of audio, from {hms(a)}")
+        progress.doing(f"sending {hms(b - a)} of audio, from {hms(a)}")
         LOG.write(f"request: POST {SCRIBE_URL}, {total} bytes for {a:.2f}-{b:.2f} s, fields {json.dumps(fields)}")
         started = time.monotonic()
-        upload: dict = {}
+        upload: dict[str, float] = {}
 
-        def send():
-            with Counting(flac) as f, httpx.Client(timeout=httpx.Timeout(60, read=3 * 3600, write=600)) as c:
-                upload["file"] = f
-                return c.post(SCRIBE_URL, headers={"xi-api-key": secret}, data=fields, files={"file": (flac.name, f, "audio/flac")})
-
-        def doing() -> str:
-            sent = getattr(upload.get("file"), "sent", 0)
-            if sent < total:
-                return f"uploading {sent / 1e6:.1f} of {total / 1e6:.1f} MB, {hms(time.monotonic() - started)}"
+        def sending() -> str:
+            if f.sent < total:
+                return f"uploading {f.sent / 1e6:.1f} of {total / 1e6:.1f} MB"
             upload.setdefault("done", time.monotonic())
-            return f"uploaded {total / 1e6:.1f} MB, waiting for the transcription {hms(time.monotonic() - upload['done'])}"
+            return f"uploaded {total / 1e6:.1f} MB, transcribing for {hms(time.monotonic() - upload['done'])}"
 
         try:
-            r = progress.waiting(send, doing)
+            with Counting(flac) as f, httpx.Client(timeout=httpx.Timeout(60, read=3 * 3600, write=600)) as c:
+                progress.doing(sending)
+                r = c.post(SCRIBE_URL, headers={"xi-api-key": secret}, data=fields, files={"file": (flac.name, f, "audio/flac")})
         except httpx.HTTPError as exc:
             raise Failed(f"the request to ElevenLabs failed ({exc!r}). Check the network and run again; nothing was kept or charged.")
     headers = {k: v for k, v in r.headers.items()

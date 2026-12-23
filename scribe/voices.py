@@ -293,7 +293,7 @@ def embed(cut, pieces: list[dict], progress: Progress) -> list:
 
     cmd = shlex.split(os.environ["SCRIBE_EMBED"]) if os.environ.get("SCRIBE_EMBED") else EMBED
     start, end = min(p["a"] for p in pieces), max(p["b"] for p in pieces)
-    progress.say(f"fingerprinting {len(pieces)} stretches of {hms(end - start)} of audio")
+    progress.doing(f"comparing voices, {len(pieces):,} stretch{"" if len(pieces) == 1 else "es"} of {hms(end - start)} of audio")
     with tempfile.TemporaryDirectory(prefix="scribe-voices-") as tmp:
         wav = Path(tmp) / "audio.wav"
         cut(start, end, wav)
