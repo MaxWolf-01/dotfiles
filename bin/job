@@ -231,6 +231,7 @@ cmd_run() {
     # measure whatever already holds the port.
     ends_in 1
     until_event job "$dir" ends "$ends"
+    case $event in gone|removed) die "$name's runner died as it started" ;; esac
     if [ -f "$status" ]; then
         if [ "$(exit_of "$status")" != 0 ]; then
             echo "job: $name failed at once  $(cat "$status")" >&2
@@ -664,7 +665,7 @@ verdict() { # <state> <detail> <log>
 ends_in() {
     local up
     read -r up _ < /proc/uptime
-    ends=$(( 10#${up/./} + $1 * 100 ))
+    ends=$(( 10#${up/./} + 10#$1 * 100 ))
 }
 
 # until_event <key> <value> ...: sleeps until what the waiter below is given happens, and sets `event` and `detail`.
@@ -709,6 +710,7 @@ my $dir = beside($file // '');
 # where the kernel refused to be asked at all, as with the user's inotify instances used up.
 my ($BACKSTOP, $REFUSED) = (60, 1);
 my $LOG_GAP = 0.5;   # seconds between two reads of a growing log
+my $AGAIN = 65536;   # bytes
 my $SETTLE = 0.2;    # seconds an end without a status line has to hold: its files may be half moved or half removed
 my $START = 15;      # seconds a job may go without a runner: `start` gives it 10
 
@@ -744,36 +746,32 @@ sub ended {
 sub up { open my $in, '<', '/proc/uptime' or die; (split ' ', <$in>)[0] }
 sub text { open my $in, '<', shift or return ''; local $/; <$in> // '' }
 
-# The log goes to one grep for the whole wait, which ends at a match. A last line still without its newline is given
-# one, so that a prompt counts, and is sent again once it has grown.
-my ($grep, $to, $sent, $line, $read) = (undef, undef, 0, 0, 0);
+# Whether what the log has gained holds a match, read again from the start of its last line, which may have been half
+# written, but at most $AGAIN back: a progress bar never ends its line.
+my ($sent, $line, $read) = (0, 0, 0);
 sub matches {
-    if ($grep && waitpid($grep, 1) == $grep) {
-        my $rc = $?;
-        delete $pidfd{$grep};
-        return 1 if $rc == 0;
-        ($grep, $sent, $line) = (undef, 0, 0);
-    }
     my $size = -s $log // 0;
-    return 0 if $size == $sent || up() < $read + $LOG_GAP;
-    if (!$grep) { $grep = open $to, '|-', 'grep', '-qE', '-e', $o{watch} or return 0; ended($grep); $to->autoflush }
-    local $SIG{PIPE} = 'IGNORE';   # grep ends at a match, with the rest unread
+    return 0 if $size == $sent;
     $read = up();
     open my $in, '<:raw', $log or return 0;
     $line = 0 if $size < $line;
-    seek $in, $line, 0;
-    my ($at, $last) = ($line, "\n");
-    while ($at < $size and my $n = read $in, my $part, $size - $at < 1 << 20 ? $size - $at : 1 << 20) {
-        print $to $part;
+    sysseek $in, $line, 0;
+    local $SIG{PIPE} = 'IGNORE';   # grep ends at a match, with the rest unread
+    open my $to, '|-', 'grep', '-qE', '-e', $o{watch} or return 0;
+    my ($at, $next) = ($line, $line);
+    while ($at < $size and my $n = sysread $in, my $part, 65536) {
+        syswrite $to, $part or last;
         my $newline = rindex $part, "\n";
-        $line = $at + $newline + 1 if $newline >= 0;
+        $next = $at + $newline + 1 if $newline >= 0;
         $at += $n;
-        $last = substr $part, -1;
     }
-    print $to "\n" if $last ne "\n";
-    $sent = $at;
+    close $to;
+    return 1 if $? == 0;
+    # 1 is grep's answer that nothing matched; one that was killed gave none, and the next look asks again.
+    ($sent, $line) = ($at, $next > $at - $AGAIN ? $next : $at - $AGAIN) if $? >> 8 == 1;
     0;
 }
+sub unread { defined $o{watch} && (-s $log // 0) != $sent }
 
 my $born = up();
 my @due;
@@ -790,7 +788,8 @@ sub look {
         if (-e $file) { my ($line) = text($file) =~ /^(.*)/; return ("done $line", $line ne '') }
     }
     return ('asks', 1) if $o{asks} && $meta =~ /^tty=(.*)/m && $1 eq '1';
-    return ('watch', 1) if defined $o{watch} && matches();
+    my $over = defined $o{ends} && up() * 100 >= $o{ends};
+    return ('watch', 1) if unread() && ($over || up() >= $read + $LOG_GAP) && matches();
     return ("gone $pid", !defined $file) if $ended;
     if ($job && !defined $pid) { push @due, my $by = $born + $START; return ('gone (none)', 1) if up() >= $by }
     if (defined $o{stall} and my $written = (Time::HiRes::stat($log))[9]) {
@@ -798,12 +797,12 @@ sub look {
         return ('stalled ' . int $quiet, 1) if $quiet >= $o{stall};
         push @due, up() + $o{stall} - $quiet;
     }
-    if (defined $o{ends}) { return ('deadline', 1) if up() * 100 >= $o{ends}; push @due, $o{ends} / 100 }
+    return ('deadline', 1) if $over;
+    push @due, $o{ends} / 100 if defined $o{ends};
     ();
 }
 
 require Time::HiRes if defined $o{stall};
-require IO::Handle if defined $o{watch};
 my $files = defined $file ? notices() : undef;
 my $grows = defined $o{watch} ? notices() : undef;
 my $timer = $TIMERFD_CREATE ? fd(syscall $TIMERFD_CREATE, $BOOTTIME, $CLOEXEC) : fd(-1);
@@ -815,10 +814,8 @@ while (1) {
     # The kernel is asked to tell of a change before the look that would miss it.
     on($files, $dir, $CREATE | $MOVED_TO | $DELETE_SELF | $MOVE_SELF);
     for my $empty (grep { defined($_) && -e $_ && !-s _ } $file, $job && "$job/meta") { on($files, $empty, $MODIFY | $CLOSE_WRITE) }
-    if (defined $grows) {
-        on($grows, beside($log), $CREATE | $MOVED_TO) if !-e $log;
-        on($grows, $log, $MODIFY);
-    }
+    on($files, beside($log), $CREATE | $MOVED_TO) if (defined $o{watch} || defined $o{stall}) && !-e $log;
+    on($grows, $log, $MODIFY) if defined $grows;
     my ($event, $sure) = look();
     if (defined $event) {
         $settled //= up() + $SETTLE;
@@ -827,7 +824,7 @@ while (1) {
     } else { undef $settled }
 
     # A log still to be read is read once its gap is over, and more of it is no news until then.
-    my $unread = defined $o{watch} && (-s $log // 0) != $sent;
+    my $unread = unread();
     push @due, $read + $LOG_GAP if $unread;
     my ($next) = sort { $a <=> $b } @due;
     my $left = defined $next ? $next - up() : undef;

@@ -1,10 +1,7 @@
 # Suspends a throwaway NixOS VM through a job's end, a wait's deadline and a call's window: each is told within a
-# second or so of the resume. Run it by hand when how bin/job waits changes, from the checkout to test:
+# second or so of the resume. suspend.test runs its driver.
 #
-#   $(nix build --impure --no-link --print-out-paths -f tests/job/suspend-vm.nix driver)/bin/nixos-test-driver
-#
-# It needs KVM (/dev/kvm writable by you) and takes about a minute. It belongs to no test tier: make's tiers run *.test files
-# only. The VM gets the working tree's bin/job, and the nixpkgs its flake.lock pins.
+# The VM gets the working tree's bin/job, and the nixpkgs its flake.lock pins.
 let
   checkout = ./../..;
   flake = builtins.getFlake "git+file://${toString checkout}";
@@ -18,15 +15,7 @@ let
     timed end job wait ends --deadline 300 &
     timed window job call window --within 12 -- sleep 600 &
     sleep 3
-    # The kernel's own test of a suspend: it stops the clocks and all processes as a suspend does, and resumes by itself
-    # after the delay, which this VM does not do from a real one.
-    echo core > /sys/power/pm_test
-    echo 20 > /sys/module/suspend/parameters/pm_test_delay
-    read -r up _ < /proc/uptime
-    echo "clocks before: since boot $up, awake $(awk '/^now at/ {print $3; exit}' /proc/timer_list)" > /dev/ttyS0
     echo mem > /sys/power/state
-    read -r up _ < /proc/uptime
-    echo "clocks after: since boot $up, awake $(awk '/^now at/ {print $3; exit}' /proc/timer_list)" > /dev/ttyS0
     resumed=$EPOCHSECONDS
     sleep 3
     {
@@ -34,7 +23,8 @@ let
             (( at >= resumed && at <= resumed + 1 )) && at="in time" || at="$((at - resumed)) s after the resume"
             echo "$name $exit $at"
         done < <(sort /root/ended)
-    } > /dev/ttyS0
+    } > /root/said.new
+    mv /root/said.new /root/said
   '';
 in
 pkgs.testers.runNixOSTest {
@@ -43,14 +33,25 @@ pkgs.testers.runNixOSTest {
     # virtiofs, which the VM would share the host's store over, refuses a suspend.
     virtualisation.useNixStoreImage = true;
     virtualisation.sharedDirectories = lib.mkForce { };
-    boot.kernelParams = [ "no_console_suspend" ];
+    # On the clock source a test VM picks, acpi_pm, no timer fires after the wake.
+    boot.kernelParams = lib.mkAfter [ "clocksource=kvm-clock" ];
     environment.systemPackages = with pkgs; [ tmux perl procps util-linux ];
   };
   testScript = ''
+    import time
+
     machine.wait_for_unit("multi-user.target")
     machine.succeed("install -Dm755 ${../../bin/job} /root/bin/job")
     machine.succeed("systemd-run --unit=suspends --setenv=HOME=/root --setenv=PATH=/root/bin:$PATH bash ${script}")
+    while "suspended" not in machine.send_monitor_command("info status"):
+        time.sleep(0.1)
+    # Longer than the deadline and the window have left.
+    time.sleep(20)
+    machine.send_monitor_command("system_wakeup")
+    machine.wait_for_file("/root/said", timeout=60)
+    said = machine.succeed("cat /root/said")
+    print(said)
     for line in ("deadline exit=5 in time", "end exit=1 in time", "window exit=0 in time"):
-        machine.wait_for_console_text(line, timeout=60)
+        assert line in said, f"no '{line}'"
   '';
 }
