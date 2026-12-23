@@ -3,7 +3,7 @@
 {
   # A system unit, not a user one: fewest moving parts on a headless host (no
   # user-manager lingering, no ordering against tailscaled-set). Running as root
-  # is not a trust boundary here — max is in wheel and docker.
+  # is not a trust boundary here — max is in wheel.
   systemd.services.tailnet-lock-sign = {
     description = "Sign Mullvad exit nodes locked out by Tailnet Lock";
     after = [ "tailscaled.service" "network-online.target" ];
