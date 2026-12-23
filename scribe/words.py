@@ -22,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from scribe.common import LOG, Failed, Progress, data_dir, duration_of, hms, in_background, read_json, run_cmd, sha256_of, write_json
+from scribe.common import LOG, Failed, Progress, data_dir, duration_of, hms, read_json, run_cmd, sha256_of, write_json
 
 
 SCRIBE_URL = os.environ.get("SCRIBE_API_URL") or "https://api.elevenlabs.io/v1/speech-to-text"
@@ -100,7 +100,7 @@ def transcribe(audio: list[Audio], running: bool, span: tuple[float, float] | No
     Each word is the service's own (text, start, end, type, speaker_id), with its times moved to
     seconds of the input. `to` is how far the input is transcribed, short of its end where a
     running recording's last piece ended at a quiet moment."""
-    progress = progress or Progress([])
+    progress = progress or Progress()
     total = sum(a.seconds for a in audio)
     a, b = span or (0.0, total)
     pieces = [] if fresh else placed(audio)
@@ -238,16 +238,15 @@ def request(audio: list[Audio], a: float, b: float, language: str, keyterms: lis
                 upload["file"] = f
                 return c.post(SCRIBE_URL, headers={"xi-api-key": secret}, data=fields, files={"file": (flac.name, f, "audio/flac")})
 
-        def tick():
+        def doing() -> str:
             sent = getattr(upload.get("file"), "sent", 0)
             if sent < total:
-                progress.update(f"uploading {sent / 1e6:.1f} of {total / 1e6:.1f} MB, {hms(time.monotonic() - started)}")
-            else:
-                upload.setdefault("done", time.monotonic())
-                progress.update(f"uploaded {total / 1e6:.1f} MB, waiting for the transcription {hms(time.monotonic() - upload['done'])}")
+                return f"uploading {sent / 1e6:.1f} of {total / 1e6:.1f} MB, {hms(time.monotonic() - started)}"
+            upload.setdefault("done", time.monotonic())
+            return f"uploaded {total / 1e6:.1f} MB, waiting for the transcription {hms(time.monotonic() - upload['done'])}"
 
         try:
-            r = in_background(send, tick)
+            r = progress.waiting(send, doing)
         except httpx.HTTPError as exc:
             raise Failed(f"the request to ElevenLabs failed ({exc!r}). Check the network and run again; nothing was kept or charged.")
     headers = {k: v for k, v in r.headers.items()

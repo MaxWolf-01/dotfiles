@@ -79,7 +79,7 @@ def hear(words_out: dict, cut: Callable[[float, float, Path], None], people: lis
     given one goes into no group's fingerprint."""
     import numpy as np
 
-    progress = progress or Progress([])
+    progress = progress or Progress()
     words = words_of(words_out)
     pieces = pieces_of(words)
     vectors = fingerprints(pieces, words, cut, {} if heard is None else heard, progress)

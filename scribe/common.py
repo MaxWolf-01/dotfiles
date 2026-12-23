@@ -70,8 +70,8 @@ def claude(system: str, prompt: str, schema: dict, model: str, progress: "Progre
     LOG.write(f"claude: {what}, model {model}, prompt {len(prompt)} characters")
     started = time.monotonic()
     try:
-        r = in_background(lambda: subprocess.run(cmd, input=prompt, capture_output=True, text=True),
-                          lambda: progress.update(f"{what}, {hms(time.monotonic() - started)}"))
+        r = progress.waiting(lambda: subprocess.run(cmd, input=prompt, capture_output=True, text=True),
+                             lambda: f"{what}, {hms(time.monotonic() - started)}")
     except FileNotFoundError:
         raise Failed("`model-runs` is not on PATH. Claude Code names the speakers and writes the notes through it; put the mx plugin's bin/ on PATH.")
     again = "The transcription stays kept, so running again costs only the Claude calls."
@@ -119,48 +119,44 @@ LOG = Log()
 
 
 class Progress:
-    """One line per stage on stderr, with the stages listed first. A running stage rewrites its
-    line in place on a terminal. Shows only what is measured: bytes, elapsed time, reported costs."""
+    """What a run tells whoever waits for it, on stderr, and what it paid and used, summed up at its end."""
 
-    def __init__(self, stages: list[str]):
-        self.stages = stages
+    def __init__(self):
         self.tty = sys.stderr.isatty()
-        self.live = False
         self.charges: list[tuple[float | None, str]] = []
         self.kept = False
         """Whether audio was asked for that had all been transcribed before."""
         self.calls: list[dict] = []
-        if stages:
-            self.say(f"stages: {', '.join(stages)}")
 
     def say(self, text: str) -> None:
-        if self.live:
-            print(file=sys.stderr)
-            self.live = False
         print(text, file=sys.stderr, flush=True)
 
-    def start(self, stage: str) -> None:
-        self.n, self.stage, self.started = self.stages.index(stage) + 1, stage, time.monotonic()
-        LOG.write(f"stage {stage}: start")
-        self.update("")
+    def waiting[T](self, work: Callable[[], T], doing: Callable[[], str]) -> T:
+        """work() in a thread; its result, or its exception. On a terminal, one line says what doing() gives,
+        rewritten twice a second and erased when work ends."""
+        out: dict = {}
 
-    def prefix(self) -> str:
-        return f"[{self.n}/{len(self.stages)}] {self.stage}"
+        def target():
+            try:
+                out["value"] = work()
+            except BaseException as exc:  # handed to the caller's thread
+                out["error"] = exc
 
-    def update(self, detail: str) -> None:
-        """Rewrite the running stage's line; only on a terminal, where it costs no lines."""
-        if not self.tty:
-            return
-        print(f"\r\033[K{self.prefix()}{': ' + detail if detail else ' ...'}", end="", file=sys.stderr, flush=True)
-        self.live = True
+        worker = threading.Thread(target=target, daemon=True)
+        worker.start()
+        try:
+            while worker.is_alive():
+                self.line(doing())
+                worker.join(0.5)
+        finally:
+            self.line("")
+        if "error" in out:
+            raise out["error"]
+        return out["value"]
 
-    def done(self, outcome: str) -> None:
-        took = time.monotonic() - self.started
-        LOG.write(f"stage {self.stage}: done in {took:.1f} s, {outcome}")
-        if self.live:
-            print("\r\033[K", end="", file=sys.stderr)
-            self.live = False
-        print(f"{self.prefix()}: {outcome} ({took:.1f} s)", file=sys.stderr, flush=True)
+    def line(self, text: str) -> None:
+        if self.tty:
+            print(f"\r\033[K{text}", end="", file=sys.stderr, flush=True)
 
     def paid(self, usd: float | None, how: str) -> None:
         """What a transcription request cost; the only charges a run makes."""
@@ -191,26 +187,6 @@ class Progress:
             lines.append(f"        ${listed:.2f} at API list price, which a subscription does not pay")
         if lines:
             self.say("\n".join(lines))
-
-
-def in_background[T](work: Callable[[], T], tick: Callable[[], None]) -> T:
-    """work() in a thread, with tick() twice a second until it ends; its result, or its exception."""
-    out: dict = {}
-
-    def target():
-        try:
-            out["value"] = work()
-        except BaseException as exc:  # handed to the caller's thread
-            out["error"] = exc
-
-    worker = threading.Thread(target=target, daemon=True)
-    worker.start()
-    while worker.is_alive():
-        tick()
-        worker.join(0.5)
-    if "error" in out:
-        raise out["error"]
-    return out["value"]
 
 
 def run_cmd(cmd: list[str], what: str) -> str:

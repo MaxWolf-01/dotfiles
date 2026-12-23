@@ -92,7 +92,7 @@ def make(folder: Path, again: list[str] = (), audio: Path | None = None, video: 
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise Failed(f"another scribe make is working on {folder}; this one would only repeat it")
-    m = Make(folder, read_project(folder), again, audio, video, model, progress or Progress([]))
+    m = Make(folder, read_project(folder), again, audio, video, model, progress or Progress())
     m.run()
     return folder
 
