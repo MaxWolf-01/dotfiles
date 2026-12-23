@@ -18,8 +18,8 @@ away and going silent each play the desktop's warning sound once, beside the not
 
 A recording is one folder, $XDG_DATA_HOME/recordings/<id>/, named by its start and the
 machine (2026-12-19-190412-zephylux). It holds 16-bit mono FLAC files of a minute each,
-numbered from 0001.flac, and recording.json, which lists a file only once it is finished. A pause
-is the gap between two files' times; `end` is null while the recording runs. A
+numbered from 0001.flac, and recording.json, which lists a file only once it is finished. A pause,
+or a sleep of the machine, is the gap between two files' times; `end` is null while the recording runs. A
 recording whose recorder was killed is closed by the next `rec` that reads it, with
 what its files hold.
 
@@ -71,7 +71,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, NoReturn
+from typing import IO, Annotated, NoReturn
 
 import tyro
 
@@ -345,6 +345,8 @@ def added_already(file: Path) -> str | None:
 # Seconds of nothing but exact zeros, or of nothing at all, after which max is told the microphone hears nothing.
 # A quiet room is never exact zeros; a receiver whose transmitter's battery died can be.
 SILENT_AFTER = 3.0
+# A sleep longer than this many seconds starts a new file.
+SLEEP_CUTS_AFTER = 1.0
 
 
 @dataclass
@@ -353,10 +355,15 @@ class Take:
     which cuts the files."""
 
     began: float
+    """When the audio the cutter counts from was recorded: when the cutter started, until its first audio comes."""
+    slept: float
+    """What asleep() was then."""
     capture: subprocess.Popen
     cutter: subprocess.Popen
     heard: float
     """When a sample other than zero last arrived."""
+    dated: bool = False
+    """The cutter's first audio came."""
     pending: bytes = b""
     ending: bool = False
     """The take was asked to end, so its end is no lost microphone."""
@@ -441,7 +448,7 @@ class Recorder:
                     if not self.handle(self.server.accept()[0]):
                         return
                     break
-                self.hear() if key.data == "audio" else self.cut()
+                self.hear() if key.data == "audio" else self.cut(key.fileobj)
 
     def start_take(self, began: float) -> None:
         self.take = start_take(self.folder, self.microphone.name, began)
@@ -459,7 +466,7 @@ class Recorder:
                 if key.data == "audio":
                     self.hear()
                 elif key.data == "list":
-                    self.cut()
+                    self.cut(key.fileobj)
 
     def hear(self) -> None:
         """Passes what the microphone delivered on to ffmpeg."""
@@ -469,9 +476,15 @@ class Recorder:
         chunk = os.read(take.capture.stdout.fileno(), 1 << 16)
         try:
             if chunk:
+                slept = take.dated and asleep() - take.slept > SLEEP_CUTS_AFTER
+                if not take.dated:
+                    take.began, take.slept, take.dated = time.time() - len(chunk) / 2 / RATE, asleep(), True
                 take.cutter.stdin.write(chunk)
                 take.cutter.stdin.flush()
                 self.arrived += len(chunk)
+                if slept:
+                    # This chunk may have waited in the pipe since before the sleep, so only the next one tells the time.
+                    self.wake()
                 if chunk.strip(b"\0"):
                     take.heard = time.time()
                     if self.silent:
@@ -486,11 +499,30 @@ class Recorder:
         self.selector.unregister(take.capture.stdout)
         take.capture.stdout.close()
 
-    def cut(self) -> None:
+    def wake(self) -> None:
+        """Gives what the same pw-record delivers from here on to a new ffmpeg, which counts from there."""
+        take = self.take
+        self.selector.unregister(take.cutter.stdout)
+        take.cutter.stdin.close()
+        take_lines(self.folder, self.recording, take, take.cutter.stdout.read())
+        if take.cutter.wait():
+            self.recover(take.cutter)
+        take.cutter, take.dated = start_cutter(self.folder), False
+        take.began = take.heard = time.time()
+        self.selector.register(take.cutter.stdout, selectors.EVENT_READ, "list")
+        log(f"{self.recording['id']}: the machine slept")
+
+    def recover(self, cutter: subprocess.Popen) -> None:
+        """Lists the file ffmpeg died inside, which it then never listed."""
+        log(f"{self.recording['id']}: ffmpeg stopped, exit {cutter.returncode}")
+        pick_up(self.folder, self.recording)
+        write(self.folder, self.recording)
+
+    def cut(self, listing: IO[bytes]) -> None:
         """Reads ffmpeg's list of finished files."""
         take = self.take
-        if take is None:
-            return  # an event from the same select() as the take's end
+        if take is None or listing is not take.cutter.stdout:
+            return  # an event from the same select() as the take's end, or as the wake that replaced its ffmpeg
         chunk = os.read(take.cutter.stdout.fileno(), 4096)
         if chunk:
             take_lines(self.folder, self.recording, take, chunk)
@@ -502,9 +534,7 @@ class Recorder:
         reap(take)
         self.take = None
         if take.cutter.returncode:
-            # ffmpeg died inside a file, which it then never listed.
-            pick_up(self.folder, self.recording)
-            write(self.folder, self.recording)
+            self.recover(take.cutter)
         was_silent, self.silent = self.silent, False
         if take.ending:
             if was_silent:
@@ -512,7 +542,6 @@ class Recorder:
             return
         if take.cutter.returncode:
             self.state = "ffmpeg-failed"
-            log(f"{self.recording['id']}: ffmpeg stopped, exit {take.cutter.returncode}")
             notify("raise", "rec", "--while", str(os.getpid()), "Recording paused: ffmpeg stopped",
                    f"ffmpeg stopped writing {self.recording['id']}; what was recorded is kept. "
                    f"Is the disk full? {LOG} says more. rec resume tries again, or rec stop.")
@@ -571,25 +600,33 @@ class Recorder:
 
 
 def start_take(folder: Path, microphone: str, began: float) -> Take:
-    numbers = [int(p.stem) for p in folder.glob("[0-9][0-9][0-9][0-9].flac")]
     capture = subprocess.Popen(
         ["pw-record", "--target", microphone, "-P", "{ node.dont-fallback = true, node.dont-reconnect = true }",
          "--rate", str(RATE), "--channels", "1", "--format", "s16", "--raw", "-"],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, preexec_fn=die_with_parent,
     )
+    return Take(began, asleep(), capture, start_cutter(folder), heard=began)
+
+
+def start_cutter(folder: Path) -> subprocess.Popen:
+    numbers = [int(p.stem) for p in folder.glob("[0-9][0-9][0-9][0-9].flac")]
     # flush_packets keeps the open file whole up to its last packet when everything is killed.
-    cutter = subprocess.Popen(
+    return subprocess.Popen(
         ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-f", "s16le", "-ar", str(RATE), "-ac", "1",
          "-i", "pipe:0", "-c:a", "flac", "-f", "segment", "-segment_time", str(FILE_SECONDS),
          "-segment_start_number", str(max(numbers, default=0) + 1), "-segment_list", "pipe:1",
          "-segment_list_type", "csv", "-segment_format_options", "flush_packets=1", FILE_NAME],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=folder, preexec_fn=die_with_parent,
     )
-    return Take(began, capture, cutter, heard=began)
+
+
+def asleep() -> float:
+    """Seconds the machine has slept since it booted."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
 
 
 def take_lines(folder: Path, recording: dict, take: Take, chunk: bytes) -> None:
-    """ffmpeg's list of finished files, one `name,start,end` line each, in seconds since the take began."""
+    """ffmpeg's list of finished files, one `name,start,end` line each, in seconds since take.began."""
     *lines, take.pending = (take.pending + chunk).split(b"\n")
     for line in lines:
         file, begin, end = line.decode().split(",")

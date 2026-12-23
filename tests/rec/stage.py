@@ -1,4 +1,4 @@
-"""What both rec tests stand rec on: a scratch home, fakes for PipeWire, systemd and notify, and a way to read audio.
+"""What the rec tests stand rec on, suspend.test's VM on its fakes and its reading of audio alone: a scratch home, fakes for PipeWire, systemd and notify, and a way to read audio.
 
 tests/rec/fake-bin/pw-record is the microphone: it hears the clock, so the audio says when it was recorded.
 """

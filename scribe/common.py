@@ -7,10 +7,12 @@ import os
 import re
 import subprocess
 import sys
-import threading
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
+
+from scribe.terminal import Steps
 
 
 def data_dir() -> Path:
@@ -69,8 +71,8 @@ def claude(system: str, prompt: str, schema: dict, model: str, progress: "Progre
     LOG.write(f"claude: {what}, model {model}, prompt {len(prompt)} characters")
     started = time.monotonic()
     try:
-        r = in_background(lambda: subprocess.run(cmd, input=prompt, capture_output=True, text=True),
-                          lambda: progress.update(f"{what}, {hms(time.monotonic() - started)}"))
+        progress.doing(what)
+        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True)
     except FileNotFoundError:
         raise Failed("`model-runs` is not on PATH. Claude names the speakers and writes the notes through it; put the mx plugin's bin/ on PATH.")
     again = "The transcription stays kept, so running again costs only the Claude calls."
@@ -117,49 +119,15 @@ class Log:
 LOG = Log()
 
 
-class Progress:
-    """One line per stage on stderr, with the stages listed first. A running stage rewrites its
-    line in place on a terminal. Shows only what is measured: bytes, elapsed time, reported costs."""
+class Progress(Steps):
+    """A run's steps, and what it paid and used, summed up at its end."""
 
-    def __init__(self, stages: list[str]):
-        self.stages = stages
-        self.tty = sys.stderr.isatty()
-        self.live = False
+    def __init__(self):
+        super().__init__()
         self.charges: list[tuple[float | None, str]] = []
         self.kept = False
         """Whether audio was asked for that had all been transcribed before."""
         self.calls: list[dict] = []
-        if stages:
-            self.say(f"stages: {', '.join(stages)}")
-
-    def say(self, text: str) -> None:
-        if self.live:
-            print(file=sys.stderr)
-            self.live = False
-        print(text, file=sys.stderr, flush=True)
-
-    def start(self, stage: str) -> None:
-        self.n, self.stage, self.started = self.stages.index(stage) + 1, stage, time.monotonic()
-        LOG.write(f"stage {stage}: start")
-        self.update("")
-
-    def prefix(self) -> str:
-        return f"[{self.n}/{len(self.stages)}] {self.stage}"
-
-    def update(self, detail: str) -> None:
-        """Rewrite the running stage's line; only on a terminal, where it costs no lines."""
-        if not self.tty:
-            return
-        print(f"\r\033[K{self.prefix()}{': ' + detail if detail else ' ...'}", end="", file=sys.stderr, flush=True)
-        self.live = True
-
-    def done(self, outcome: str) -> None:
-        took = time.monotonic() - self.started
-        LOG.write(f"stage {self.stage}: done in {took:.1f} s, {outcome}")
-        if self.live:
-            print("\r\033[K", end="", file=sys.stderr)
-            self.live = False
-        print(f"{self.prefix()}: {outcome} ({took:.1f} s)", file=sys.stderr, flush=True)
 
     def paid(self, usd: float | None, how: str) -> None:
         """What a transcription request cost; the only charges a run makes."""
@@ -172,11 +140,12 @@ class Progress:
         LOG.write(f"claude used {json.dumps(result.get('modelUsage', {}))}, list price ${result.get('total_cost_usd', 0):.4f}")
 
     def summary(self) -> None:
-        lines = []
+        if self.live and (self.charges or self.kept or self.calls):
+            self.say("")
         for usd, how in self.charges:
-            lines.append(f"paid:   {'' if usd is None else f'${usd:.2f} to ElevenLabs, '}{how}")
+            self.fact("paid", f"{'' if usd is None else f'${usd:.2f} to ElevenLabs, '}{how}")
         if self.kept and not self.charges:
-            lines.append("paid:   nothing, every second was transcribed before")
+            self.fact("paid", "nothing, every second was transcribed before")
         if self.calls:
             models: dict[str, list[int]] = {}
             for r in self.calls:
@@ -186,30 +155,24 @@ class Progress:
                     t[1] += u["outputTokens"]
             used = "; ".join(f"{m}, {i:,} tokens in, {o:,} out" for m, (i, o) in models.items())
             listed = sum(r.get("total_cost_usd") or 0 for r in self.calls)
-            lines.append(f"claude: {len(self.calls)} call{'' if len(self.calls) == 1 else 's'}" + (f", {used}" if used else ""))
-            lines.append(f"        ${listed:.2f} at API list price, which a subscription does not pay")
-        if lines:
-            self.say("\n".join(lines))
+            self.fact("claude", f"{len(self.calls)} call{'' if len(self.calls) == 1 else 's'}" + (f", {used}" if used else ""),
+                      f"${listed:.2f} at API list price, which a subscription does not pay")
 
 
-def in_background[T](work: Callable[[], T], tick: Callable[[], None]) -> T:
-    """work() in a thread, with tick() twice a second until it ends; its result, or its exception."""
-    out: dict = {}
-
-    def target():
-        try:
-            out["value"] = work()
-        except BaseException as exc:  # handed to the caller's thread
-            out["error"] = exc
-
-    worker = threading.Thread(target=target, daemon=True)
-    worker.start()
-    while worker.is_alive():
-        tick()
-        worker.join(0.5)
-    if "error" in out:
-        raise out["error"]
-    return out["value"]
+def encode(audio: Path, to: Path, kbit: int, what: str, progress: Progress) -> None:
+    """The audio as mono Opus tuned for speech, at `to`, the running step showing how far it has got."""
+    total = duration_of(audio)
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(audio), "-map", "0:a:0", "-vn", "-ac", "1", "-c:a", "libopus", "-b:a", f"{kbit}k",
+           "-application", "voip", "-f", "opus", "-progress", "pipe:1", str(to)]
+    at = 0.0
+    progress.doing(lambda: f"{what}, {min(99, 100 * at / total) if total else 0:.0f}%")
+    with tempfile.TemporaryFile("w+") as errors, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors, text=True) as p:
+        for line in p.stdout:
+            if m := re.match(r"out_time_us=(\d+)", line):
+                at = int(m[1]) / 1e6
+        if p.wait():
+            errors.seek(0)
+            raise Failed(f"{what} failed (ffmpeg exited {p.returncode}): {errors.read().strip()[-800:]}")
 
 
 def run_cmd(cmd: list[str], what: str) -> str:

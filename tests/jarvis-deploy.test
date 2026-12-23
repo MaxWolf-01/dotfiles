@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# tier: fast
+# Drive bin/jarvis-deploy, and the bin/deploy and bin/ssh-held it runs, in a scratch home whose ~/.dotfiles has an
+# origin, with stand-ins for ssh, nix and nixos-rebuild. Run it directly; no framework. tests/jarvis-access-vm.nix
+# drives the login itself over a real sshd.
+#
+# What max relies on: a deploy logs in to jarvis, which takes his touch, before anything else, and with no login
+# leaves the pin, the origin and the host as they were and says what is missing; with one it moves the pin, pushes it
+# and switches jarvis, on that one login.
+
+set -uo pipefail
+
+. "$(dirname "${BASH_SOURCE[0]}")/check.sh"
+needs git jq
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+export HOME="$scratch/home" XDG_RUNTIME_DIR="$scratch" LOG="$scratch/log" TOUCH="$scratch/touch"
+export GIT_CONFIG_GLOBAL="$scratch/gitconfig" NIX_HOST=laptop
+git config --global user.name max && git config --global user.email max@laptop && git config --global init.defaultBranch master
+
+mkdir -p "$HOME" "$scratch/fakes"
+git init -q --bare "$scratch/origin.git"
+git init -q "$HOME/.dotfiles" && cp -r "$repo/bin" "$HOME/.dotfiles/bin"
+# `hosts unlock` has a test of its own; here it says it was asked.
+printf '#!/bin/sh\necho "hosts $*" >>"$LOG"\n' >"$HOME/.dotfiles/bin/hosts"
+echo '{"nodes":{"jarvis":{"locked":{"rev":"0000000aaaa"}}}}' >"$HOME/.dotfiles/flake.lock"
+dot() { git -C "$HOME/.dotfiles" "$@"; }
+dot add -A && dot commit -qm base && dot remote add origin "$scratch/origin.git" && dot push -q -u origin master
+
+# A login is granted once $TOUCH exists, and is one that shares no other's.
+cat >"$scratch/fakes/ssh" <<'FAKE'
+#!/usr/bin/env bash
+case " $* " in
+    *" -G "*) printf 'hostname jarvis\nport 22\n'
+        [ "${!#}" != jarvis ] || printf 'identityagent /run/user/%%i/ssh-sk-agent\n'; seq -f 'option%g yes' 20000; exit ;;
+    *" jarvis "*) [ -z "${DOWN:-}" ] || exit 255 ;;&
+    *ControlMaster=yes*) [ -z "${UNANSWERED:-}" ] || exec cat
+        [ -e "$TOUCH" ] || { echo "jarvis: the banner" >&2; exit 255; }
+        echo "login" >>"$LOG"; echo open; exec cat ;;
+    *ControlPath=*) ;;
+    *) echo "a login of its own: $*" >>"$LOG" ;;
+esac
+case "$*" in
+    *"id -u") echo 0 ;;
+    *booted-system*) exit 1 ;;
+esac
+FAKE
+# Whether jarvis's port answers is asked through `timeout`; nothing of his does while $DOWN is set.
+printf '#!/bin/sh\n[ -z "$DOWN" ] || exit 1\necho "port up" >>"$LOG"\n' >"$scratch/fakes/timeout"
+cat >"$scratch/fakes/nix" <<'FAKE'
+#!/bin/sh
+echo "nix $1 $2" >>"$LOG"
+sed -i s/0000000aaaa/1111111bbbb/ "$HOME/.dotfiles/flake.lock"
+FAKE
+printf '#!/bin/sh\necho "nixos-rebuild $1 $(echo "$*" | grep -o "target-host [a-z]*")" >>"$LOG"\n' >"$scratch/fakes/nixos-rebuild"
+chmod +x "$scratch/fakes/"* "$HOME/.dotfiles/bin/hosts"
+export PATH="$scratch/fakes:$HOME/.dotfiles/bin:$PATH"
+
+state() { dot rev-parse HEAD; git -C "$scratch/origin.git" rev-parse master; dot status --porcelain; }
+
+before=$(state)
+: >"$LOG"
+out=$(jarvis-deploy 2>&1); status=$?
+check "with no touch, the deploy fails" 255 "$status"
+check "...with the pin, the commit and the origin as they were" "$before" "$(state)"
+check "...having run nothing" "" "$(cat "$LOG")"
+check "...and says why, in the server's words, and that nothing was run" "yes yes" \
+    "$(grep -q 'jarvis: the banner' <<<"$out" && echo yes) $(grep -q 'no login to jarvis, so nothing was run' <<<"$out" && echo yes)"
+
+out=$(UNANSWERED=1 SSH_HELD_WAIT=0.01 jarvis-deploy 2>&1); status=$?
+check "a login that nobody answers ends the deploy too, with nothing run" "255 yes $before" \
+    "$status $(grep -q 'no login to jarvis, so nothing was run' <<<"$out" && echo yes) $(state)"
+out=$(deploy xmg19 jarvis 2>&1); status=$?
+check "with no touch, a deploy of xmg19 and jarvis switches neither" "255 port up" "$status $(paste -sd'|' "$LOG")"
+
+touch "$TOUCH"
+: >"$LOG"
+out=$(deploy xmg19 jarvis 2>&1); status=$?
+check "with one, it logs in to jarvis once, and switches him before a host whose switch may restart him" \
+    "0 port up|login|nixos-rebuild switch target-host jarvis|hosts unlock jarvis|nixos-rebuild switch target-host xmg|hosts unlock xmg19" \
+    "$status $(grep -v '^a login of its own.* xmg' "$LOG" | paste -sd'|')"
+: >"$LOG"
+out=$(DOWN=1 deploy xmg19 jarvis 2>&1); status=$?
+check "with jarvis down, as while pc is locked, it says so and switches the rest" \
+    "0 yes nixos-rebuild switch target-host xmg|hosts unlock xmg19" \
+    "$status $(grep -q 'skipped: jarvis is not reachable' <<<"$out" && echo yes) $(grep -v '^a login of its own.* xmg' "$LOG" | paste -sd'|')"
+: >"$LOG"
+out=$(jarvis-deploy 2>&1); status=$?
+check "with a touch, the deploy logs in once and first, moves the pin and switches jarvis" \
+    "0 login|nix flake update|nixos-rebuild switch target-host jarvis|hosts unlock jarvis" "$status $(paste -sd'|' "$LOG")"
+check "...and the pin's commit is on the origin" "chore(jarvis): deploy jarvis 1111111" \
+    "$(git -C "$scratch/origin.git" log -1 --format=%s master)"
+
+finish

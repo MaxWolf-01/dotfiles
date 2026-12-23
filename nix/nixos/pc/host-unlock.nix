@@ -1,7 +1,8 @@
 # What pc keeps locked after a boot, and the command that unlocks it with the
 # secrets `hosts unlock pc` (bin/hosts) sends from zephylux, one per ssh call, on
 # stdin: the age key (decrypted to tmpfs), the SSH key's passphrase (the key
-# goes into the agent), and the passphrases of the encrypted ZFS datasets.
+# goes into the agent), the passphrases of the encrypted ZFS datasets, and the
+# key of Jarvis's disk (./jarvis-vm.nix).
 # Without it they wait for max's first login (secrets/zshrc) and `zfs-unlock`,
 # and the backups that need them skip until then.
 { config, pkgs, lib, ... }:
@@ -54,12 +55,15 @@ let
         zfs)
           sudo /run/current-system/sw/bin/host-unlock-zfs "''${2:-}"
           ;;
+        jarvis)
+          sudo /run/current-system/sw/bin/jarvis-vm unlock
+          ;;
         finish)
           systemctl --user start --no-block tmux-resume-restored.service backup-catchup.target
           echo "pc: unlocked, sessions resuming, backups catching up"
           ;;
         *)
-          echo "usage: host-unlock-receive age-key|ssh-key|zfs <dataset>|finish, the secret on stdin" >&2
+          echo "usage: host-unlock-receive age-key|ssh-key|zfs <dataset>|jarvis|finish, the secret on stdin" >&2
           exit 2
           ;;
       esac
