@@ -58,8 +58,8 @@ pkgs.testers.runNixOSTest {
 
   testScript = { nodes, ... }: let
     address = (builtins.head nodes.server.networking.interfaces.tailscale0.ipv4.addresses).address;
-    ssh = pkgs.writeText "ssh-config" (lib.replaceStrings [ "100.124.185.86" ] [ address ]
-      (assert lib.hasInfix "100.124.185.86" laptopSsh; laptopSsh));
+    ssh = pkgs.writeText "ssh-config" (lib.replaceStrings [ "100.66.144.19" ] [ address ]
+      (assert lib.hasInfix "100.66.144.19" laptopSsh; laptopSsh));
     # The agent matches its allowlist against the provider's resolved path.
     skProvider = "${rig.skDummy}/lib/sk-dummy.so";
     system = nodes.server.system.build.toplevel;
