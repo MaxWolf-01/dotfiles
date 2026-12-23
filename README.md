@@ -21,6 +21,7 @@ dotfiles
 │   │   ├── firefox.nix    # Firefox config, policies, search engines
 │   │   ├── gnome.nix      # GNOME keybindings, extensions, dconf
 │   │   ├── tmux.nix       # tmux config + resurrect
+│   │   ├── lifelog.nix    # lifelog's jobs, on the machine lifelogOn names
 │   │   ├── timers.nix     # systemd timers (zephyrus)
 │   │   ├── pc-timers.nix  # backup/sync timers (pc)
 │   │   ├── wayland.nix

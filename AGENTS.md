@@ -188,9 +188,20 @@ for anything that stopped succeeding. Never add a notification to a job without
 reading why it is silent first. Layers, bounds, the dashboards, and what to do
 when one of them goes red: `docs/monitoring.md`.
 
+## Lifelog
+
+Lifelog, its collectors, the mail and WhatsApp copies and `jarvis-sync` run on one
+machine: `lifelogOn` in `nix/home/lifelog.nix` says which, and moving them is that
+word and `lifelog-carry` (`--help`). On pc they live in the lifelog home, a home
+directory of its own on the encrypted dataset, so a `~/data/...` or
+`~/Documents/lifelog` of theirs is below it. From either machine, `lifelog-home
+<command>` runs a command there (`lifelog-home --help`), and `lifelog` and `notmuch`
+go there by themselves. What only the laptop has, `lifelog-push` carries to pc every
+30 min. pc keeps none of it readable until it is unlocked: the jobs skip, and say so.
+
 ## Mail
 
-max's Proton mailbox is mirrored to `~/data/proton-mail` (zephylux only, every
+max's Proton mailbox is mirrored to `~/data/proton-mail` (where lifelog runs, every
 15 min) and searchable with `notmuch` (`notmuch search`, `notmuch show`;
 `proton-mail-mirror` pulls now). `lifelog mail` reads it as one row per
 message, its body as text; Jarvis reads the same view of the copy `jarvis-sync`
@@ -201,14 +212,14 @@ IMAP or SMTP directly, and never send mail. Setup and limits:
 ## WhatsApp
 
 The phone's newest WhatsApp backup is mirrored, decrypted, to `~/data/whatsapp`
-(zephylux only, hourly, `whatsapp-chat mirror`); `whatsapp-chat` prints a chat
-from it, and `lifelog whatsapp` reads it as one row per message, which Jarvis
-reads from the copy `jarvis-sync` ships. The backup key stays on the laptop.
+(where lifelog runs, hourly, `whatsapp-chat mirror`); `lifelog-home whatsapp-chat`
+prints a chat from it, and `lifelog whatsapp` reads it as one row per message, which Jarvis
+reads from the copy `jarvis-sync` ships. The backup key never leaves that machine.
 `whatsapp-chat --help` says how.
 
 ## Phone usage
 
-`phone-usage-collect` (hourly, zephylux) records the phone's app usage for lifelog; its `--help` says how.
+`phone-usage-collect` (hourly, where lifelog runs) records the phone's app usage for lifelog; its `--help` says how.
 
 ## Recordings
 
@@ -216,7 +227,7 @@ reads from the copy `jarvis-sync` ships. The backup key stays on the laptop.
 
 ## Location
 
-`locations-collect` (hourly, zephylux) pulls the phone's GPSLogger fixes from the endpoint in `secrets/location-endpoint/` into lifelog; its `--help` and `secrets/location-endpoint/setup` say how.
+`locations-collect` (hourly, where lifelog runs) pulls the phone's GPSLogger fixes from the endpoint in `secrets/location-endpoint/` into lifelog; its `--help` and `secrets/location-endpoint/setup` say how.
 
 ## Knowledge Base Publishing
 

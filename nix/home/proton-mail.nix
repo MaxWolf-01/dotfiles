@@ -1,6 +1,6 @@
 # The Proton mailbox as a local Maildir: Proton Mail Bridge decrypts it and
 # serves it over IMAP on 127.0.0.1:1143, mbsync pulls it into ~/data/proton-mail
-# (bin/proton-mail-mirror, on a timer in timers.nix), and notmuch indexes it.
+# (bin/proton-mail-mirror, on a timer in lifelog.nix), and notmuch indexes it.
 # The mirror also writes ~/data/proton-mail.headers.jsonl, the headers lifelog's
 # mail view reads, outside the Maildir and so outside the backup: deleting it
 # costs the next pull a full read. Beside it, proton-mail.arrivals.jsonl keeps
@@ -14,7 +14,10 @@
 # itself still accepts IMAP writes and SMTP (127.0.0.1:1025) from anything
 # holding the Bridge password, which any process running as max can decrypt.
 #
-# One-time login, while the service is stopped (Bridge refuses to run twice):
+# One-time login, while the service is stopped (Bridge refuses to run twice).
+# On pc, where there is no desktop, `proton-bridge` stands for `protonmail-bridge`
+# (bin/proton-bridge says why), each command runs through `lifelog-home`, and ~ is
+# the lifelog home:
 #   systemctl --user stop protonmail-bridge
 #   protonmail-bridge --cli
 #     login                         Proton password, then 2FA
@@ -26,9 +29,12 @@
 #   systemctl --user start protonmail-bridge
 #   proton-mail-mirror
 #
-# Bridge keeps its vault key in the GNOME keyring and its own encrypted cache
-# in ~/.local/share/protonmail/bridge-v3; neither is backed up, and a new
-# machine logs in again.
+# mbsync knows a mail by the number this machine's Bridge gave it. A Bridge logged
+# in anew numbers them anew, so its first pull goes into an empty Maildir.
+#
+# Bridge keeps its vault key in the GNOME keyring, on pc in bin/proton-bridge's, and
+# its own encrypted cache in ~/.local/share/protonmail/bridge-v3; neither cache nor
+# keyring is needed from a backup, since a new machine logs in again.
 { config, lib, pkgs, ... }:
 let
   inherit (config.lifelog) here home;

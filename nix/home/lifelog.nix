@@ -17,7 +17,8 @@ let
   here = config.containerHub.host == on;
   onPc = on == "pc";
   mount = "${home}/data/encrypted";
-  lifelogHome = if onPc then "${mount}/lifelog" else home;
+  pcHome = "${mount}/lifelog";
+  lifelogHome = if onPc then pcHome else home;
 
   # uv runs lifelog for the collectors' last runs jarvis-sync ships, and the
   # `clawd quota` report it ships; jq because bin/run-log builds its line with it;
@@ -143,7 +144,7 @@ let
         Environment = [
           "PATH=${jkuPath}"
         ];
-        ExecStart = "${dotfiles}/bin/with-secrets jku ${secrets}/scripts/jku-collect --record${lib.optionalString onPc " --moodle-root ${lifelogHome}/data/jku-moodle"}";
+        ExecStart = "${dotfiles}/bin/with-secrets jku ${secrets}/scripts/jku-collect --record";
         # jku-collect's own budgets add up to 155 min (KUSSS_BUDGET 5, MOODLE_FIRST_BUDGET
         # 150); the rest is for the collector itself hanging.
         TimeoutStartSec = "165min";
@@ -310,7 +311,7 @@ let
 
     # --- WhatsApp backup → ~/data/whatsapp ---
     # The phone's newest full backup and the daily increments since, decrypted and
-    # merged on the laptop, for whatsapp-chat and lifelog's whatsapp view; jarvis-sync
+    # merged, for whatsapp-chat and lifelog's whatsapp view; jarvis-sync
     # ships it. What a run does: `whatsapp-chat --help`.
     # Hourly, ahead of jarvis-sync's :05: WhatsApp backs up once a day, and a run with
     # nothing new copies and writes nothing.
@@ -643,6 +644,8 @@ in
       mount = if onPc then mount else null;
       # The machine that carries its own files there.
       push = if onPc then laptop else null;
+      # The lifelog home pc has or would have, for the move there and back.
+      pc = { ssh = "pc"; home = pcHome; inherit mount; };
       # The units that run where the store is.
       units = lib.attrNames jobs.services ++ [ "protonmail-bridge" ];
     };

@@ -1,4 +1,4 @@
-# The laptop's push of max's documents, with nobody there to touch a key: a
+# The push of max's documents, with nobody there to touch a key: a
 # login of its own, which a forced command holds to writing the documents
 # mirror. It reads nothing back and reaches nothing else.
 #
