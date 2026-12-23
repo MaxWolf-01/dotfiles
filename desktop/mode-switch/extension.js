@@ -123,7 +123,7 @@ class Switch extends PanelMenu.Button {
         if (ok)
             this._current = name;
         else
-            Main.notify('Mode', output.trim().split('\n').pop() || `mode ${name} failed`);
+            Main.notify('Mode', reason(output) || `mode ${name} failed`);
         this._pending = null;
         const next = this._next;
         this._next = null;
@@ -204,6 +204,12 @@ class Switch extends PanelMenu.Button {
         super._onDestroy();
     }
 });
+
+// The line that says why a run failed: the last one, but for what pkexec adds
+// after a refusal.
+function reason(output) {
+    return output.split('\n').filter(line => line && line !== 'This incident has been reported.').pop();
+}
 
 function state(name, current, pending, next) {
     if (name === next)
