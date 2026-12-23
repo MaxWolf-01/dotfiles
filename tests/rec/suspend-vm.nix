@@ -1,12 +1,6 @@
 # Records with bin/rec in a throwaway NixOS VM that suspends to RAM in the
-# middle, past rec's own inhibitor. Run it by hand when the recorder in bin/rec
-# changes, from the checkout to test:
-#
-#   nix build --impure -L --no-link -f tests/rec/suspend-vm.nix
-#
-# It needs KVM (/dev/kvm writable) and takes about a minute. It belongs to no
-# test tier: make's tiers run *.test files only. The build fails unless every
-# check of suspended.py passes; -L prints them.
+# middle, past rec's own inhibitor. suspend.test builds it, and the build fails
+# unless every check of suspended.py passes.
 #
 # systemd, its inhibitor and the sleep are real; the microphone, pw-dump and
 # notify are fake-bin's. The VM gets the checkout's working tree, uncommitted
@@ -62,11 +56,14 @@ pkgs.testers.runNixOSTest {
     machine.wait_until_succeeds("loginctl list-sessions | grep -q tty1")
     as_max("record")
     machine.succeed("systemd-inhibit --list | grep -q 'rec stop ends it'")
-    machine.succeed("systemctl suspend -i")
-    machine.wait_for_console_text("Suspending console")
-    time.sleep(12)
+    # Stopped, the recorder leaves in the pipe what the microphone hears until the machine sleeps.
+    machine.succeed("pkill -STOP -f 'rec _record$' && systemctl suspend -i")
+    while "suspended" not in machine.send_monitor_command("info status"):
+        time.sleep(0.1)
+    time.sleep(8)
     machine.send_monitor_command("system_wakeup")
     machine.wait_until_succeeds("journalctl -b -k | grep -q 'PM: suspend exit'")
+    machine.succeed("pkill -CONT -f 'rec _record$'")
     as_max("check")
   '';
 }

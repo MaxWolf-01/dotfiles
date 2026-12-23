@@ -55,6 +55,8 @@ def verify() -> None:
     check("the machine slept", True, slept > 5)
     before = seconds()
     until(lambda: seconds() > before + 5, "five seconds of audio after the sleep")
+    rec("pause")
+    arrived = seconds()
     rec("stop")
     [recording] = json.loads(rec("ls", "--json"))
     folder = HOME / "data" / "recordings" / recording["id"]
@@ -64,13 +66,19 @@ def verify() -> None:
 
     off = {path.name: round(start - created(path), 2) for start, _, path in files}
     check("every file starts when it was recorded, to half a second", {}, {f: s for f, s in off.items() if abs(s) > 0.5})
+    heard = [counts(path) for *_, path in files]
+    late = [((round(start * RATE) - first[0] + 32768) % 65536 - 32768) / RATE for (start, *_), first in zip(files, heard)]
+    check("and to a tenth of a second, by the clock the microphone heard", [], [s for s in late if abs(s) > 0.1])
     gaps = [b[0] - (a[0] + a[1]) for a, b in zip(files, files[1:])]
-    check("one gap between the files is as long as the sleep, to a second, and no other is there", [True],
-          [abs(gap - slept) < 1 for gap in gaps if abs(gap) > 0.1])
+    check("one gap between the files is as long as the sleep and the microphone's three seconds, to a second", [True],
+          [abs(gap - slept - 3) < 1 for gap in gaps if abs(gap) > 0.1])
+    ends = {i for i, gap in enumerate(gaps) if gap > 0.1} | {len(files) - 1}
+    check("only the sleep and the stop end a file before its two seconds", [],
+          [path.name for i, (_, length, path) in enumerate(files) if i not in ends and length < 1.9])
     check("every .flac is listed", sorted(p.name for p in folder.glob("*.flac")), [path.name for *_, path in files])
-    heard = [count for *_, path in files for count in counts(path)]
-    check("the audio has one jump, the sleep", 1, len(jumps(heard)))
-    check("the files hold all the audio rec status counted", True, len(heard) / RATE > before + 5)
+    check("no file holds audio from both sides of the sleep", [], [j for counted in heard for j in jumps(counted)])
+    check("the files' audio joins but at the sleep", 1, len(jumps([count for counted in heard for count in counted])))
+    check("the files hold all the audio that arrived", arrived, round(sum(map(len, heard)) / RATE, 3))
     finish()
 
 
