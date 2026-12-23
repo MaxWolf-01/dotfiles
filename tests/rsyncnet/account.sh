@@ -40,7 +40,7 @@ PerSourcePenalties no
 SetEnv PATH=$PATH
 EOF
     cat >"$work/ssh_config" <<EOF
-Match originalhost rsyncnet,rsyncnet-*
+Match originalhost rsyncnet,rsyncnet-*,jarvis-repo
   HostName 127.0.0.1
   Port $port
   User $(id -un)
@@ -50,6 +50,8 @@ Match originalhost rsyncnet,rsyncnet-*
 Match originalhost rsyncnet
   IdentityFile $HOME/.ssh/id_ed25519_sk_rsyncnet_keychain
   IdentityFile $HOME/.ssh/id_ed25519
+Match originalhost jarvis-repo
+  IdentityFile $HOME/.ssh/jarvis-repo
 Match originalhost rsyncnet-*
   IdentityFile $HOME/.ssh/%n
   IdentityFile $HOME/.ssh/id_ed25519

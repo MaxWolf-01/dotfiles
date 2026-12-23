@@ -9,6 +9,8 @@ The file is secrets/backup/rsyncnet-keys, one login per line; its header says wh
 what the login is held to:
 
     push    an add-only restic server on one repository: it reads and adds, and can neither delete nor overwrite
+    copy    the files of one repository, as they lie there and read only, sent by the one rsync that
+            backup/jarvis_repo_copy.sh calls
     list    the names and times of the account's directories, two levels deep
     admin   the whole account, which only a key held on a YubiKey may have
 
@@ -17,10 +19,13 @@ Examples:
     rsyncnet-keys print
     rsyncnet-keys make | rsyncnet-keys fill
     ssh pc .dotfiles/bin/rsyncnet-keys make | rsyncnet-keys fill
+    rsyncnet-keys adopt
     rsyncnet-keys install --dry-run
 """
 
+import base64
 import difflib
+import hashlib
 import os
 import re
 import subprocess
@@ -41,8 +46,10 @@ SAVED = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") /
 REMOTE = ".ssh/authorized_keys"
 LISTING = "rclone lsf --dirs-only -R --max-depth 2 --format tp --time-format RFC3339 ."
 PENDING = "-"
-PLAIN_KEY = r"ssh-ed25519 [A-Za-z0-9+/]+=*"
-YUBIKEY_KEY = r"sk-ssh-ed25519@openssh\.com [A-Za-z0-9+/]+=*"
+# The server's half of `rsync -rt`, which `rsync -vv` prints.
+SEND = "rsync --server --sender -tre.iLsfxCIvu ."
+PLAIN_KEY = r"ssh-ed25519 [A-Za-z0-9+/]+=*( [^\s#]+)?"
+YUBIKEY_KEY = r"sk-ssh-ed25519@openssh\.com [A-Za-z0-9+/]+=*( [^\s#]+)?"
 
 
 @dataclass(frozen=True)
@@ -54,14 +61,17 @@ class Login:
 
     @property
     def key_file(self) -> Path:
-        """Where the holder's ssh looks for it: the `rsyncnet-*` block in nix/home/common.nix."""
-        return SSH_DIR / f"rsyncnet-{'list' if self.access == 'list' else self.repository.removeprefix('restic-')}"
+        """Where the holder's ssh looks for it: `rsyncnet-*` and `jarvis-repo` in nix/home/common.nix."""
+        name = self.repository.removeprefix("restic-")
+        return SSH_DIR / {"list": "rsyncnet-list", "copy": f"{name}-repo"}.get(self.access, f"rsyncnet-{name}")
 
     @property
     def options(self) -> str:
         match self.access:
             case "push":
                 return f'restrict,command="rclone serve restic --stdio --append-only ./{self.repository}" '
+            case "copy":
+                return f'restrict,command="{SEND} {self.repository}/" '
             case "list":
                 return f'restrict,command="{LISTING}" '
             case _:
@@ -96,19 +106,22 @@ class Make:
                 subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"{login.key_file.name}@{login.holder}",
                                 "-f", login.key_file], check=True, stdin=subprocess.DEVNULL)
             public = subprocess.run(["ssh-keygen", "-y", "-f", login.key_file], check=True, capture_output=True, text=True)
-            print(replace(login, key=" ".join(public.stdout.split()[:2])))
+            print(replace(login, key=" ".join(public.stdout.split()[:3])))
 
 
 @dataclass(frozen=True)
 class Fill:
-    """Read lines of the file on stdin and put their keys into it. A line for a login the file does not have is refused."""
+    """Read lines of the file on stdin and put their keys into it, leaving a line that has the key already as it is.
+
+    A line for a login the file does not have is refused."""
 
     def run(self) -> None:
         new = {(l.access, l.repository, l.holder): l for l in parse(sys.stdin.read(), "stdin")}
         lines = KEYS_FILE.read_text().splitlines()
         for number, line in enumerate(lines):
             login = parse_line(line, f"{KEYS_FILE}:{number + 1}")
-            if login and (filled := new.pop((login.access, login.repository, login.holder), None)):
+            filled = new.pop((login.access, login.repository, login.holder), None) if login else None
+            if filled and filled.key.split()[:2] != login.key.split()[:2]:
                 _, mark, comment = line.partition("#")
                 lines[number] = f"{filled}  #{comment}" if mark else str(filled)
         if new:
@@ -119,14 +132,47 @@ class Fill:
 
 
 @dataclass(frozen=True)
+class Adopt:
+    """Take into the file the keys rsync.net has for logins that are still '-', and print the lines it does not know.
+
+    A live line belongs to a login when it holds its key to the same command. What is printed is what `install`
+    refuses to drop, a line each: `<fingerprint><TAB><comment><TAB><what it may do>`."""
+
+    def run(self) -> None:
+        with session() as ssh:
+            live = live_lines(remote(ssh, f"cat {REMOTE}"))
+        lines = KEYS_FILE.read_text().splitlines()
+        for number, line in enumerate(lines):
+            login = parse_line(line, f"{KEYS_FILE}:{number + 1}")
+            if not login or login.key != PENDING or not login.options:
+                continue
+            found = [l for l in live if l.options == login.options.strip()]
+            if len(found) > 1:
+                die(f"rsync.net has {len(found)} keys for {login.access} {login.repository}; put the right one in {KEYS_FILE}")
+            if found:
+                lines[number] = str(replace(login, key=" ".join(f"{found[0].key} {found[0].comment}".split()[:3])))
+                print(f"took the key of {login.access} {login.repository} {login.holder}", file=sys.stderr)
+        text = "\n".join(lines) + "\n"
+        logins = parse(text, "the result")
+        check(logins)
+        KEYS_FILE.write_text(text)
+        for line in unknown(live, logins):
+            print(f"{line.fingerprint}\t{line.comment or '-'}\t{line.options or 'everything'}")
+
+
+@dataclass(frozen=True)
 class Install:
     """Put the generated authorized_keys on rsync.net, and take it back if it does not let max in.
+
+    It refuses to drop a live line whose key the file does not have, unless --drop names it.
 
     It logs in once and holds that session, saves the file it finds there, writes the new one, then logs in afresh. If
     the fresh login fails, the held session puts the old file back. Each login takes a YubiKey touch."""
 
     file: Path | None = None
     """Install this file instead of the generated one: a saved copy, to go back."""
+    drop: tuple[str, ...] = ()
+    """Fingerprints (SHA256:...) of live keys the file does not have, which are to stop working."""
     dry_run: bool = False
     """Print the difference to the live file and change nothing."""
 
@@ -136,6 +182,12 @@ class Install:
             live = remote(ssh, f"cat {REMOTE}")
             print("".join(difflib.unified_diff(live.splitlines(True), wanted.splitlines(True), "live", "new"))
                   or "rsync.net already has this file", flush=True)
+            lost = [line for line in unknown(live_lines(live), read_logins())
+                    if line.key not in wanted and line.fingerprint not in self.drop]
+            if lost:
+                die(f"rsync.net has keys {KEYS_FILE} does not have, so nothing was changed. 'rsyncnet-keys adopt' takes "
+                    f"those of logins still '{PENDING}'; to have one stop working, pass --drop with its fingerprint:\n"
+                    + "\n".join(f"  {l.fingerprint}  {l.comment or '-'}  {l.options or 'everything'}" for l in lost))
             if self.dry_run or live == wanted:
                 return
             SAVED.mkdir(parents=True, exist_ok=True)
@@ -187,7 +239,7 @@ class LoginMethods:
         print("\n".join(offered[1].split(",")))
 
 
-COMMANDS = {"print": Print, "make": Make, "fill": Fill, "install": Install, "snapshots": Snapshots,
+COMMANDS = {"print": Print, "make": Make, "fill": Fill, "adopt": Adopt, "install": Install, "snapshots": Snapshots,
             "login-methods": LoginMethods}
 
 
@@ -228,10 +280,10 @@ def parse_line(line: str, where: str) -> Login | None:
     if len(fields) < 4:
         die(f"{where}: expected '<access> <repository> <holder> <key>', got: {line}")
     login = Login(*fields[:3], key=" ".join(fields[3:]))
-    if login.access not in ("push", "list", "admin"):
-        die(f"{where}: no access '{login.access}' (push, list or admin)")
-    if not re.fullmatch(r"restic-[a-z0-9-]+" if login.access == "push" else "-", login.repository):
-        die(f"{where}: a push login names a repository 'restic-<name>', any other '-', got: {login.repository}")
+    if login.access not in ("push", "copy", "list", "admin"):
+        die(f"{where}: no access '{login.access}' (push, copy, list or admin)")
+    if not re.fullmatch(r"restic-[a-z0-9-]+" if login.access in ("push", "copy") else "-", login.repository):
+        die(f"{where}: a push or copy login names a repository 'restic-<name>', any other '-', got: {login.repository}")
     if not re.fullmatch(r"[a-z0-9-]+", login.holder):
         die(f"{where}: bad holder '{login.holder}'")
     kind = YUBIKEY_KEY if login.access == "admin" else PLAIN_KEY
@@ -242,7 +294,7 @@ def parse_line(line: str, where: str) -> Login | None:
 
 
 def check(logins: list[Login]) -> None:
-    keys = [login.key for login in logins if login.key != PENDING]
+    keys = [" ".join(login.key.split()[:2]) for login in logins if login.key != PENDING]
     # sshd takes the first line a key is on, so a second one would grant nothing.
     if twice := {key for key in keys if keys.count(key) > 1}:
         die(f"one key is on two lines: {', '.join(twice)}")
@@ -255,7 +307,39 @@ def authorized_keys(logins: list[Login]) -> str:
             print(f"no key yet: {login.access} {login.repository} {login.holder}", file=sys.stderr)
     if not any(login.access == "admin" for login in made):
         die(f"{KEYS_FILE} has no admin key, so nobody could change the file again")
-    return "".join(f"{l.options}{l.key} {l.access}:{l.repository}@{l.holder}\n" for l in made)
+    return "".join(f"{l.options}{l.key}{'' if l.key.count(' ') > 1 else f' {l.access}:{l.repository}@{l.holder}'}\n"
+                   for l in made)
+
+
+@dataclass(frozen=True)
+class LiveLine:
+    options: str
+    key: str
+    comment: str
+
+    @property
+    def fingerprint(self) -> str:
+        digest = hashlib.sha256(base64.b64decode(self.key.split()[1])).digest()
+        return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+
+
+def live_lines(text: str) -> list[LiveLine]:
+    lines = []
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        # sshd(8): options hold no space outside double quotes, and a quote inside them is escaped.
+        parts = re.fullmatch(r'\s*(?:((?:[^\s"]|"(?:\\"|[^"])*")+)\s+)??'
+                             r'((?:sk-)?(?:ssh|ecdsa)-\S+\s+[A-Za-z0-9+/]+=*)(?:\s+(.*))?', line)
+        if not parts:
+            die(f"rsync.net has a line this cannot read, so nothing was changed: {line}")
+        lines.append(LiveLine(parts[1] or "", " ".join(parts[2].split()), (parts[3] or "").strip()))
+    return lines
+
+
+def unknown(live: list[LiveLine], logins: list[Login]) -> list[LiveLine]:
+    known = {" ".join(login.key.split()[:2]) for login in logins}
+    return [line for line in live if line.key not in known]
 
 
 # --- rsync.net
@@ -285,7 +369,7 @@ def session() -> Iterator[list[str]]:
     """One held login to the whole account. The ssh command it gives runs in it, and needs no key of its own."""
     with tempfile.TemporaryDirectory() as scratch:
         control = ["-o", f"ControlPath={scratch}/ssh"]
-        print("Logging in to rsync.net. Touch the YubiKey when it blinks.", flush=True)
+        print("Logging in to rsync.net. Touch the YubiKey when it blinks.", file=sys.stderr)
         if subprocess.run(["ssh", "-M", "-N", "-f", *control, "-o", "ControlPersist=no", "rsyncnet"]).returncode:
             die("no login to rsync.net that may change it. It takes max's touch on a YubiKey plugged into this machine.")
         try:
