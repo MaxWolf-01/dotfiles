@@ -7,8 +7,10 @@
 
 A single HTML file is served at the share's URL itself; any other file keeps
 its name under it, and its link ends in that name; a folder's contents go under
-it as they are, and its index.html is the page the link opens. Nothing
-expires: a share stays up until `share rm` removes it. --password encrypts
+it as they are, and its index.html is the page the link opens. A share stays up
+until `share rm` removes it or the time --expires gave it is over: from then on
+its link answers 410, whether or not this machine is on, and the next share put
+or removed deletes its files. --password encrypts
 every HTML page in the browser with StatiCrypt; the password is asked for, never
 taken as an argument.
 
@@ -24,8 +26,8 @@ so the site holds exactly the shares the root holds, and the root lives on one
 machine only: a deploy from another root would drop every share this one holds.
 On that machine, `share init` makes it.
 
-Files over 25 MiB, zips meant to be downloaded, and shares that should expire or
-carry a server-side password go to the SFTPGo drop instead (sftpgo-share).
+Files over 25 MiB, zips meant to be downloaded, and shares that should carry a
+server-side password go to the SFTPGo drop instead (sftpgo-share).
 
 Deploying needs the Cloudflare token, so share runs wrangler under with-secrets
 cloudflare-mwolf-dev-workers. $SHARE_WRANGLER replaces the whole wrangler command.
@@ -41,6 +43,7 @@ Examples:
     share ~/talks/slides --image cover.png
     share ~/talks/slides --replace <existing-share-id> --password   # a new password, asked for
     share ~/talks/slides --replace <existing-share-id>              # the password removed
+    share report.html --expires 7d
     share list
     share list --json | jq -r '.[].url'
     share rm 3f9c0e...
@@ -53,6 +56,7 @@ import getpass
 import html
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -92,10 +96,22 @@ WORKER = {
 
 # Static assets answer a Range request with the whole file, and a browser cannot seek audio
 # it does not have (iOS Safari will not play it at all), so the script cuts the range out of
-# the asset. Everything else is the asset's own response, _headers included.
+# the asset. A share past its time is refused. Everything else is the asset's own response, _headers
+# included, which a response made here has to carry itself.
 SCRIPT = """\
+const EXPIRES = @EXPIRES@  // share id: milliseconds since the epoch
+const HEADERS = { "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow", "Referrer-Policy": "no-referrer" }
+
+// The assets answer a path however its characters are escaped, so it is read unescaped here too.
+function over(url) {
+  let path = new URL(url).pathname
+  try { path = decodeURIComponent(path) } catch {}
+  return Object.entries(EXPIRES).some(([id, at]) => Date.now() >= at && path.includes(id))
+}
+
 export default {
   async fetch(request, env) {
+    if (over(request.url)) return new Response("This page has expired.\\n", { status: 410, headers: HEADERS })
     const asset = await env.ASSETS.fetch(request)
     const m = /^bytes=(\\d*)-(\\d*)$/.exec(request.headers.get("Range") || "")
     if (!m || (!m[1] && !m[2]) || request.method !== "GET" || asset.status !== 200) return asset
@@ -135,6 +151,15 @@ IMAGE = tyro.constructors.PrimitiveConstructorSpec(
     str_from_instance=lambda x: [str(x)] if isinstance(x, Path) else [])
 
 
+def lifetime(text: str) -> dt.timedelta | None:
+    if text == "never":
+        return None
+    m = re.fullmatch(r"([1-9]\d{0,4})([hd])", text)
+    if not m:
+        raise Failed(f"--expires takes hours or days, such as 12h or 7d, or never, not {text!r}.")
+    return dt.timedelta(**{{"h": "hours", "d": "days"}[m[2]]: int(m[1])})
+
+
 @dataclass
 class PutArgs:
     path: Annotated[Path, tyro.conf.Positional]
@@ -143,6 +168,8 @@ class PutArgs:
     """Ask for a password and encrypt every HTML page with it; the other files go up as they are."""
     replace: str = ""
     """Put the content behind this existing share's URL instead of a new one."""
+    expires: Annotated[str | None, tyro.conf.arg(metavar="12h|7d|never", help_behavior_hint="(default: never; with --replace, as before)")] = None
+    """How long from now the link works."""
     title: Annotated[str | None, tyro.conf.arg(metavar="TEXT")] = None
     """What `share list` and the link's preview card call it; by default the page's <title>, else the file or folder's name."""
     description: Annotated[str | None, tyro.conf.arg(metavar="TEXT")] = None
@@ -161,6 +188,7 @@ def put(args: PutArgs) -> None:
         raise Failed(f"{src} has no index.html at its top, the page its link would open. "
                      "A folder of files to download goes to the SFTPGo drop (sftpgo-share).")
     refuse_large(files_of(src), src)
+    lasts = lifetime(args.expires) if args.expires else None
     opens_page = src.is_dir() or is_html(src)
     if args.image is not False and args.password:
         raise Failed("--image goes with no --password: the preview image shows what the password protects.")
@@ -184,7 +212,10 @@ def put(args: PutArgs) -> None:
             fits = "a page" if old["url"].endswith("/") else f"a file named {Path(urllib.parse.unquote(old['url'])).name}"
             raise Failed(f"the share's link is {old['url']}, and {src.name} would move it to {url.format(share_id)}, "
                          f"which breaks the link already sent. Replace it with {fits}, or share {src.name} anew.")
+        if old and is_over(old) and args.expires is None:
+            raise Failed("the share has expired; --expires says how long its link works from now, or never to keep it up.")
         password = ask_password() if args.password else None
+        lapsed = [i for i in lapsed_ids(shares) if i != share_id]
         with tempfile.TemporaryDirectory(dir=root, prefix=".incoming-") as tmp:
             built = build(src, Path(tmp), password)
             if head and password is None:
@@ -204,11 +235,16 @@ def put(args: PutArgs) -> None:
                 "date": dt.date.today().isoformat(),
                 "password": password is not None,
                 "url": url.format(share_id),
+                "expires": (dt.datetime.now(dt.UTC) + lasts).isoformat(timespec="seconds") if lasts
+                else old.get("expires") if old and args.expires is None else None,
             }
+            kept = [s for s in shares if s["id"] not in lapsed]
+            after = [entry if s["id"] == share_id else s for s in kept] if old else [*kept, entry]
             # an interrupt rolls back too: tmp, which holds the replaced content, is deleted on the way out
             try:
-                deploy(root)
-                write_shares(root, [entry if s["id"] == share_id else s for s in shares] if old else [*shares, entry])
+                with taken_out(root, lapsed):
+                    deploy(root, after)
+                    write_shares(root, after)
             except BaseException:
                 shutil.rmtree(target)
                 if old:
@@ -222,7 +258,7 @@ class ListArgs:
     json: bool = False
     """Print the shares as JSON:
     [{"id": "str", "source": "str", "title": "str", "description": "str | null", "date": "YYYY-MM-DD", "password": "bool",
-    "url": "str"}]"""
+    "url": "str", "expires": "ISO 8601 | null"}]"""
 
 
 @app.command(name="list")
@@ -231,8 +267,8 @@ def list_shares(args: ListArgs) -> None:
     root = existing_root()
     shares = sorted(read_shares(root), key=lambda s: s["date"], reverse=True)
     if args.json:
-        # a share put before share kept descriptions has none
-        print(json.dumps([s | {"description": s.get("description")} for s in shares], ensure_ascii=False, indent=1))
+        # a share put before share kept a field lacks it
+        print(json.dumps([s | {k: s.get(k) for k in ("description", "expires")} for s in shares], ensure_ascii=False, indent=1))
         return
     paint = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 
@@ -243,7 +279,9 @@ def list_shares(args: ListArgs) -> None:
     for n, s in enumerate(shares):
         source = "~" + s["source"][len(home):] if s["source"].startswith(home + "/") else s["source"]
         lock = sgr("33", "  [password]") if s["password"] else ""
-        print(("\n" if n else "") + f"{sgr('2', s['date'])}  {sgr('1', s['title'])}{lock}\n"
+        until = s.get("expires")
+        ends = sgr("33", f"  [{'expired' if is_over(s) else 'expires'} {dt.datetime.fromisoformat(until).astimezone():%Y-%m-%d %H:%M}]") if until else ""
+        print(("\n" if n else "") + f"{sgr('2', s['date'])}  {sgr('1', s['title'])}{lock}{ends}\n"
               f"            {sgr('36', s['url'])}\n"
               f"            {sgr('2', source)}")
 
@@ -259,22 +297,13 @@ def rm(args: RmArgs) -> None:
     """Take shares offline: removed from the root, then the site deployed without them."""
     with locked_root() as root:
         shares = read_shares(root)
-        gone = list(dict.fromkeys(find(shares, i)["id"] for i in args.ids))
-        with tempfile.TemporaryDirectory(dir=root, prefix=".removed-") as tmp:
-            moved = []
-            try:
-                for i in gone:
-                    if (root / "public" / i).is_dir():
-                        (root / "public" / i).rename(Path(tmp) / i)
-                        moved.append(i)
-                deploy(root)
-                write_shares(root, [s for s in shares if s["id"] not in gone])
-            except BaseException:
-                for i in moved:
-                    (Path(tmp) / i).rename(root / "public" / i)
-                raise
+        gone = list(dict.fromkeys([*(find(shares, i)["id"] for i in args.ids), *lapsed_ids(shares)]))
+        after = [s for s in shares if s["id"] not in gone]
+        with taken_out(root, gone):
+            deploy(root, after)
+            write_shares(root, after)
     for i in gone:
-        print(f"removed {i}", file=sys.stderr)
+        print(f"removed {i}{'' if i in args.ids else ', which had expired'}", file=sys.stderr)
 
 
 @dataclass
@@ -329,6 +358,31 @@ def write_shares(root: Path, shares: list[dict]) -> None:
     tmp = root / "shares.json.tmp"
     tmp.write_text(json.dumps(shares, ensure_ascii=False, indent=1) + "\n")
     tmp.replace(root / "shares.json")
+
+
+def is_over(share: dict) -> bool:
+    return bool(share.get("expires")) and dt.datetime.fromisoformat(share["expires"]) <= dt.datetime.now(dt.UTC)
+
+
+def lapsed_ids(shares: list[dict]) -> list[str]:
+    return [s["id"] for s in shares if is_over(s)]
+
+
+@contextlib.contextmanager
+def taken_out(root: Path, ids: list[str]) -> Iterator[None]:
+    """public/ without these shares, deleted at the end; back in place where what runs inside fails."""
+    with tempfile.TemporaryDirectory(dir=root, prefix=".removed-") as tmp:
+        moved = []
+        try:
+            for i in ids:
+                if (root / "public" / i).is_dir():
+                    (root / "public" / i).rename(Path(tmp) / i)
+                    moved.append(i)
+            yield
+        except BaseException:
+            for i in moved:
+                (Path(tmp) / i).rename(root / "public" / i)
+            raise
 
 
 def find(shares: list[dict], share_id: str) -> dict:
@@ -514,10 +568,11 @@ def screenshot(page: Path, into: Path) -> str | None:
 # ---------------------------------------------------------------- deploying
 
 
-def deploy(root: Path) -> None:
-    """The whole of public/ as the Worker's only version."""
+def deploy(root: Path, shares: list[dict]) -> None:
+    """The whole of public/ as the Worker's only version, which refuses each of shares once its time is over."""
+    ends = {s["id"]: int(dt.datetime.fromisoformat(s["expires"]).timestamp() * 1000) for s in shares if s.get("expires")}
     (root / "public" / "_headers").write_text(HEADERS)
-    (root / "worker.js").write_text(SCRIPT)
+    (root / "worker.js").write_text(SCRIPT.replace("@EXPIRES@", json.dumps(ends)))
     (root / "wrangler.json").write_text(json.dumps(WORKER, indent=1) + "\n")
     wrangler = shlex.split(os.environ["SHARE_WRANGLER"]) if os.environ.get("SHARE_WRANGLER") else WRANGLER
     print(f"deploying {root / 'public'} to {DOMAIN}", file=sys.stderr)

@@ -42,6 +42,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
@@ -278,6 +279,54 @@ def failed_deploy_keeps_the_root(w: Work) -> None:
     expect((tree(w.root / "public"), w.shares()) == before, "a failed --replace changed the root")
     r = w.share("rm", sid, ok=False, SHARE_TEST_FAIL="1")
     expect((tree(w.root / "public"), w.shares()) == before, "a failed rm changed the root")
+
+
+def lapse(w: Work, sid: str) -> None:
+    """Puts a share's end into the past, as time would."""
+    shares = w.shares()
+    for s in shares:
+        if s["id"] == sid:
+            s["expires"] = "2026-01-01T00:00:00+00:00"
+    (w.root / "shares.json").write_text(json.dumps(shares))
+
+
+@prop("root: --expires is recorded and deployed, a --replace keeps it unless given another, and the next change deletes a share past it")
+def expiry(w: Work) -> None:
+    def ends(sid: str) -> int | None:
+        table = json.loads(re.search(r"const EXPIRES = (.*?)  //", (w.root / "worker.js").read_text())[1])
+        at = w.listed(sid)["expires"]
+        expect((at is None) == (sid not in table), f"listed until {at}, deployed {table}")
+        if at is not None:
+            expect(datetime.fromisoformat(at).timestamp() * 1000 == table[sid], f"listed until {at}, deployed {table[sid]}")
+        return table.get(sid)
+
+    page, days = w.file("week.html"), 24 * 3600 * 1000
+    keep, sid = w.put(w.file("stays-up.html")), w.put(page, "--expires", "7d")
+    expect(ends(keep) is None, "a share put without --expires has an end")
+    first = ends(sid)
+    expect(abs(first - time.time() * 1000 - 7 * days) < 60_000, f"7d ends at {first}")
+    w.put(page, "--replace", sid)
+    expect(ends(sid) == first, "--replace moved the end")
+    w.put(page, "--replace", sid, "--expires", "12h")
+    expect(abs(ends(sid) - time.time() * 1000 - days / 2) < 60_000, "--replace --expires 12h did not set a new end")
+    w.put(page, "--replace", sid, "--expires", "never")
+    expect(ends(sid) is None, "--expires never left an end")
+    for bad in ("7", "0d", "week", "-1d"):
+        before = w.deploy_count()
+        r = w.share(str(page), f"--expires={bad}", ok=False)
+        expect(r.returncode != 0 and "--expires takes" in r.stderr and w.deploy_count() == before, f"--expires={bad}: {r.returncode} {r.stderr!r}")
+
+    lapse(w, sid)
+    expect("expired" in w.share("list").stdout, "share list does not mark a share past its end")
+    r = w.share(str(page), "--replace", sid, ok=False)
+    expect(r.returncode != 0 and "has expired" in r.stderr, f"--replace of an expired share: {r.returncode} {r.stderr!r}")
+    before = (tree(w.root / "public"), w.shares())
+    w.share(str(w.file("next.html")), ok=False, SHARE_TEST_FAIL="1")
+    expect((tree(w.root / "public"), w.shares()) == before, "a failed put deleted an expired share")
+    w.put(w.file("next.html"))
+    expect(sid not in {s["id"] for s in w.shares()} and not (w.root / "public" / sid).exists(), "the next put left an expired share in the root")
+    expect(not any(k.startswith(sid) for k in tree(w.last_deploy() / "public")), "the next deploy still holds it")
+    expect(keep in {s["id"] for s in w.shares()}, "the share with no end went too")
 
 
 @prop("root: no root, no share: a machine without one is refused, not given a fresh one")
@@ -520,13 +569,17 @@ def site_checks(base: str, sid: str, audio: bytes) -> None:
             expect(r.headers.get(name) == value, f"the answer to Range {asked} carries {name}: {r.headers.get(name)!r}")
 
 
-@prop("site: only a share answers, every answer says noindex and no-referrer, a page is served as a page and audio seeks, by wrangler dev over a real root")
+@prop("site: only a share answers, one past its end says it expired, every answer says noindex and no-referrer, a page is served as a page and audio seeks, by wrangler dev over a real root")
 def site(w: Work) -> None:
     folder = w.files / "site"
     w.file("site/index.html")
     audio = secrets.token_bytes(300_000)
     (folder / "audio.opus").write_bytes(audio)
     sid = w.put(folder)
+    over, later = w.put(w.file("over.html"), "--expires", "1h"), w.put(w.file("later.html"), "--expires", "1h")
+    # the hour passes for one of the two
+    script = (w.root / "worker.js").read_text()
+    (w.root / "worker.js").write_text(re.sub(rf'("{over}": )\d+', r"\g<1>1000", script))
     port = free_port()
     # its own process group, so stopping it stops the workerd processes it starts
     dev = subprocess.Popen(["npx", "--yes", "wrangler@4.140.0", "dev", "--config", str(w.root / "wrangler.json"),
@@ -544,6 +597,12 @@ def site(w: Work) -> None:
             except OSError:
                 expect(dev.poll() is None, f"wrangler dev exited {dev.returncode}")
                 time.sleep(0.5)
+        expect(fetch(f"{base}/{later}/").status == 200, "a share before its end is refused")
+        escaped = f"%{ord(over[0]):x}{over[1:]}"
+        for path in (f"/{over}/", f"/{over}", f"/{over}/index.html", f"/{escaped}/", f"/%zz/../{over}/"):
+            r = fetch(base + path)
+            expect(r.status == 410 and b"expired" in r.body and PLAIN.encode() not in r.body, f"{path} past its end answers {r.status}")
+            expect({k: r.headers.get(k) for k in WANTED_HEADERS} == WANTED_HEADERS, f"{path} past its end carries {r.headers}")
         return site_checks(base, sid, audio)
     finally:
         os.killpg(dev.pid, signal.SIGTERM)
