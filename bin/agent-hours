@@ -1,0 +1,343 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["tyro"]
+# ///
+"""How many hours of agent work go with each hour of max's own, week by week, on every machine this host holds
+sessions of.
+
+Agent hours are the turns of the sessions he types into, and every model run in a run log (`model-runs --help`): workers,
+reviews, retros. Two agents at work for the same hour are two hours. A run counts once it has ended, and one that waits,
+a worker on its review, counts whole. Runs of a study (site `role-study`) are left out.
+
+His hours are a guess from the messages he typed: 2.5 minutes to either side of each, and a gap under 5 minutes between
+two of those stretches closed. `ratio_range` is the ratio with 5 minutes and with 1 minute to either side instead.
+
+Whether the work was of use is read from the workers' tickets, in the agent repos of the projects he had sessions in:
+of the worker hours whose ticket is found there, `landed` is the share whose ticket is done, which is his accept and the
+merge, and `waiting` the share whose ticket is in review. Work reverted after its ticket was done still counts as landed.
+Sessions and reviews name no ticket, so nothing says what became of them.
+
+This host's own sessions and log are read, and those of every machine in its session copies (`session-copies --help`).
+A user of a machine that has an account of its own in ~/.config/machines.json is a worker user, whose log alone is read.
+What belongs to the profile --leave-out names is not counted: its accounts, its projects' directories
+(~/.config/container-hub/profiles.json), and the runs in its log, its sessions or its repos.
+
+JSON schema (--json), hours and shares as numbers, a ratio or a share null where there is nothing to divide by:
+
+    {"at": epoch seconds, "read": ["<machine>/<user>", ...], "last_7_days": WEEK, "weeks": [WEEK, ...]}
+
+    WEEK: {"from": epoch, "to": epoch, "his_hours", "agent_hours", "ratio", "ratio_range": [low, high],
+           "any_agent_hours_a_day", "worker_hours", "landed", "waiting"}
+
+`weeks` start on Monday, the oldest first, and the last ends now.
+
+Examples:
+
+    agent-hours
+    agent-hours --weeks 20
+    agent-hours --json | jq '.weeks[] | [.ratio, .landed]'
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Annotated, NamedTuple
+
+import tyro
+
+HOME = Path.home()
+MARGIN, LEAST, MOST = 150, 60, 300
+"""Seconds he is taken to be there before and after each message, and the two other guesses `ratio_range` is from."""
+CLOSED = 300
+STUDIES = {"role-study"}
+
+Span = tuple[float, float]
+
+
+@dataclass
+class Args:
+    weeks: int = 8
+    """How many weeks to count, this one included."""
+    leave_out: str = "helferline"
+    """The profile whose sessions and runs are not counted."""
+    copies: Path = HOME / ".local/share/session-copies"
+    """Where the session copies of the other machines are."""
+    plain: bool = False
+    """The table as tab-separated text."""
+    as_json: Annotated[bool, tyro.conf.arg(name="json")] = False
+    """The figures as JSON."""
+
+
+class Home(NamedTuple):
+    """One user's home on one machine, as it is there or as its copy holds it."""
+
+    name: str
+    root: Path
+    log: Path
+    account: str | None
+    """The profile the whole user is, for a worker user."""
+
+
+class Session(NamedTuple):
+    typed: list[float]
+    turns: list[Span]
+    cwd: str | None
+
+
+class Run(NamedTuple):
+    span: Span
+    site: str
+    repo: str
+    ticket: str
+
+
+def main(args: Args) -> None:
+    if args.weeks < 1:
+        sys.exit("agent-hours: --weeks takes 1 or more")
+    now = time.time()
+    monday = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
+    monday -= timedelta(days=monday.weekday())
+    starts = [(monday - timedelta(weeks=n)).timestamp() for n in reversed(range(args.weeks))]
+    since = min(starts[0], now - 7 * 86400)
+
+    theirs = Profile(args.leave_out)
+    homes = [Home(f"{os.uname().nodename}/{HOME.name}", HOME, run_log(), None), *copied(args.copies)]
+    ours = [h for h in homes if h.account != theirs.name]
+    sessions = read_sessions([f for h in ours if h.account is None for f in transcripts(h, theirs)], since)
+    runs = read_runs(homes, theirs, since)
+
+    typed = sorted({t for s in sessions for t in s.typed})
+    work = [turn for s in sessions for turn in s.turns] + [r.span for r in runs]
+    workers = [r for r in runs if r.site == "worker"]
+    status = ticket_status({s.cwd for s in sessions if s.cwd}, {r.repo for r in workers})
+    week = lambda a, b: figures(a, b, typed, work, workers, status)
+    found = {"at": now, "read": sorted(h.name for h in ours), "last_7_days": week(now - 7 * 86400, now),
+             "weeks": [week(a, b) for a, b in zip(starts, [*starts[1:], now], strict=True)]}
+    print(json.dumps(found) if args.as_json else table(found, args.plain or not sys.stdout.isatty() or "NO_COLOR" in os.environ))
+
+
+# --- whose they are
+
+
+class Profile:
+    """What belongs to one profile: an account directory, and the directories its projects are in."""
+
+    def __init__(self, name: str):
+        self.name = name
+        said = read_json(HOME / ".config/container-hub/profiles.json", {}).get("profiles", {}).get(name, {})
+        self.account = Path(said.get("dir") or f"~/.claude-{name}").name
+        self.paths = [Path(p).expanduser() for p in said.get("paths", [])]
+        self.repos = {d.name for p in self.paths if p.is_dir() for d in [p, *p.iterdir()] if (d / ".git").exists()}
+
+    def has_project(self, project: Path) -> bool:
+        """Whether a directory of an account's `projects/` is of its work. Claude Code names one by the path the
+        session runs in, every character but letters and digits a dash."""
+        slugs = [re.sub(r"[^A-Za-z0-9]", "-", str(p)) for p in self.paths]
+        return project.parents[1].name == self.account or self.name in project.name.lower() or project.name.startswith(tuple(slugs))
+
+    def has_repo(self, repo: str) -> bool:
+        return repo in self.repos or self.name in repo.lower()
+
+
+def run_log() -> Path:
+    return Path(os.environ.get("MODEL_RUNS_LOG") or HOME / "logs/agent/runs.jsonl")
+
+
+def copied(copies: Path) -> list[Home]:
+    workers = {(m["name"], w["user"]): w.get("account")
+               for m in read_json(HOME / ".config/machines.json", []) for w in m.get("workers", [])}
+    return [Home(f"{d.parent.name}/{d.name}", d, d / "logs/agent/runs.jsonl", workers.get((d.parent.name, d.name)))
+            for d in sorted(copies.glob("*/*")) if d.is_dir()]
+
+
+def transcripts(home: Home, theirs: Profile) -> list[Path]:
+    return [f for account in home.root.glob(".claude*") if not account.is_symlink()
+            for project in account.glob("projects/*") if not theirs.has_project(project) for f in project.glob("*.jsonl")]
+
+
+# --- what is read
+
+
+def read_sessions(files: list[Path], since: float) -> list[Session]:
+    recent = [f for f in files if f.stat().st_mtime >= since]
+    with ProcessPoolExecutor(min(6, os.cpu_count() or 1)) as pool:
+        return list(pool.map(read_session, recent, chunksize=8))
+
+
+def read_session(path: Path) -> Session:
+    typed, turns, cwd = [], [], None
+    with path.open(errors="replace") as lines:
+        for line in lines:
+            if cwd is None and '"cwd":"' in line:
+                cwd = (parsed(line) or {}).get("cwd")
+            if '"turn_duration"' in line:
+                d = parsed(line)
+                if d and d.get("subtype") == "turn_duration" and not d.get("isSidechain"):
+                    end = epoch(d["timestamp"])
+                    turns.append((end - d["durationMs"] / 1000, end))
+            elif '"human"' in line or '"queued_command"' in line:
+                d = parsed(line)
+                if d and by_hand(d):
+                    typed.append(epoch(d["timestamp"]))
+    return Session(typed, turns, cwd)
+
+
+def by_hand(line: dict) -> bool:
+    """Whether a transcript line is a message he typed: a prompt, or one typed while a turn ran, which Claude Code
+    writes as an attachment, with an origin only where another than he sent it."""
+    if line.get("isSidechain"):
+        return False
+    origin = (line.get("origin") or {}).get("kind")
+    if line.get("type") == "user":
+        return origin == "human"
+    said = line.get("attachment") or {}
+    return (line.get("type") == "attachment" and said.get("type") == "queued_command" and origin in (None, "human")
+            and said.get("commandMode", "prompt") == "prompt" and not str(said.get("prompt")).startswith("<task-notification"))
+
+
+def read_runs(homes: list[Home], theirs: Profile, since: float) -> list[Run]:
+    """Every logged run that ended since then, once, though a dispatcher's log holds its workers' lines too."""
+    lines = {h: [d for d in map(parsed, h.log.open(errors="replace")) if d and d.get("id")] for h in homes if h.log.is_file()}
+    left_out = {d["id"] for h, ds in lines.items() if h.account == theirs.name for d in ds}
+    sessions = {f.stem for h in homes for project in h.root.glob(".claude*/projects/*")
+                if h.account == theirs.name or theirs.has_project(project) for f in project.glob("*.jsonl")}
+    runs = {}
+    for d in (d for ds in lines.values() for d in ds):
+        repo, seconds = d.get("repo") or "", d.get("duration_s")
+        if (d["id"] in left_out or d.get("session") in sessions or theirs.has_repo(repo) or d.get("site") in STUDIES
+                or not seconds or not d.get("at")):
+            continue
+        start = epoch(d["at"])
+        if start + seconds > since:
+            runs[d["id"]] = Run((start, start + seconds), d.get("site") or "", repo, d.get("ticket") or "")
+    return list(runs.values())
+
+
+def ticket_status(cwds: set[str], repos: set[str]) -> dict[tuple[str, str], str]:
+    """The status of each ticket, by its project's name and its slug, as its agent repo has it: a retired ticket as it
+    was when its file was taken out. The projects are those above the directories his sessions ran in."""
+    projects = {p.name: p for cwd in cwds for p in [Path(cwd), *Path(cwd).parents] if p.name in repos and (p / "agent/tickets").is_dir()}
+    found = {}
+    for name, project in projects.items():
+        agent = project / "agent"
+        found |= {(name, slug): status for slug, status in retired(agent).items()}
+        found |= {(name, t.stem): status_in(t.read_text(errors="replace")) for t in (agent / "tickets").rglob("*.md")}
+    return found
+
+
+def retired(agent: Path) -> dict[str, str]:
+    log = git(agent, "log", "--no-renames", "--diff-filter=D", "--format=%x00%H", "--name-only", "--", "tickets")
+    last: dict[str, str] = {}  # slug -> the file in the commit before the newest that took it out
+    for entry in log.split("\0")[1:]:
+        commit, *paths = entry.split()
+        for path in paths:
+            if path.endswith(".md"):
+                last.setdefault(Path(path).stem, f"{commit}^:{path}")
+    out, found, at = git(agent, "cat-file", "--batch", stdin="".join(f"{spec}\n" for spec in last.values())).encode(), {}, 0
+    for slug in last:
+        head, _, _ = out[at:].partition(b"\n")
+        at += len(head) + 1
+        if not head.endswith(b" missing"):
+            size = int(head.split()[-1])
+            found[slug] = status_in(out[at:at + size].decode(errors="replace"))
+            at += size + 1
+    return found
+
+
+def status_in(ticket: str) -> str:
+    said = re.search(r"^status: *(\S+)", ticket, re.MULTILINE)
+    return said[1] if said else ""
+
+
+def git(cwd: Path, *args: str, stdin: str = "") -> str:
+    run = subprocess.run(["git", "-C", str(cwd), *args], input=stdin.encode(), capture_output=True, check=False)
+    if run.returncode != 0:
+        print(f"agent-hours: git {args[0]} in {cwd} failed: {run.stderr.decode(errors='replace').strip()[:300]}", file=sys.stderr)
+        return ""
+    return run.stdout.decode(errors="surrogateescape")
+
+
+def parsed(line: str) -> dict | None:
+    """The line's object; None for one cut off, as a file still written to ends."""
+    try:
+        d = json.loads(line)
+    except ValueError:
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return default
+
+
+def epoch(iso: str) -> float:
+    return datetime.fromisoformat(iso).timestamp()
+
+
+# --- what it adds up to
+
+
+def figures(a: float, b: float, typed: list[float], work: list[Span], workers: list[Run], status: dict) -> dict:
+    hours = lambda spans: sum(max(0.0, min(y, b) - max(x, a)) for x, y in spans) / 3600
+    his, most, least = (hours(there(typed, margin)) for margin in (MARGIN, MOST, LEAST))
+    agents = hours(work)
+    known = [(status[r.repo, r.ticket], hours([r.span])) for r in workers if (r.repo, r.ticket) in status]
+    share = lambda which: over(sum(h for s, h in known if s == which), sum(h for _, h in known))
+    return {"from": a, "to": b, "his_hours": his, "agent_hours": agents, "ratio": over(agents, his),
+            "ratio_range": [over(agents, most), over(agents, least)],
+            "any_agent_hours_a_day": hours(union(work)) / ((b - a) / 86400),
+            "worker_hours": hours([r.span for r in workers]), "landed": share("done"), "waiting": share("review")}
+
+
+def there(typed: list[float], margin: float) -> list[Span]:
+    return union([(t - margin, t + margin) for t in typed], CLOSED)
+
+
+def union(spans: list[Span], closed: float = 0) -> list[Span]:
+    """The time any of the spans covers, a gap shorter than `closed` between two of them covered too."""
+    out: list[Span] = []
+    for a, b in sorted(spans):
+        if out and (a <= out[-1][1] or a - out[-1][1] < closed):
+            out[-1] = out[-1][0], max(out[-1][1], b)
+        else:
+            out.append((a, b))
+    return out
+
+
+def over(part: float, whole: float) -> float | None:
+    return part / whole if whole else None
+
+
+# --- the table
+
+
+def table(found: dict, plain: bool) -> str:
+    num = lambda x: "-" if x is None else f"{x:.1f}"
+    share = lambda x: "-" if x is None else f"{x:.0%}"
+    day = lambda at: datetime.fromtimestamp(at).strftime("%d.%m.")
+    rows = [["from", "his h", "agent h", "per his h", "range", "any agent h/day", "worker h", "landed", "waiting"]]
+    for name, w in [*((day(w["from"]), w) for w in found["weeks"]), ("last 7 days", found["last_7_days"])]:
+        rows.append([name, num(w["his_hours"]), num(w["agent_hours"]), num(w["ratio"]), "-" if w["ratio"] is None else "-".join(map(num, w["ratio_range"])),
+                     num(w["any_agent_hours_a_day"]), num(w["worker_hours"]), share(w["landed"]), share(w["waiting"])])
+    if plain:
+        return "\n".join("\t".join(r) for r in rows)
+    wide = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    dim, accent, off = "\033[2m", "\033[34m", "\033[0m"
+    lines = ["  ".join((f"{accent}{c:>{n}}{off}" if y and x == 3 else f"{c:>{n}}") for x, (c, n) in enumerate(zip(r, wide, strict=True)))
+             for y, r in enumerate(rows)]
+    return "\n".join([f"{dim}{lines[0]}{off}", *lines[1:], f"{dim}read: {', '.join(found['read'])}{off}"])
+
+
+if __name__ == "__main__":
+    main(tyro.cli(Args, description=__doc__))
