@@ -4,7 +4,7 @@
 # dependencies = ["tyro"]
 # ///
 """max's Claude accounts: which one each profile's next session runs on, switching the personal profile to another,
-their quota, and their tokens on the worker users. With no subcommand, `clawd` is `clawd status`.
+their quota beside every other base harness's, and their tokens on the worker users. With no subcommand, `clawd` is `clawd status`.
 
 What an account and a profile are: nix/home/claude-accounts.sh, which clawd reaches every account and token
 through. Which token `claude` hands each session on each host: the wrapper's header, nix/home/claude-token.sh.
@@ -113,15 +113,13 @@ class Use:
 
 @dataclass(frozen=True)
 class Quota:
-    """Every plan's quota and Console org's spend.
+    """Every plan's quota, on Claude Code and on Antigravity (agy), and Console org's spend.
 
-    For every profile: how much of its account's quota is used and when it resets. Where the account has a minted
-    setup-token, its week is read from that token, from the rate-limit headers of a one-token Messages call (one
-    haiku token), and the rest of its buckets from the profile's login only where that login is the same account;
-    otherwise the profile reports its week alone, and says why. The setup-token cannot read the usage endpoint.
-    Where the account has no token, every bucket comes from the profile's login. A login is read from Anthropic's
-    OAuth usage endpoint with the profile's current access token, never refreshed: a refresh rotates the token
-    Claude Code holds. An expired one is reported, and opening claude in that profile renews it.
+    For every Claude profile, and for agy where it was ever used on this host: how much of each limit is used and when it
+    resets, or why that cannot be read. mx's adapters read the plans (`quota` in its adapters/base_harness.py). Where a
+    Claude account has a minted setup-token, its windows are read from that token at the cost of one haiku token, and
+    the rest of its buckets from the profile's login. An expired login is reported, and opening claude in that profile
+    renews it.
 
     Then each Console org that receives a Max plan's monthly API credits: what it has spent since the day of the
     month the grant arrives, CC_QUOTA_GRANT_DAY (default 10). No public API reads a grant or the balance left, so
@@ -133,10 +131,19 @@ class Quota:
     empty, it leaves the orgs out. A with-secrets that is missing or fails is listed among the orgs with its error,
     so it never reads as no org.
 
-    JSON (--json): the same report as one line, for a history to append it to: at (UTC); profiles, each with name,
-    plan ("?" where no login of its account says), buckets (name, used in %, resets_at, dollars_left, dollars_limit)
-    and, where buckets the login gives are left out, note saying why; or with name and error; and
+    JSON (--json): the same report as one line, for a history to append it to: at (UTC); subscriptions; profiles, each
+    with name, harness (claude or agy), plan ("?" where nothing says), buckets (name, window, models it holds for, "" for all,
+    used in %, resets_at or null where nothing says, dollars_left, dollars_limit)
+    and, where buckets are left out, note saying why; or with name, harness and error; and
     consoles, each with entry, org, since and spent in dollars, counted through yesterday, or with entry and error.
+
+    subscriptions is for a program that picks a model by what is left:
+
+        [{"subscription": "agy/gemini", "harness": "agy", "read": "2026-12-22T00:32:00Z", "error": null,
+          "windows": {"5h": {"used": 36.2, "resets": "2026-12-22T04:17:41Z"}, "week": {"used": 11.8, "resets": null}}}]
+
+    windows holds the limits on all of its models, used in %, resets null where nothing was used of it yet. One that
+    could not be read is left out and error says why; one left out with error null is a limit it does not have.
     """
 
     as_json: Annotated[bool, arg(name="json")] = False
@@ -232,7 +239,8 @@ def wrapper_mode() -> str:
 
 def quota(now: int) -> dict:
     api = os.environ.get("CLAWD_QUOTA_API") or "https://api.anthropic.com"
-    profiles = [p for profile in core("claude_profiles").stdout.splitlines() if (p := profile_quota(api, now, profile))]
+    os.environ.pop("CLAUDE_CONFIG_DIR", None)  # every profile in the home, whichever this runs under
+    plans = base_harness().plans(lambda account: week_of(api, account))
 
     consoles = []
     if "CC_QUOTA_ORG_KEY" in os.environ:
@@ -240,59 +248,57 @@ def quota(now: int) -> dict:
             consoles.append(console(api, now, "key", key, int(os.environ.get("CC_QUOTA_GRANT_DAY") or 10)))
     else:
         consoles = org_consoles(api, now)
-    at = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return {"at": at, "profiles": profiles, "consoles": consoles}
+    return {"at": iso(now), "subscriptions": [subscription(*one) for one in plans], "profiles": [reported(*one) for one in plans],
+            "consoles": consoles}
 
 
-def profile_quota(api: str, now: int, profile: str) -> dict | None:
-    """The profile's report: its account's week from the account's token where one is minted, the rest from the
-    profile's login where that is the same account. None for a profile with neither."""
-    name = core('claude_profile_account "$1"', profile).stdout.strip()
-    creds = Path(profile) / ".credentials.json"
-    oauth = (json.loads(creds.read_text()).get("claudeAiOauth") or {}) if creds.is_file() else None
+def iso(at: float) -> str:
+    return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    if not minted(name):
-        if oauth is None:
-            return None
-        login = {"Authorization": f"Bearer {oauth.get('accessToken')}", "anthropic-beta": "oauth-2025-04-20"}
-        if (oauth.get("expiresAt") or 0) < now * 1000:
-            return {"name": name, "error": "token expired; open claude in this profile to renew it"}
-        try:
-            usage = get(f"{api}/api/oauth/usage", login)
-        except (OSError, ValueError):
-            return {"name": name, "error": "the usage endpoint refused the request"}
-        return {"name": name, "plan": oauth.get("subscriptionType") or "?", "buckets": buckets(usage)}
 
-    token = core('claude_account_token "$1"', name).stdout.strip()
-    if not token:
-        return {"name": name, "error": "its setup-token did not decrypt"}
+def subscription(harness: str, plan) -> dict:
+    """A plan, `base_harness.Plan`, by its windows."""
+    windows = {limit.window: {"used": round(limit.used, 1), "resets": iso(limit.resets_at) if limit.resets_at else None}
+               for limit in plan.limits if limit.seconds and not limit.models}
+    return {"subscription": f"{harness}/{plan.account}", "harness": harness, "read": iso(plan.read),
+            "error": plan.error or (None if windows else "the answer held no window"), "windows": windows}
+
+
+def reported(harness: str, plan) -> dict:
+    """A plan, `base_harness.Plan`, as the report has it."""
+    named = {"name": plan.account, "harness": harness}
+    if plan.error and not plan.limits:
+        return named | {"error": plan.error}
+    buckets = []
+    for limit in plan.limits:
+        left, granted = plan.credit.get(limit.id, (None, None))
+        buckets.append({"name": limit.id, "window": limit.window, "models": limit.models, "used": half_up(limit.used),
+                        "resets_at": limit.resets_at and iso(limit.resets_at),
+                        "dollars_left": left, "dollars_limit": granted})
+    return named | {"plan": plan.tier or "?", "buckets": buckets} | ({"note": note} if (note := plan.error or plan.note) else {})
+
+
+def week_of(api: str, account: str) -> dict | None:
+    """The week of a Claude account from its setup-token, None where none is minted."""
+    if not minted(account):
+        return None
+    if not (token := core('claude_account_token "$1"', account).stdout.strip()):
+        raise base_harness().Unread("its setup-token did not decrypt")
     try:
-        week = quota_spender().read_week(token, api)
+        return quota_spender().read_week(token, api)
     except quota_spender().UsageUnread as e:
-        return {"name": name, "error": f"its setup-token's week is unread: {e}"}
-    report = {"name": name, "plan": "?", "buckets": [{"name": "seven_day", "used": half_up(week["used"]),
-                                                      "resets_at": week["resets_at"], "dollars_left": None,
-                                                      "dollars_limit": None}]}
-    if oauth is None:
-        return report | {"note": "no login here to read its other buckets from"}
-    login = {"Authorization": f"Bearer {oauth.get('accessToken')}", "anthropic-beta": "oauth-2025-04-20"}
-    try:
-        if get(f"{api}/api/oauth/profile", login)["organization"]["uuid"] != week["org"]:
-            return report | {"note": "its login is another account's, so only its token's week is shown"}
-        usage = get(f"{api}/api/oauth/usage", login)
-    except (OSError, ValueError, KeyError, TypeError):
-        return report | {"note": "the usage endpoint refused its login, so only its token's week is shown"}
-    return report | {"plan": oauth.get("subscriptionType") or "?",
-                     "buckets": report["buckets"] + [b for b in buckets(usage) if b["name"] != "seven_day"]}
+        raise base_harness().Unread(f"its setup-token's week is unread: {e}") from None
 
 
-def buckets(usage: dict) -> list[dict]:
-    """Every bucket the usage endpoint's reply fills in, so one Anthropic adds later shows up under its own name."""
-    return [{"name": key, "used": half_up(bucket["utilization"]), "resets_at": minute(bucket["resets_at"]),
-             "dollars_left": bucket.get("remaining_dollars"), "dollars_limit": bucket.get("limit_dollars")}
-            for key, bucket in usage.items()
-            if isinstance(bucket, dict) and bucket.get("utilization") is not None
-            and bucket.get("resets_at") is not None]
+def base_harness():
+    """mx's one interface to every base harness, from where bin/mx-adapters finds it."""
+    if "base_harness" not in sys.modules:
+        found = subprocess.run([str(REPO / "bin/mx-adapters")], capture_output=True, text=True, check=False)
+        if found.returncode != 0:
+            die(f"quota reads each plan through mx: {found.stderr.strip()}")
+        sys.path.insert(0, found.stdout.strip())
+        sys.dont_write_bytecode = True  # its cache would land in mx's directory
+    return importlib.import_module("base_harness")
 
 
 def quota_spender():
@@ -313,12 +319,6 @@ def get(url: str, headers: dict[str, str]):
 
 def half_up(x: float) -> int:
     return math.floor(x + 0.5)
-
-
-def minute(at: str) -> str:
-    """A reset time rounded to the minute, in UTC: reset times jitter around it (04:59:59.85, then 05:00:00.24)."""
-    seconds = int(datetime.fromisoformat(re.sub(r"\.[0-9]+", "", at).replace("Z", "+00:00")).timestamp()) + 30
-    return datetime.fromtimestamp(seconds - seconds % 60, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def org_consoles(api: str, now: int) -> list[dict]:
@@ -400,29 +400,26 @@ def paint(text: str, *codes: str) -> str:
     return f"\033[{';'.join(codes)}m{text}\033[0m"
 
 
-# A bucket's name as a person says it; one this list lacks keeps the endpoint's name.
-LABELS = {"seven_day": "week", "seven_day_opus": "week, opus",
-          "seven_day_sonnet": "week, sonnet", "iguana_necktie": "cloud credit"}
-
-
 def quota_text(report: dict, now: int) -> str:
     """The report as text: a heading per profile or Console org, a row per bucket with a bar of how much is used."""
     out = ""
     for p in report["profiles"]:
+        name = p["name"] if p["harness"] == "claude" else f"{p['harness']}/{p['name']}"
         if "error" in p:
-            out += f"{paint(p['name'], BOLD)} {paint(p['error'], RED)}\n"
+            out += f"{paint(name, BOLD)} {paint(p['error'], RED)}\n"
             continue
-        out += f"{paint(p['name'], BOLD)} {paint(p['plan'], DIM)}\n"
+        out += f"{paint(name, BOLD)} {paint(p['plan'], DIM)}\n"
         if "note" in p:
             out += f"  {paint(p['note'], DIM)}\n"
         for b in p["buckets"]:
-            resets = int(datetime.fromisoformat(b["resets_at"].replace("Z", "+00:00")).timestamp())
+            resets = b["resets_at"] and int(datetime.fromisoformat(b["resets_at"].replace("Z", "+00:00")).timestamp())
             if b["dollars_left"] is not None:
                 detail = f"${b['dollars_left']:.2f} of ${b['dollars_limit'] or 0:.0f} left" + \
-                    paint(f", expires {when(resets, now)}", DIM)
+                    (paint(f", expires {when(resets, now)}", DIM) if resets else "")
             else:
-                detail = paint(f"resets {when(resets, now)}", DIM)
-            out += f"  {LABELS.get(b['name'], b['name']):<13} {bar(b['used'])} {str(b['used']) + '%':>4}  {detail}\n"
+                detail = paint(f"resets {when(resets, now)}", DIM) if resets else ""
+            label = ", ".join(filter(None, (b["window"], b["models"])))
+            out += f"  {label:<13} {bar(b['used'])} {str(b['used']) + '%':>4}  {detail}".rstrip() + "\n"
     for c in report["consoles"]:
         if "error" in c:
             out += f"{paint('console ' + c.get('org', c['entry']), BOLD)} {paint(c['error'], RED)}\n"

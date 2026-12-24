@@ -15,10 +15,11 @@ let
 
   # uv runs lifelog for the collectors' last runs jarvis-sync ships, and the
   # `clawd quota` report it ships; jq because bin/run-log builds its line with it;
-  # sops and gnugrep for with-secrets, which that report reads its org keys through;
+  # antigravity-cli for agy's plan in that report;
+  # sops and gnugrep for with-secrets, which it reads its org keys through;
   # util-linux for the flock it copies the lifelog folder under, google-health-collect's lock.
   syncPath = lib.makeBinPath (with pkgs; [
-    bash coreutils rsync openssh uv jq curl sops gnugrep util-linux
+    bash coreutils rsync openssh uv jq curl sops gnugrep util-linux antigravity-cli
   ]);
 
   mirrorPath = lib.makeBinPath (with pkgs; [
@@ -552,7 +553,7 @@ in
   # The weekly flake lock bump: bin/update-review builds every host with it and
   # has Claude rate it; the update dot shows the rating, and max applies it.
   # nix from the system profile, the claude wrapper from ~/.nix-profile (ownLogin),
-  # and the ssh agent for fetching master from GitHub.
+  # model-runs from mx/bin, which the review runs through, and the ssh agent for fetching master from GitHub.
   systemd.user.services.update-review = {
     Unit = {
       Description = "Bump the flake lock, build every host, and review it";
@@ -564,7 +565,7 @@ in
       TimeoutStartSec = "6h"; # every host's system builds twice, NVIDIA modules included
       Nice = 10;
       Environment = [
-        "PATH=${home}/.nix-profile/bin:${home}/.local/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/usr/bin:/bin"
+        "PATH=${home}/.nix-profile/bin:${home}/repos/github/MaxWolf-01/agents/mx/bin:${home}/.local/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/usr/bin:/bin"
         "SSH_AUTH_SOCK=${sshAuthSock}"
         ownLogin
       ];

@@ -3,6 +3,7 @@
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
+    nixpkgs-agy.url = "github:nixos/nixpkgs/master";
     home-manager = {
       url = "github:nix-community/home-manager";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -43,12 +44,16 @@
     };
   };
 
-  outputs = { self, nixpkgs, home-manager, rime, disko, catppuccin, greyline, agents, jarvis, ... }@inputs:
+  outputs = { self, nixpkgs, nixpkgs-agy, home-manager, rime, disko, catppuccin, greyline, agents, jarvis, ... }@inputs:
     let
       system = "x86_64-linux";
+      overlay = final: _: {
+        antigravity-cli = final.callPackage "${nixpkgs-agy}/pkgs/by-name/an/antigravity-cli/package.nix" { };
+      };
       pkgs = import nixpkgs {
         inherit system;
         config.allowUnfree = true;
+        overlays = [ overlay ];
       };
       mkHome = modules: home-manager.lib.homeManagerConfiguration {
         inherit pkgs;
@@ -61,6 +66,7 @@
         inherit system;
         specialArgs = { inherit self rime system; };
         modules = [
+          { nixpkgs.overlays = [ overlay ]; }
           ./nix/nixos/pc/configuration.nix
           home-manager.nixosModules.home-manager
           {
@@ -78,6 +84,7 @@
         inherit system;
         specialArgs = { inherit self rime system; };
         modules = [
+          { nixpkgs.overlays = [ overlay ]; }
           disko.nixosModules.disko
           ./nix/nixos/xmg19/configuration.nix
           home-manager.nixosModules.home-manager
@@ -97,13 +104,13 @@
       nixosConfigurations."jarvis" = nixpkgs.lib.nixosSystem {
         inherit system;
         specialArgs = { inherit self agents; };
-        modules = [ disko.nixosModules.disko jarvis.nixosModules.default ./nix/nixos/jarvis/configuration.nix ];
+        modules = [ { nixpkgs.overlays = [ overlay ]; } disko.nixosModules.disko jarvis.nixosModules.default ./nix/nixos/jarvis/configuration.nix ];
       };
 
       nixosConfigurations."yapit-prod" = nixpkgs.lib.nixosSystem {
         inherit system;
         specialArgs = { inherit self; };
-        modules = [ disko.nixosModules.disko ./nix/nixos/yapit-prod/configuration.nix ];
+        modules = [ { nixpkgs.overlays = [ overlay ]; } disko.nixosModules.disko ./nix/nixos/yapit-prod/configuration.nix ];
       };
 
       # Installer ISO (SSH + keys baked in, for nixos-anywhere)

@@ -439,14 +439,15 @@ in
   };
 
   # --- mx plugin update ---
-  # Claude Code updates its plugins only when an interactive session starts,
+  # agy never updates a plugin, and Claude Code only when an interactive session starts,
   # and max may open none on pc for weeks while the hub reads the plugin's files.
-  # ~/.nix-profile/bin first, so claude is the wrapper in front of the real one
-  # in ~/.local/bin; git is what the marketplace update fetches with.
+  # The profile's bin first, for agy and so that claude is the wrapper in front of
+  # the real one in ~/.local/bin; git is what both plugins are fetched with, and uv
+  # runs the install.
 
   systemd.user.services.mx-plugin-update = {
     Unit = {
-      Description = "Update the mx plugin in max's Claude profiles";
+      Description = "Update the mx plugin in max's base harnesses";
       After = [ "network-online.target" ];
       Wants = [ "network-online.target" ];
     };
@@ -454,7 +455,7 @@ in
       Type = "oneshot";
       TimeoutStartSec = "15m";
       Environment = [
-        "PATH=${home}/.nix-profile/bin:${home}/.local/bin:${lib.makeBinPath (with pkgs; [ bash coreutils gnugrep gnused jq git ])}"
+        "PATH=${config.home.profileDirectory}/bin:${home}/.local/bin:${lib.makeBinPath (with pkgs; [ bash coreutils gnugrep gnused jq git uv ])}"
         "CLAUDE_ACCOUNT_SWITCH=ignore"
       ];
       ExecStart = "${dotfiles}/bin/mx-plugin-update";

@@ -26,7 +26,11 @@ import urllib.parse
 from functools import cache
 from pathlib import Path
 
-from check import BIN, bin_module  # tests/ is on sys.path in every test that imports this
+from check import BIN, bin_module, mx_adapters  # tests/ is on sys.path in every test that imports this
+
+ADAPTERS = str(mx_adapters())
+"""The hub reads every session through them; found before a world moves HOME."""
+os.environ["MX_ADAPTERS"] = ADAPTERS
 
 LOADS = itertools.count()
 
@@ -50,9 +54,13 @@ importlib.machinery.SourceFileLoader.source_to_code = compiled_once(importlib.ma
 
 TICKET = "---\nstatus: {status}\n{parent}priority: 2\nsize: S\n---\n\n# {title}\n\n## Brief\n\n{brief}\n\n## Acceptance criteria\n\n## Comments\n"
 
-READER = max(Path.home().glob(".claude*/plugins/cache/*/mx/*/skills/session-page/session_page.py"),
-             key=lambda p: tuple(int(x) if x.isdigit() else 0 for x in p.parents[2].name.split(".")), default=None)
-"""The session page's reader, which the hub loads from the newest mx plugin: the one this machine has, if any."""
+on_path = shutil.which("session-message")
+MX = Path(on_path).resolve().parents[1] if on_path else max(
+    (p.parents[2] for p in Path.home().glob(".claude*/plugins/cache/*/mx/*/skills/session-page/session_page.py")),
+    key=lambda p: tuple(int(x) if x.isdigit() else 0 for x in p.name.split(".")), default=None)
+"""The mx plugin whose modules the hub loads: the one whose commands are on PATH, else the newest installed, if any."""
+READER = MX and MX / "skills/session-page/session_page.py"
+"""The session page's reader, which the hub loads from it."""
 
 
 class Clock:
@@ -106,9 +114,9 @@ def scrubbed(home: Path, **extra: str) -> dict[str, str]:
     configuration of the user's: a global commit hook would stamp the fixture's commits with this run's session, and
     the hub takes a process whose environment names a DISPATCH_WORKLOG for a dispatched worker's."""
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("CLAUDE", "MX_", "GIT_", "XDG_", "CONTAINER_HUB", "TMUX", "JOB_", "DISPATCH_"))}
+           if not k.startswith(("CLAUDE", "ANTIGRAVITY", "MX_", "GIT_", "XDG_", "CONTAINER_HUB", "TMUX", "JOB_", "DISPATCH_"))}
     return {**env, **{k: v for k, v in uv_dirs().items() if v}, "HOME": str(home), "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_CONFIG_NOSYSTEM": "1", **extra}
+            "GIT_CONFIG_NOSYSTEM": "1", "MX_ADAPTERS": ADAPTERS, **extra}
 
 
 def tools_env(home: Path, **extra: str) -> dict[str, str]:
@@ -123,16 +131,33 @@ def started(pid: int | str = "self") -> str:
 
 
 def with_reader(home: Path) -> None:
-    """The mx plugin's session page reader under `home`, where the hub looks for it, when this machine has one."""
+    """The mx plugin under `home`, where the hub looks for its modules, when this machine has one."""
     if READER:
         (home / ".claude/plugins/cache/market/mx").mkdir(parents=True, exist_ok=True)
-        (home / ".claude/plugins/cache/market/mx" / READER.parents[2].name).symlink_to(READER.parents[2])
+        version = json.loads((MX / ".claude-plugin/plugin.json").read_text())["version"]
+        (home / ".claude/plugins/cache/market/mx" / version).symlink_to(MX)
 
 
 def page(path: Path, body: str = "<!doctype html><p>a page</p>") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(body)
     return path
+
+
+def week_limit(used: float, resets_at: float | None) -> dict:
+    """The one limit of a Claude Code plan its statusline shows."""
+    return {"id": "seven_day", "window": "week", "seconds": 7 * 86400, "used": used, "resets_at": resets_at, "models": ""}
+
+
+def kept_status(home: Path, session: str, account: Path | str, at: float, context: tuple[float, int] = (0, 0),
+                limits: list[dict] | None = None, harness: str = "claude", effort: str = "", limits_at: float | None = None) -> None:
+    """What mx's status line keeps of a session's last render, in the shape `keep_status` in its
+    `adapters/operation_status.py` writes: agy's has no account of its own. `limits_at` is when its limits came, None
+    where nothing told."""
+    page(home / ".local/state/mx/status" / f"{session}.json", json.dumps({
+        "harness": harness, "session": session, "home": str(account), "account": "" if harness == "agy" else Path(account).name, "at": at,
+        "model": "Opus", "effort": effort, "context": {"used": context[0], "tokens": context[1]}, "limits": limits or [],
+        "limits_at": limits_at}))
 
 
 def job(home: Path, name: str, session: str | None, tty: bool = True, pid: int | None = None,
@@ -369,17 +394,10 @@ exit 1
         self.registered(session, pid=gone.pid, started=None, **extra)
 
     def statusline(self, session: str, at: float, config_dir: Path | str | None = None, context: tuple | None = None,
-                   seven_day: tuple | None = None, limits_at: float | None = None) -> None:
-        """What the statusline keeps of a render: Claude Code's statusline input as received, with the account it ran
-        under and when it ran added. `limits_at` is when its limits came; leave it out for an input kept before the
-        statusline recorded that. The week's window is (used percentage, resets at); a session with no answer yet has none."""
-        data = {"session_id": session, "model": {"id": "claude-opus-5-5", "display_name": "Opus"},
-                "workspace": {"current_dir": str(self.home)}, "config_dir": str(config_dir or self.home / ".claude"), "written_at": at,
-                **({"limits_at": limits_at} if limits_at else {}),
-                **({"context_window": {"used_percentage": context[0], "total_input_tokens": context[1],
-                                       "context_window_size": 200000}} if context else {}),
-                "rate_limits": {"seven_day": {"used_percentage": seven_day[0], "resets_at": seven_day[1]}} if seven_day else {}}
-        page(self.home / ".cache/claude-statusline" / f"{session}.json", json.dumps(data))
+                   seven_day: tuple | None = None, effort: str = "", limits_at: float | None = None) -> None:
+        """What the statusline keeps of a render under an account; a session with no answer yet has no limits."""
+        kept_status(self.home, session, config_dir or self.home / ".claude", at, context or (0, 0),
+                    [week_limit(*seven_day)] if seven_day else [], effort=effort, limits_at=limits_at)
 
     def job(self, name: str, session: str | None, **how) -> Path:
         return job(self.home, name, session, **how)

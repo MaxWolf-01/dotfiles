@@ -6,11 +6,12 @@
 # ~/.dotfiles); a worker user gets only what a worker needs.
 #
 # Done by hand once per user, over `ssh <user>@<host>`: install claude (`curl
-# -fsSL https://claude.ai/install.sh | bash`) and the plugin (`claude plugin
-# marketplace add MaxWolf-01/agents`, `claude plugin install mx@MaxWolf-01`).
-# Dispatch updates the plugin at the start of every run. Claude signs in with
-# no browser: `clawd push` on zephylux gives the user its account's
-# token.
+# -fsSL https://claude.ai/install.sh | bash`) and the mx plugin (clone
+# https://github.com/MaxWolf-01/agents.git into a scratch directory, run its
+# `mx/adapters/install plugin`, which puts it in claude and agy, and delete the clone). Dispatch updates it at the start of every
+# run. Claude signs in with no browser: `clawd push` on zephylux gives the user
+# its account's token. agy signs in by hand too: `agy login --no-browser` prints a URL and
+# takes the code it shows.
 { name, identity }:
 { config, osConfig, pkgs, lib, ... }:
 
@@ -20,6 +21,7 @@ let
   # so the record names the commands a worker types and cannot list a tool that
   # is not installed. A package without mainProgram fails evaluation.
   toolchain = with pkgs; [
+    antigravity-cli # agy, which works a ticket a Gemini model is spawned on
     ast-grep
     bubblewrap # what a test run is contained in
     bun
