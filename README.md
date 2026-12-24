@@ -112,6 +112,7 @@ All `./setup` functions are idempotent — safe to re-run.
 ./setup hibernation
 ./setup asus_kbd_light         # ASUS ROG laptops
 ./setup wifi_powersave         # laptops: Wi-Fi power saving off on AC, on on battery
+./setup monitor_inputs         # switch monitor inputs without sudo
 ./setup dgpu_runtime_pm        # laptops with a dGPU the driver powers off when idle
 ```
 </details>
