@@ -33,7 +33,7 @@ Every GPU's outputs:
 
 ## Heat
 
-The CPU and dGPU share heat pipes. `asus-power-cap` caps the CPU; nothing caps
+The CPU and dGPU share heat pipes. `mode` caps the CPU; nothing caps
 the dGPU. `nvidia-smi -pl` is unsupported, and with `nv_temp_target` at 75 °C,
 `nv_dynamic_boost` at 5 W and clocks locked to 900 MHz (`nvidia-smi -lgc`), a
 CUDA load still took it from 66 °C to 86 °C in 5 s at 70-80 W.
