@@ -29,8 +29,8 @@ COMMANDS = [(act, re.compile(rule)) for act, rule in (
              r"|coverage|render-lint|playwright test|run_stage|contained_run\S*)\b"),
     ("test", r"(make|just|npm|pnpm|bun|yarn|cargo|go|nix|deno|node)\b.*"
              r"\b(test\S*|check\S*|lint\S*|cov\S*|typecheck\S*|clippy|mutat\S*|fuzz\S*)\b"),
-    ("test", r"\S*(\.test|\.test\.\w+|_test\.\w+|/test_\w+\.py|tests/\S+|mutat\S*\.(py|sh)|fuzz\S*)(\s|$)"),
-    ("test", r"(bash|sh|python3?|node|bun)\s+(-\S+\s+)*\S*(\.test|test\S*\.(py|sh|ts|js)|tests/\S+|mutat\S*)(\s|$)"),
+    ("test", r"\S*(\.test|\.test\.\w+|_test\.\w+|/test_\w+\.py|tests/\S+|mutat\S*\.(py|sh)|fuzz\S*)([\s)]|$)"),
+    ("test", r"(bash|sh|python3?|node|bun)\s+(-\S+\s+)*\S*(\.test|test\S*\.(py|sh|ts|js)|tests/\S+|mutat\S*)([\s)]|$)"),
     ("build", r"(npm (ci|i|install)|pnpm (i|install)|uv (sync|lock|pip|venv)|pip|nix (build|develop|flake)|nixos-rebuild|docker"
               r"|podman|cargo build|make (install|build|setup)\S*|home-manager|apt|bun install)\b"),
     ("sleep", r"(sleep|wait|until|while|inotifywait|tail\b.*(?:\s-f\b|--pid)|gh run watch)\b"),
@@ -42,7 +42,7 @@ COMMANDS = [(act, re.compile(rule)) for act, rule in (
              r"|echo|printf|test|\[|\[\[|true|false|pwd|which|command|type|date|env|printenv|hostname|uname|nproc|uptime|ps|pgrep"
              r"|pstree|df|du|free|lscpu|basename|dirname|realpath|readlink|curl|wget|man|job (log|probe|stop|rm|--help)|job$|export"
              r"|set|source|\.|exit|read|local|shift|if|then|else|fi|for|do|done|case|esac|kill|pkill|xargs|seq|unset|trap|ast-grep"
-             r"|sha256sum|md5sum|systemctl|journalctl|session-page|board|transcripts|\w+ --help)(\s|$)"),
+             r"|sha256sum|md5sum|systemctl|journalctl|session-page|board|transcripts|\w+ --help)([\s)]|$)"),
 )]
 TESTS_WITHIN = re.compile(r"\b(make\s+(-\S+\s+)*\S*(test|check|cov)|pytest|vitest)|\.test\b|/test_\w+\.py|leaktest|mutat")
 """A test somewhere in a script, or in the arguments of a program nothing above knows."""
@@ -52,21 +52,25 @@ JOB_NAMES = [("test", re.compile(r"test|suite|full|check|cov|fast|mut|lint")), (
              ("agents", re.compile(r"dispatch|spawn|worker|agent"))]
 
 # What stands before the command it runs: a function's opening, an assignment, a keyword, `timeout 60`, `nix develop -c`,
-# `uv run --with x`, `ssh host '`.
+# `uv run --with x`, `ssh host`, a variable that takes the command's output.
+SSH = r"ssh\s+(?:-[bcDEeFIiJLlmOopQRSWw]\s+\S+\s+|-\S+\s+)*+[\w@.-]+\s+"
 BEFORE = re.compile(
     r"^(?:[\w-]+\s*\(\)\s*\{\s*"
-    r"|\w+=(?>'[^']*'|\"[^\"]*\"|\$\([^)]*\)|[^\s'\"])*+\s+"
+    r"|\w+=(?>'[^']*'|\"[^\"]*\"|\$\([^)]*\)|(?!\$\()[^\s'\"])*+\s+"
+    r"|\w+=\$\((?![(<])\s*"
     r"|(?:then|do|else|if|!|time|nohup|exec|sudo|env|command|nice(?: -n \S+)?|setsid|xvfb-run(?: -a)?|nosleep(?: --)?|systemd-inhibit)\s+"
     r"|timeout\s+(?:-\S+\s+)*+\S+\s+|\(\s*|\{\s*"
     r"|(?:nix develop|nix shell)\b.*?(?:-c|--command)\s+"
     r"|(?:uv run|uvx|npx|bunx|pnpm exec|poetry run)\s+(?:--?(?:with|python|project|extra|group|from|with-requirements|directory)"
     r"(?:=|\s+)(?:'[^']*'|\"[^\"]*\"|\S+)\s+|-\S+\s+)*+(?:run\s+)?"
-    r"|ssh\s+(?:-\S+\s+)*+\S+\s+['\"]?)")
-NOTHING = re.compile(r"[#)}]|(cd|pushd|popd|\w+=\S*$|done|fi|esac)\b|\w+=.*$")
+    r"|" + SSH + r"(?!['\"]))")
+NOTHING = re.compile(r"[#)}]|(cd|pushd|popd|\w+=\S*$|done|fi|esac)\b|\w+=(?!\"\$\([^(<]).*$")
 PIECE = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?P<cut>\n|;|&&|\|\|?|(?<![>&])&(?![>&]))|.""", re.DOTALL)
 HEREDOC = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?([^\n]*)\n.*?^\s*\1$", re.DOTALL | re.MULTILINE)
 WRITTEN = re.compile(r"(?:cat|tee)\s*>?\s*(\S+)\s*<<-?\s*['\"]?(\w+)['\"]?[^\n]*\n(.*?)^\s*\2$", re.DOTALL | re.MULTILINE)
-IN_A_SHELL = re.compile(r"(?:env (?:-u \S+ )*)?(?:ba|z)?sh\s+-\w*c\s+(['\"])(.*)\1", re.DOTALL)
+WITHIN = re.compile(r"(?:(?:env (?:-u \S+ )*)?(?:ba|z)?sh\s+-\w*c\s+|" + SSH + r")(?P<quote>['\"])(?P<line>.*)(?P=quote)"
+                    r"|\w+=\"\$\((?P<value>.*)\)\"", re.DOTALL)
+"""A command line inside another: a shell's, the one ssh hands to a host, or the one a variable takes its value from."""
 JOB = re.compile(r"job (run|call|wait)\b(.*)", re.DOTALL)
 STARTS = re.compile(r"(?:.*\s)?job (?:run|call)\s+(.*?)\s--\s(.*)", re.DOTALL)
 DEEPEST = 3
@@ -105,8 +109,8 @@ def heaviest(command: str, known: Known, depth: int = 0) -> str:
 
 
 def act_of_simple(part: str, known: Known, depth: int) -> str:
-    if (inner := IN_A_SHELL.match(part)) and depth < DEEPEST:
-        return heaviest(inner[2], known, depth + 1)
+    if (inner := WITHIN.match(part)) and depth < DEEPEST:
+        return heaviest(inner["line"] or inner["value"] or "", known, depth + 1)
     if job := JOB.match(part):
         started = re.split(r"\s--\s", part, maxsplit=1)
         if job[1] == "wait":
