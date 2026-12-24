@@ -44,6 +44,7 @@ in
 
   home.packages = with pkgs; [
     bitwarden-cli # bw
+    ddcutil # display-layout input
     # PS5 Remote Play; its state, registration keys included, is backed up, not declared.
     # Sony's PSN push server sends no intermediate certificate, so chiaki-ng
     # fetches it and verifies the chain against the CA bundle libcurl names.
