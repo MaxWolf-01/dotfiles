@@ -20,7 +20,7 @@
   xdg.dataFile."gnome-shell/extensions/vpn-dot@maxwolf-01".source = ../../desktop/vpn-dot;
   # The update dot: a reviewed flake lock bump waiting (bin/update-review).
   xdg.dataFile."gnome-shell/extensions/update-dot@maxwolf-01".source = ../../desktop/update-dot;
-  # The quota spender on pc (bin/quota-spender), followed over ssh.
+  # The quota spender on pc (the agents repo's bin/quota-spender), followed over ssh.
   xdg.dataFile."gnome-shell/extensions/spender-dot@maxwolf-01".source = ../../desktop/spender-dot;
   # The laptop mode switch (bin/mode).
   xdg.dataFile."gnome-shell/extensions/mode-switch@maxwolf-01".source = ../../desktop/mode-switch;
