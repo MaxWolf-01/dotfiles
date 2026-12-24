@@ -63,6 +63,7 @@ BY_JOB = re.compile(r"Job \S+ (?:ended with exit|is still running)")
 
 
 class Session(NamedTuple):
+    id: str
     typed: list[float]
     turns: dict[Span, list[Piece]]
     cwd: str
@@ -80,6 +81,8 @@ class Spent(NamedTuple):
     sessions: list[Session]
     runs: dict[Run, list[Piece]]
     """Every run, one that no transcript is found for as one piece that says so."""
+    where: dict[str, Path]
+    """The transcript of each session a run names, by the session's id."""
 
 
 def read(homes: list[Home], runs: list[Run], theirs: Profile, since: float) -> Spent:
@@ -100,30 +103,36 @@ def read(homes: list[Home], runs: list[Run], theirs: Profile, since: float) -> S
             if home.account is None or session in of_session:
                 asked.append((path, session, home.account is None, naps if home.name.startswith(f"{HERE}/") else []))
     # a run's transcript that a machine's copy holds as well is read once, the longer one
-    jobs = [(path, may_be_his, [r.span for r in of_session.get(session, []) if longest[session][1] == path], away)
+    jobs = [(path, session, may_be_his, [r.span for r in of_session.get(session, []) if longest[session][1] == path], away)
             for path, session, may_be_his, away in asked]
     with ProcessPoolExecutor(min(6, os.cpu_count() or 1)) as pool:
         readings = list(pool.map(read_transcript, *zip(*jobs, strict=True), chunksize=8)) if jobs else []
     seen = {(session, span): pieces for (_, session, _, _), reading in zip(asked, readings, strict=True) for span, pieces in reading.runs.items()}
     return Spent([r.session for r in readings if r.session and not theirs.has_directory(r.session.cwd)],
-                 {run: seen.get((run.session, run.span)) or [(run.start, run.end, "unseen")] for run in runs})
+                 {run: seen.get((run.session, run.span)) or [(run.start, run.end, "unseen")] for run in runs},
+                 {session: path for session, (_, path) in longest.items()})
 
 
-def read_transcript(path: Path, may_be_his: bool, runs: list[Span], naps: list[Span]) -> Reading:
+def read_transcript(path: Path, session: str, may_be_his: bool, runs: list[Span], naps: list[Span]) -> Reading:
     """`may_be_his`: whether it is in a home of max's own, where a session that names no model run is his."""
     adapter = front_end().of(path)
     cwd, person = adapter.started_in(path)
     his = may_be_his and person  # a model run's own is told by its line in the run log
     if not his and not runs:
         return Reading(None, {})
-    with path.open(errors="replace") as text:
-        entries = [e for e in adapter.entries(filter(None, map(parsed, text)), path) if e.get("timestamp") and not e.get("isSidechain")]
+    entries = said_in(path)
     marked = adapter is front_end().default()  # the transcript marks who typed a prompt and when a turn ended
     turns = (marked_turns(entries) if marked else turns_between(entries)) if his else []
     model, calls = at_work(entries)
     pieces = {span: cut(span, model, calls, naps) for span in {*turns, *runs}}
     typed = [] if cwd.startswith(TEMPORARY) else [epoch(e["timestamp"]) for e in entries if by_hand(e, marked)]
-    return Reading(Session(typed, {t: pieces[t] for t in turns}, cwd, path) if his else None, {r: pieces[r] for r in runs})
+    return Reading(Session(session, typed, {t: pieces[t] for t in turns}, cwd, path) if his else None, {r: pieces[r] for r in runs})
+
+
+def said_in(path: Path) -> list[dict]:
+    """The transcript's entries that have a time, its subagents' left out."""
+    with path.open(errors="replace") as text:
+        return [e for e in front_end().of(path).entries(filter(None, map(parsed, text)), path) if e.get("timestamp") and not e.get("isSidechain")]
 
 
 def by_hand(entry: dict, marked: bool) -> bool:

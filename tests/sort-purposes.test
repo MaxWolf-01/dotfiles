@@ -1,0 +1,153 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: fast
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""Drive bin/sort-purposes on a scratch HOME of a session of max's, workers' runs and one of his employer's, with a
+stand-in for `model-runs` whose answers the test writes. The expected hours are added up by hand beside each entry. Run it
+directly; no framework."""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from check import BIN, check, finish, hub_fakes, mx_adapters
+
+fakes = hub_fakes()
+
+HOME = Path(tempfile.mkdtemp(prefix="sort-purposes.", dir="/tmp"))
+PROJECTS, TOLD, STATE = HOME / ".claude/projects/-code", HOME / "told", HOME / ".local/state/sort-purposes/state.json"
+START = time.time() - 86400
+env = fakes.scrubbed(HOME, MX_ADAPTERS=str(mx_adapters()))
+env.pop("MODEL_RUNS_LOG", None)
+env["PATH"] = f"{HOME}/bin:{env['PATH']}"
+TOLD.mkdir()
+
+
+def program(name: str, text: str) -> None:
+    fakes.page(HOME / "bin" / name, text)
+    (HOME / "bin" / name).chmod(0o755)
+
+
+def model(script: str) -> None:
+    """`model-runs` for the calls to come: it keeps each prompt, has the script set `answer`, and charges by the step."""
+    program("model-runs", f"""#!/usr/bin/env python3
+import json, os, sys, time
+prompt = sys.stdin.read()
+open(f"{TOLD}/{{os.getpid()}}", "w").write(prompt)
+steps = prompt.count("\\n") - 1
+{script}
+print(json.dumps({{"result": answer, "total_cost_usd": steps * 0.0003}}))
+""")
+
+
+def at(minutes: float) -> str:
+    return datetime.fromtimestamp(START + 60 * minutes, UTC).isoformat().replace("+00:00", "Z")
+
+
+def transcript(name: str, *lines: dict, under: Path = PROJECTS) -> None:
+    fakes.page(under / f"{name}.jsonl", "".join(json.dumps(line, separators=(",", ":")) + "\n" for line in lines))
+    os.utime(under / f"{name}.jsonl", (START, START + 7200))
+
+
+def told(minutes: float, text: str, **more) -> dict:
+    return {"type": "user", "timestamp": at(minutes), "cwd": "/home/max/code", "message": {"content": text}, **more}
+
+
+def call(minutes: float, id: str, tool: str, **given) -> dict:
+    return {"type": "assistant", "timestamp": at(minutes), "message": {"content": [{"type": "tool_use", "id": id, "name": tool, "input": given}]}}
+
+
+def answer(minutes: float, id: str) -> dict:
+    return {"type": "user", "timestamp": at(minutes), "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}}
+
+
+def run(id: str, minutes: float) -> str:
+    return json.dumps({"id": id, "at": at(0), "site": "worker", "repo": "proj", "ticket": "", "session": id, "duration_s": minutes * 60}) + "\n"
+
+
+def sorting() -> subprocess.CompletedProcess:
+    return subprocess.run([BIN / "sort-purposes", "--record"], env=env, capture_output=True, text=True, check=False)
+
+
+def state() -> dict:
+    return json.loads(STATE.read_text())
+
+
+program("journalctl", "#!/bin/sh\n")  # this host's own sleep is no part of the test
+fakes.page(HOME / ".config/container-hub/profiles.json", json.dumps({"default": "personal", "profiles": {
+    "personal": {"dir": "~/.claude", "paths": []}, "helferline": {"dir": "~/.claude-helferline", "paths": []}}}))
+
+model("answer = '1-1 understand'")
+failed = sorting()
+check("with nothing to sort it fails, says why, and has no result", (1, None, "no worker's run and no session of the last 7 days has steps to sort"),
+      (failed.returncode, state()["result"], state()["failed"]["why"]))
+
+# A worker: told at 0, a read asked for at 2 and answered at 3, tests asked for at 5 and answered at 25, an edit asked for
+# at 30 and answered at 40, held up, so none of those last 10 minutes were work. By step: 0, 3, 22 and 5 minutes.
+transcript("w", told(0, "go", entrypoint="sdk-cli"), call(2, "r", "Read", file_path="/x"), answer(3, "r"), call(5, "t", "Bash", command="make test"),
+           answer(25, "t"), call(30, "e", "Edit", file_path="/x"), answer(40, "e"))
+# His session: one turn of 12 minutes, said to at its start, and a commit asked for at 12. An hour later nothing.
+transcript("s", told(100, "ship it", origin={"kind": "human"}), call(112, "c", "Bash", command="git commit"),
+           {"type": "system", "subtype": "turn_duration", "durationMs": 720_000, "timestamp": at(112)})
+# One he is at now, and one of his employer's.
+transcript("now", told(100, "still at it", origin={"kind": "human"}), call(130, "c", "Bash", command="ls"),
+           {"type": "system", "subtype": "turn_duration", "durationMs": 1_800_000, "timestamp": at(130)})
+os.utime(PROJECTS / "now.jsonl")
+transcript("h", told(200, "the secret plan", origin={"kind": "human"}), {"type": "system", "subtype": "turn_duration", "durationMs": 1_800_000, "timestamp": at(230)},
+           under=HOME / ".claude-helferline/projects/-code")
+fakes.page(HOME / "logs/agent/runs.jsonl", run("w", 40) + run("unseen", 50))
+(PROJECTS / "now.jsonl").write_text((PROJECTS / "now.jsonl").read_text().replace(at(130), datetime.now(UTC).isoformat()))
+model("answer = '1-2 understand\\n3-3 check\\n4-4 make' if 'make test' in prompt else 'Here:\\n1-1 understand\\n2-2 pass-on'")
+done, result = sorting(), state()["result"]
+minutes = {role: {purpose: round(hours * 60, 2) for purpose, hours in of.items()} for role, of in result["hours"].items()}
+check("a worker's and a session's hours at work are added up by what their steps were for", (0, {
+    "worker": {"understand": 3, "check": 22, "make": 5}, "session": {"understand": 0, "pass-on": 12}}), (done.returncode, minutes))
+check("...it says what the container hub draws, by the fields its --sort-purposes names", True,
+      {"at", "runs", "cost", "purposes", "hours"} <= result.keys() and all({"key", "name", "says"} <= p.keys() for p in result["purposes"]))
+check("...on how many runs, and at what price", ({"worker": 1, "session": 1}, 6, 0.0018), (result["runs"], result["steps"], round(result["cost"], 6)))
+prompts = "".join(p.read_text() for p in TOLD.iterdir())
+check("a session he is at, and his employer's, are read to no model", (True, False, False),
+      ("ship it" in prompts, "still at it" in prompts, "the secret plan" in prompts))
+
+model("sys.exit(1)")
+failed = sorting()
+check("a sorting that fails leaves the last result and says when and why", (1, result, True, "the model sorted 0 of 2 runs"),
+      (failed.returncode, state()["result"], state()["failed"]["at"] > result["at"], state()["failed"]["why"].split(",")[0]))
+check("...in the job run log too", ["fail", "ok", "fail"],
+      [json.loads(line)["outcome"] for line in (HOME / "logs/runs/sort-purposes.jsonl").read_text().splitlines()])
+
+os.mkfifo(HOME / "asked")
+os.mkfifo(HOME / "go")
+model(f"open('{HOME}/asked', 'w').close(); open('{HOME}/go').close(); answer = f'1-{{steps}} make'")
+first = subprocess.Popen([BIN / "sort-purposes"], env=env, stdout=subprocess.DEVNULL, start_new_session=True)
+(HOME / "asked").open().close()  # the model has been asked
+check("while one runs its state says so, the last result still there", (True, result), (state()["running"] is not None, state()["result"]))
+second = sorting()
+check("...and a second exits at once", (1, "sort-purposes: a sorting is under way\n"), (second.returncode, second.stderr))
+first.terminate()
+first.wait()
+check("one that is stopped says so and leaves the last result", (None, result, "it was stopped"),
+      (state()["running"], state()["result"], state()["failed"]["why"]))
+os.killpg(first.pid, signal.SIGKILL)  # the calls it left
+
+# Twenty workers of 500 steps, 10,000 in all, of which sixteen are drawn
+steps = [call(n / 10, f"c{n}", "Bash", command="ls") for n in range(500)]
+for n in range(20):
+    transcript(f"long{n}", told(0, "go", entrypoint="sdk-cli"), *steps)
+fakes.page(HOME / "logs/agent/runs.jsonl", "".join(run(f"long{n}", 50) for n in range(20)))
+model("answer = f'1-{steps} make'")
+sorting()
+result = state()["result"]
+check("a sample of long runs is cut to what costs under $2, and a failure is forgotten once one goes well", (16, True, True, None),
+      (result["runs"]["worker"], 4500 < result["steps"] <= 5000, result["cost"] < 2, state()["failed"]))
+
+finish()

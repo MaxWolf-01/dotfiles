@@ -592,6 +592,36 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
+  # What the agents' hours were for: Sonnet sorts a sample (`sort-purposes --help`), here because this host holds every
+  # machine's transcripts (sessionCopies.workerHosts). The hub's homepage starts the same unit at a press, and systemd
+  # starts no unit twice at once.
+  systemd.user.services.sort-purposes = {
+    Unit = {
+      Description = "Sort a sample of the agents' hours by purpose";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      TimeoutStartSec = "30min"; # a oneshot has none of its own, and a hung one would hold the button
+      Nice = 10;
+      Environment = [
+        "PATH=${home}/.nix-profile/bin:${home}/repos/github/MaxWolf-01/agents/mx/bin:${home}/.local/bin:/run/current-system/sw/bin:/usr/bin:/bin"
+        ownLogin
+      ];
+      ExecStart = "${dotfiles}/bin/sort-purposes --record";
+    };
+  };
+
+  systemd.user.timers.sort-purposes = {
+    Unit.Description = "Sort a sample of the agents' hours by purpose (Mondays 06:00)";
+    Timer = {
+      OnCalendar = "Mon *-*-* 06:00:00";
+      Persistent = true;
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
   systemd.user.services.repo-retros = {
     Unit = {
       Description = "Repo retros, each when it is due";
