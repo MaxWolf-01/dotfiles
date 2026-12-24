@@ -18,9 +18,13 @@ session, an agent or `job` put into a session is not his, nor is anything typed 
 directory, where tests hold theirs.
 
 Whether the work was of use is read from the workers' tickets, in the agent repos of the projects he had sessions in:
-`landed_per_hour` is the workers' hours whose ticket is done, accepted and merged, per hour of his, and `waiting_hours` the
-workers' hours whose ticket is in review. Both are as the tickets stand now, in the week the work was done in. Work reverted after its ticket was done still counts as landed. Sessions
-and reviews name no ticket, so nothing says what became of them.
+`landed_per_hour` is the workers' hours whose ticket is done, accepted and merged, per hour of his, and `waiting_hours`
+the workers' hours whose ticket is in review. Both are as the tickets stand now, in the week the work was done in. Work
+reverted after its ticket was done still counts as landed. Sessions and reviews name no ticket, so nothing says what
+became of them.
+
+`tickets` are the five that took the most workers' hours in the last 7 days, and what became of each. The agent hours are
+split by the kind of run their log line names (its `site`), with the turns of sessions in the last kind.
 
 This host's own sessions and log are read, and those of every machine in its session copies (`session-copies --help`).
 A user of a machine that has an account of its own in ~/.config/machines.json is a worker user, whose log alone is read.
@@ -32,7 +36,9 @@ JSON schema (--json), a number null where nothing tells it: a ratio with no hour
 and what became of the work where no ticket is found:
 
     {"at": epoch seconds, "read": ["<machine>/<user>", ...], "note": how the guess is made, "figures": [FIGURE, ...],
-     "last_7_days": WEEK, "weeks": [WEEK, ...]}
+     "last_7_days": WEEK, "weeks": [WEEK, ...], "split": {"label", "says", "of": the keys of the figures it adds up from},
+     "tickets": [{"title", "slug", "repo", "path": its file's, there or in the agent repo's history, null where no ticket
+                  is found, "hours", "became"}, ...]}
 
     FIGURE: {"key", "head", "label", "says", "chart": whether it is one to draw over time, "band": [low key, high key] or null}
 
@@ -55,6 +61,7 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -85,7 +92,7 @@ class Args:
     weeks: int = 8
     """How many weeks to count, this one included."""
     plain: bool = False
-    """The table as tab-separated text."""
+    """The two tables as tab-separated text, an empty line between them."""
     as_json: Annotated[bool, tyro.conf.arg(name="json")] = False
     """The figures as JSON."""
 
@@ -114,6 +121,13 @@ class Run(NamedTuple):
     ticket: str
 
 
+class Ticket(NamedTuple):
+    status: str
+    """As its file says; `dropped` for one taken out before it was done."""
+    title: str
+    path: str
+
+
 def main(args: Args) -> None:
     if args.weeks < 1:
         sys.exit("agent-hours: --weeks takes 1 or more")
@@ -132,14 +146,16 @@ def main(args: Args) -> None:
 
     typed = sorted({t for s in sessions for t in s.typed})
     # A session moved to another profile or machine leaves its transcript behind, the same turns in it.
-    work = [*{turn for s in sessions for turn in s.turns}, *(r.span for r in runs)]
+    work = by_kind({turn for s in sessions for turn in s.turns}, runs)
     workers = [r for r in runs if r.site == "worker"]
     his = {margin: there(typed, margin) for margin in (MARGIN, LEAST, MOST)}
-    worked = outcomes(workers, ticket_status({s.cwd for s in sessions if s.cwd}, {r.repo for r in workers}))
+    tickets = read_tickets({s.cwd for s in sessions if s.cwd}, {r.repo for r in workers})
+    worked = outcomes(workers, tickets)
     week = lambda a, b: figures(a, b, his, work, worked)
     found = {"at": now, "read": sorted(h.name for h in ours), "note": NOTE,
              "figures": [f._asdict() for f in FIGURES], "last_7_days": week(now - 7 * 86400, now),
-             "weeks": [week(a, b) for a, b in zip(starts, [*starts[1:], now], strict=True)]}
+             "weeks": [week(a, b) for a, b in zip(starts, [*starts[1:], now], strict=True)],
+             "split": SPLIT, "tickets": most_worked(workers, tickets, now - 7 * 86400, now)}
     plain = args.plain or not sys.stdout.isatty() or bool(os.environ.get("NO_COLOR"))
     print(json.dumps(found) if args.as_json else table(found, plain))
 
@@ -278,41 +294,47 @@ def read_runs(homes: list[Home], theirs: Profile) -> list[Run]:
     return list(runs.values())
 
 
-def ticket_status(cwds: set[str], repos: set[str]) -> dict[tuple[str, str], str]:
-    """The status of each ticket, by its project's name and its slug, as its agent repo has it: a retired ticket as it
-    was when its file was taken out. The projects are those above the directories his sessions ran in."""
+def read_tickets(cwds: set[str], repos: set[str]) -> dict[tuple[str, str], Ticket]:
+    """Each ticket, by its project's name and its slug, as its agent repo has it: a retired one as it was when its file
+    was taken out. The projects are those above the directories his sessions ran in."""
     above = {p for cwd in cwds for p in [Path(cwd), *Path(cwd).parents]}
     projects = {p.name: p for p in above if p.name in repos and (p / "agent/tickets").is_dir()}
     found = {}
     for name, project in projects.items():
         agent = project / "agent"
-        found |= {(name, slug): status for slug, status in retired(agent).items()}
-        found |= {(name, t.stem): status_in(t.read_text(errors="replace")) for t in (agent / "tickets").rglob("*.md")}
+        found |= {(name, t.path.stem): t.ticket for t in retired(agent)}
+        found |= {(name, t.stem): ticket_in(t, t.read_text(errors="replace")) for t in (agent / "tickets").rglob("*.md")}
     return found
 
 
-def retired(agent: Path) -> dict[str, str]:
+class Retired(NamedTuple):
+    path: Path
+    ticket: Ticket
+
+
+def retired(agent: Path) -> list[Retired]:
     log = git(agent, "log", "--no-renames", "--diff-filter=D", "--format=%x00%H", "--name-only", "--", "tickets")
-    last: dict[str, str] = {}  # slug -> the file in the commit before the newest that took it out
+    last: dict[str, tuple[str, str]] = {}  # slug -> its file, and the newest commit that took it out
     for entry in log.decode().split("\0")[1:]:
         commit, *paths = entry.split()
         for path in paths:
             if path.endswith(".md"):
-                last.setdefault(Path(path).stem, f"{commit}^:{path}")
-    out, found, at = git(agent, "cat-file", "--batch", stdin="".join(f"{spec}\n" for spec in last.values())), {}, 0
-    for slug in last:
+                last.setdefault(Path(path).stem, (path, commit))
+    out, found, at = git(agent, "cat-file", "--batch", stdin="".join(f"{commit}^:{path}\n" for path, commit in last.values())), [], 0
+    for path, _ in last.values():
         head, _, _ = out[at:].partition(b"\n")
         at += len(head) + 1
         if not head.endswith(b" missing"):
             size = int(head.split()[-1])
-            found[slug] = status_in(out[at:at + size].decode(errors="replace"))
+            ticket = ticket_in(agent / path, out[at:at + size].decode(errors="replace"))
+            found.append(Retired(agent / path, ticket if ticket.status == "done" else ticket._replace(status="dropped")))
             at += size + 1
     return found
 
 
-def status_in(ticket: str) -> str:
-    said = re.search(r"^status: *(\S+)", ticket, re.MULTILINE)
-    return said[1] if said else ""
+def ticket_in(path: Path, text: str) -> Ticket:
+    status, title = (re.search(said, text, re.MULTILINE) for said in (r"^status: *(\S+)", r"^# +(.+)"))
+    return Ticket(status[1] if status else "", title[1].strip() if title else path.stem, str(path))
 
 
 def git(cwd: Path, *args: str, stdin: str = "") -> bytes:
@@ -357,6 +379,24 @@ class Figure(NamedTuple):
     """The figures its low and high ends are, where it rests on a guess."""
 
 
+class Kind(NamedTuple):
+    key: str
+    label: str
+    says: str
+    has: Callable[[str], bool]
+    """Whether a run of this `site` is of the kind."""
+
+
+KINDS = [
+    Kind("worker_hours", "building", "of the agent hours, the workers' on a ticket", lambda site: site == "worker"),
+    Kind("review_hours", "reviewing", "of the agent hours, the reviews'", lambda site: site == "review"),
+    Kind("retro_hours", "the retro", "of the agent hours, the retro's", lambda site: site.startswith("retro")),
+    Kind("rest_hours", "the rest", "of the agent hours, the turns of your sessions and every other run", lambda site: True),
+]
+"""What a run is for: it is of the first kind that has its `site`, and what has none, a session's turn, of the last."""
+SPLIT = {"label": "agent hours by kind", "says": "a run's kind is what its log line names it; the rest are your sessions and every other run",
+         "of": [kind.key for kind in KINDS]}
+
 FIGURES = [
     Figure("ratio", "agents / yours", "agent hours per hour of yours", "the turns of your sessions and every logged run: "
            "workers, reviews, retros. The band is the same with your hours guessed otherwise", True, ("ratio_low", "ratio_high")),
@@ -372,28 +412,57 @@ FIGURES = [
            f"with {MOST / 60:g} minutes to either side of each message"),
     Figure("ratio_high", f"at {LEAST / 60:g} min", "agent hours per hour of yours, high",
            f"with {LEAST / 60:g} to either side"),
-    Figure("worker_hours", "workers' hours", "workers' hours", "of the agent hours, the workers'"),
-    Figure("ticket_hours", "ticket found", "workers' hours whose ticket is found", "what landed and waiting are told from"),
+    *(Figure(kind.key, kind.label, kind.label, kind.says) for kind in KINDS),
+    Figure("ticket_hours", "ticket found", "building hours whose ticket is found", "what landed and waiting are told from"),
 ]
 NOTE = (f"Your hours are a guess: {MARGIN / 60:g} minutes before and after each message you typed. The band shows {LEAST / 60:g} and "
         f"{MOST / 60:g} minutes instead. Messages from other agents, from jobs and from tests don't count as yours. Landed and waiting "
         "count workers alone: no log says what a session's or a review's hours came to.")
 
 
-def figures(a: float, b: float, his: dict[int, list[Span]], work: list[Span], worked: dict[str, list[Span]]) -> dict:
-    """The figures of the time from a to b: `his` time by the margin it was guessed with, and the workers' by what
-    became of it (`outcomes`)."""
-    hours = lambda spans: sum(max(0.0, min(y, b) - max(x, a)) for x, y in spans) / 3600
-    yours, agents, all_, known = hours(his[MARGIN]), hours(work), hours(worked["all"]), hours(worked["known"])
+def figures(a: float, b: float, his: dict[int, list[Span]], work: dict[str, list[Span]], worked: dict[str, list[Span]]) -> dict:
+    """The figures of the time from a to b: `his` time by the margin it was guessed with, the agents' by its kind, and the
+    workers' by what became of it (`outcomes`)."""
+    hours = lambda spans: hours_in(a, b, spans)
+    all_work = [span for spans in work.values() for span in spans]
+    yours, agents, all_, known = hours(his[MARGIN]), hours(all_work), hours(worked["all"]), hours(worked["known"])
     of_known = lambda what: None if all_ and not known else hours(worked[what])  # no ticket found tells nothing
     landed = of_known("landed")
     return {"from": a, "to": b, "ratio": over(agents, yours), "ratio_low": over(agents, hours(his[MOST])),
             "ratio_high": over(agents, hours(his[LEAST])), "landed_per_hour": None if landed is None else over(landed, yours),
-            "waiting_hours": of_known("waiting"), "any_agent_hours_a_day": hours(union(work)) / ((b - a) / 86400),
-            "his_hours": yours, "agent_hours": agents, "worker_hours": all_, "ticket_hours": known}
+            "waiting_hours": of_known("waiting"), "any_agent_hours_a_day": hours(union(all_work)) / ((b - a) / 86400),
+            "his_hours": yours, "agent_hours": agents, **{kind: hours(spans) for kind, spans in work.items()}, "ticket_hours": known}
 
 
-def outcomes(workers: list[Run], status: dict[tuple[str, str], str]) -> dict[str, list[Span]]:
+def hours_in(a: float, b: float, spans: list[Span]) -> float:
+    return sum(max(0.0, min(y, b) - max(x, a)) for x, y in spans) / 3600
+
+
+def by_kind(turns: set[Span], runs: list[Run]) -> dict[str, list[Span]]:
+    work: dict[str, list[Span]] = {kind.key: [] for kind in KINDS}
+    for r in runs:
+        work[next(kind.key for kind in KINDS if kind.has(r.site))].append(r.span)
+    work[KINDS[-1].key] += turns
+    return work
+
+
+BECAME = {"done": "landed", "review": "waits on you", "dropped": "dropped"}
+
+
+def most_worked(workers: list[Run], tickets: dict[tuple[str, str], Ticket], a: float, b: float, most: int = 5) -> list[dict]:
+    spans: dict[tuple[str, str], list[Span]] = {}
+    for r in workers:
+        if r.ticket:
+            spans.setdefault((r.repo, r.ticket), []).append(r.span)
+    took = sorted(((hours_in(a, b, of), key) for key, of in spans.items()), reverse=True)[:most]
+    said = lambda t: {"title": t.title, "path": t.path, "became": BECAME.get(t.status, "under way")}
+    unknown = lambda slug: {"title": slug, "path": None, "became": "no ticket found"}
+    return [{"slug": key[1], "repo": key[0], "hours": hours, **(said(tickets[key]) if key in tickets else unknown(key[1]))}
+            for hours, key in took if hours]
+
+
+def outcomes(workers: list[Run], tickets: dict[tuple[str, str], Ticket]) -> dict[str, list[Span]]:
+    status = {key: t.status for key, t in tickets.items()}
     of = lambda kept: [r.span for r in workers if kept(status.get((r.repo, r.ticket)))]
     return {"all": of(lambda s: True), "known": of(lambda s: s is not None), "landed": of(lambda s: s == "done"),
             "waiting": of(lambda s: s == "review")}
@@ -427,13 +496,15 @@ def table(found: dict, plain: bool) -> str:
     rows = [["week from", *(f.head for f in FIGURES)]]
     for name, w in [*((day(w["from"]), w) for w in found["weeks"]), ("last 7 days", found["last_7_days"])]:
         rows.append([name, *(num(w[f.key]) for f in FIGURES)])
+    tickets = [["ticket", "repo", "hours", ""], *([t["title"], t["repo"], num(t["hours"]), t["became"]] for t in found["tickets"])]
     if plain:
-        return "\n".join("\t".join(r) for r in rows)
-    wide = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+        return "\n\n".join("\n".join("\t".join(r) for r in rs) for rs in (rows, tickets))
     dim, accent, off = "\033[2m", "\033[34m", "\033[0m"
-    lines = ["  ".join((f"{accent}{c:>{n}}{off}" if y and x == 1 else f"{c:>{n}}") for x, (c, n) in enumerate(zip(r, wide, strict=True)))
+    wide = lambda rs: [max(len(r[i]) for r in rs) for i in range(len(rs[0]))]
+    lines = ["  ".join((f"{accent}{c:>{n}}{off}" if y and x == 1 else f"{c:>{n}}") for x, (c, n) in enumerate(zip(r, wide(rows), strict=True)))
              for y, r in enumerate(rows)]
-    return "\n".join([f"{dim}{lines[0]}{off}", *lines[1:], f"{dim}read: {', '.join(found['read'])}{off}"])
+    named = ["  ".join(f"{c:>{n}}" if x == 2 else f"{c:<{n}}" for x, (c, n) in enumerate(zip(r, wide(tickets), strict=True))) for r in tickets]
+    return "\n".join([f"{dim}{lines[0]}{off}", *lines[1:], "", f"{dim}{named[0]}{off}", *named[1:], "", f"{dim}read: {', '.join(found['read'])}{off}"])
 
 
 if __name__ == "__main__":
