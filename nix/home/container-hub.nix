@@ -77,7 +77,7 @@ in
     judgments = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "The file the queue of what waits on max is ranked by (the hub's --judgments). It judges the items of every host a hub tab shows, so one host names it.";
+      description = "The file the queue of what waits on max is ranked by (the hub's --judgments).";
     };
     url = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
