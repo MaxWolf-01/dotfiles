@@ -185,7 +185,8 @@ def sort(picked: list[Sampled], rng: random.Random, ask: Callable[[str], dict | 
     if not kept:
         raise Failed("no worker's run and no session of the last 7 days has steps to sort")
     lost, asked = set(), Spend()
-    parts = [(i, lo) for i, (_, s) in enumerate(kept) for lo in range(0, len(s), PART)]
+    size = lambda part: min(PART, len(kept[part[0]][1]) - part[1])
+    parts = sorted(((i, lo) for i, (_, s) in enumerate(kept) for lo in range(0, len(s), PART)), key=size, reverse=True)
 
     def answer(part: tuple[int, int]) -> list[str] | None:
         i, lo = part
@@ -230,8 +231,9 @@ class Spend:
         self.dollars, self.dearest, self.under_way, self.stopped, self.changed = 0.0, DEAREST, 0, False, threading.Condition()
 
     def may_start(self) -> bool:
-        """Waits for calls under way to end while one more would not fit beside them."""
-        fits = lambda: self.dollars + (self.under_way + 1) * self.dearest <= LIMIT
+        """Waits for calls under way to end while one more would not fit beside them, and for the first, the longest, whose
+        price is the first there is."""
+        fits = lambda: self.dollars + (self.under_way + 1) * self.dearest <= LIMIT and (self.dollars > 0 or not self.under_way)
         with self.changed:
             self.changed.wait_for(lambda: fits() or not self.under_way)
             self.stopped = self.stopped or not fits()
