@@ -60,7 +60,7 @@ BEFORE = re.compile(
     r"|(?:uv run|uvx|npx|bunx|pnpm exec|poetry run)\s+(?:--?(?:with|python|project|extra|group|from|with-requirements|directory)"
     r"(?:=|\s+)(?:'[^']*'|\"[^\"]*\"|\S+)\s+|-\S+\s+)*+(?:run\s+)?"
     r"|" + SSH + r"(?!['\"]))")
-NOTHING = re.compile(r"[#)}]|(cd|pushd|popd|\w+=\S*$|done|fi|esac)\b|\w+=(?!\"\$\([^(<]).*$")
+NOTHING = re.compile(r"[#)}]|(cd|pushd|popd|done|fi|esac)\b|\w+=(?!\"\$\([^(<]).*$")
 PIECE = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?P<cut>\n|;|&&|\|\|?|(?<![>&])&(?![>&]))|.""", re.DOTALL)
 HEREDOC = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?([^\n]*)\n.*?^\s*\1$", re.DOTALL | re.MULTILINE)
 WRITTEN = re.compile(r"(?:cat|tee)\s*>?\s*(\S+)\s*<<-?\s*['\"]?(\w+)['\"]?[^\n]*\n(.*?)^\s*\2$", re.DOTALL | re.MULTILINE)

@@ -37,7 +37,7 @@ PURPOSES = (
 )
 UNCLEAR = Purpose("unclear", "Unclear", "the steps do not show it")
 
-MODEL, EFFORT = "claude-sonnet-5-6", "low"
+MODEL, EFFORT = "claude-sonnet-5-6", "medium"
 SYSTEM = ("You read the steps of one coding agent's run and say what each stretch of it was for.\n\nThe purposes:\n"
           + "\n".join(f"- {p.key}: {p.says}" for p in (*PURPOSES, UNCLEAR))
           + "\n\nA stretch is consecutive steps with one purpose, usually 3 to 40 steps. Judge a step by its purpose, never by its tool: "
@@ -51,12 +51,15 @@ WORKERS, SESSIONS = 16, 14
 LONGEST = 400
 """Steps read of one run, a random stretch of a longer one."""
 IN_ALL = 5000
-"""Steps read of all of them. 4,594 cost $1.25 in December 2026 (agent/research/34-what-agents-time-goes-on)."""
+"""Steps read of all of them. 2,281 cost about $0.37 in December 2026 (the agents repo's
+agent/research/35-which-model-sorts-the-hours)."""
 PART = 150
 """Steps a call sorts: a call answers within a minute or hangs for several."""
 TRIES, WAIT = 4, 60
-STOP = 1.6
-"""Dollars after which no call starts, so that those under way end under $2."""
+LIMIT = 2.0
+"""Dollars a sorting costs at most."""
+DEAREST = 0.15
+"""Dollars held back for each call under way, some six times what a full one costs; the dearest one so far, where that cost more."""
 UNTOLD = 0.05
 """Dollars a call that ended with no result is taken to have cost, about what a full one does."""
 AT_ONCE = 6
@@ -189,10 +192,13 @@ def sort(picked: list[Sampled], rng: random.Random, ask: Callable[[str], dict | 
         of = kept[i][1][lo:lo + PART]
         text = "\n".join(f"{n} [{round(step.seconds)}s] {step.line}" for n, step in enumerate(of, 1))
         for _ in range(TRIES):
-            if len(lost) > len(kept) / 4 or not asked.may():
+            if len(lost) > len(kept) / 4 or not asked.may_start():
                 break
-            said = ask(f"Steps 1 to {len(of)} of a part of a run.\n\n{text}")
-            asked.add(said)
+            said = None
+            try:
+                said = ask(f"Steps 1 to {len(of)} of a part of a run.\n\n{text}")
+            finally:
+                asked.ended(said)
             if said and (found := STRETCH.findall(said.get("result") or "")):
                 kinds = [UNCLEAR.key] * len(of)
                 for a, b, kind in found:
@@ -204,8 +210,9 @@ def sort(picked: list[Sampled], rng: random.Random, ask: Callable[[str], dict | 
 
     with ThreadPoolExecutor(AT_ONCE) as pool:
         answers = dict(zip(parts, pool.map(answer, parts), strict=True))
-    if len(lost) > len(kept) / 4:
-        raise Failed(f"the model sorted {len(kept) - len(lost)} of {len(kept)} runs, for ${asked.dollars:.2f}")
+    if asked.stopped or len(lost) > len(kept) / 4:  # the limit leaves out the last ones, the sessions
+        raise Failed(f"the model sorted {len(kept) - len(lost)} of {len(kept)} runs, for ${asked.dollars:.2f}"
+                     + (f", and the rest might have cost over ${LIMIT:g}" if asked.stopped else ""))
     hours: dict[str, dict[str, float]] = {}
     for (i, lo), kinds in answers.items():
         if i not in lost:
@@ -217,18 +224,26 @@ def sort(picked: list[Sampled], rng: random.Random, ask: Callable[[str], dict | 
 
 
 class Spend:
-    """What the calls cost so far, added up across threads."""
+    """What the calls cost so far, across threads, and whether one more fits under LIMIT whatever those under way come to."""
 
     def __init__(self):
-        self.dollars, self.lock = 0.0, threading.Lock()
+        self.dollars, self.dearest, self.under_way, self.stopped, self.changed = 0.0, DEAREST, 0, False, threading.Condition()
 
-    def may(self) -> bool:
-        return self.dollars < STOP
+    def may_start(self) -> bool:
+        """Waits for calls under way to end while one more would not fit beside them."""
+        fits = lambda: self.dollars + (self.under_way + 1) * self.dearest <= LIMIT
+        with self.changed:
+            self.changed.wait_for(lambda: fits() or not self.under_way)
+            self.stopped = self.stopped or not fits()
+            self.under_way += not self.stopped
+            return not self.stopped
 
-    def add(self, said: dict | None) -> None:
+    def ended(self, said: dict | None) -> None:
         cost = said and said.get("total_cost_usd")
-        with self.lock:
-            self.dollars += UNTOLD if cost is None else cost
+        with self.changed:
+            cost = UNTOLD if cost is None else cost
+            self.dollars, self.dearest, self.under_way = self.dollars + cost, max(self.dearest, cost), self.under_way - 1
+            self.changed.notify_all()
 
 
 def ask_model(prompt: str) -> dict | None:

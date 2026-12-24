@@ -22,6 +22,10 @@ STUDIES = {"role-study"}
 """The sites whose runs are a study's."""
 
 
+class NoAdapters(Exception):
+    pass
+
+
 class Home(NamedTuple):
     """One user's home on one machine, as it is there or as its copy holds it."""
 
@@ -99,7 +103,7 @@ def front_end() -> ModuleType:
     """mx's interface to the base harnesses."""
     found = subprocess.run([ROOT / "bin/mx-adapters"], stdout=subprocess.PIPE, text=True, check=False)
     if found.returncode != 0:
-        sys.exit("agent hours: sessions are read through mx's adapters, and none are here")
+        raise NoAdapters("sessions are read through mx's adapters, and none are here")
     sys.dont_write_bytecode = True  # its cache would land in mx's directory
     sys.path.insert(0, found.stdout.strip())
     return importlib.import_module("front_end")
