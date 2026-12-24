@@ -41,7 +41,6 @@ class Run(NamedTuple):
     ticket: str
     session: str
     """The id its transcript is found by, empty where its line names none."""
-    machine: str
 
     @property
     def span(self) -> tuple[float, float]:
@@ -117,7 +116,7 @@ def read_runs(homes: list[Home], theirs: Profile) -> list[Run]:
                 or not seconds or not d.get("at")):
             continue
         start = epoch(d["at"])
-        runs[d["id"]] = Run(start, start + seconds, d.get("site") or "", repo, d.get("ticket") or "", d.get("session") or "", d.get("host") or "")
+        runs[d["id"]] = Run(start, start + seconds, d.get("site") or "", repo, d.get("ticket") or "", d.get("session") or "")
     return list(runs.values())
 
 

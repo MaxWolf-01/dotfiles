@@ -46,6 +46,7 @@ GROUPS = (
     Group("still", "Standing still", (Part("asleep", "Laptop asleep"), Part("held", "A quick call left open for over 5 minutes"))),
 )
 """What an agent hour goes on. Time standing still counts as an agent hour and is no work."""
+STILL = {part.key for part in GROUPS[-1].parts}
 
 OF_THE_MODEL = {"thinking": "thinking", "text": "thinking", "write": "writing", "read": "reading"}
 """The model's time by what it was producing; every other act is a command being written."""

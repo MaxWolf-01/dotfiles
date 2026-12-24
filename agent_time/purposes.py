@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
 
-from agent_time.spent import GROUPS, Piece, Span, Spent, epoch, flat, said_in
+from agent_time.spent import STILL, Piece, Span, Spent, epoch, flat, said_in
 
 
 class Purpose(NamedTuple):
@@ -62,7 +62,6 @@ UNTOLD = 0.05
 AT_ONCE = 6
 SHORTEST = 300
 """Seconds of work under which a run or a session says little for its calls' price."""
-STILL = {part.key for group in GROUPS if group.key == "still" for part in group.parts}
 
 
 class Failed(Exception):
