@@ -87,6 +87,8 @@
 #          Ctrl-C in the job's pane, reaches the command itself, and the
 #          status line holds whatever exit the command made of it
 #   rm     kill the session and forget the job and its previous run
+#          Refused where the job runs and its session is not to be found, as
+#          after its tmux server died: `job stop` ends such a job
 #
 # The exit code says how the wait ended, so the wake-up carries the answer.
 #
@@ -150,6 +152,9 @@
 #            while its meta says tty=1, it has no status file, and its pid
 #            lives
 #   kept     the messages that did not reach the agent, each under the line saying when and why
+#   tmux     the tmux session the run created, the only one job changes or
+#            closes for it: the pid of its server, its id, its pane's id and
+#            the server's socket
 #   status   exit code, end time, duration, written by the runner on exit;
 #            its presence is what makes a finished job knowable without
 #            asking the process table anything
@@ -170,6 +175,7 @@ state_root=${JOB_STATE_DIR:-$HOME/.local/state/jobs}
 
 die() { echo "job: $1" >&2; exit 64; }
 now() { date +%s; }
+# The server a new session starts on. What is done to a session once it is there goes through own_tmux.
 tmux() { command tmux ${JOB_TMUX_SOCKET:+-S "$JOB_TMUX_SOCKET"} "$@"; }
 iso() { date -Iseconds; }
 
@@ -185,7 +191,21 @@ paths() {
     status=$dir/status
     meta=$dir/meta
     kept=$dir/kept
+    session_file=$dir/tmux
     session=job-$name
+}
+
+# Reads which tmux session the run in $dir created.
+own_session() { read -r server_pid session_id pane_id socket 2>/dev/null < "$session_file"; }
+
+# own_tmux <command> <args>...: the tmux command on the server own_session read, naming its target by $session_id or
+# $pane_id; fails, with nothing done, where another server has that socket now. tmux hands out an id once in a server's
+# life, and a second server starts again from the same ones. The server compares and acts in one step.
+own_tmux() {
+    local word line=
+    for word; do line+=" '${word//\'/\'\\\'\'}'"; done
+    # The else branch always fails: a bare $ names no session.
+    command tmux -S "$socket" if-shell -F "#{==:#{pid},$server_pid}" "$line" "has-session -t '\$'"
 }
 
 metaval() { sed -n "s/^$1=//p" "$2" 2>/dev/null | head -1; }
@@ -330,8 +350,10 @@ start() {
     # a command line of a few kilobytes, outgrows what a pane takes as input.
     ( umask 077; printf '%s\0' "${caller_env[@]}" > "$dir/env"; printf '%s\0' "$as" "$@" > "$dir/argv" )
 
-    tmux has-session -t "=$session" 2>/dev/null && die "tmux session $session exists but $dir does not; kill the session or pick another name"
-    tmux new-session -d -s "$session" -c "$cwd" || die "could not create tmux session $session"
+    tmux has-session -t "=$session" 2>/dev/null && die "a tmux session $session exists that this job has no record of creating; close it or pick another name"
+    tmux new-session -d -P -F '#{pid} #{session_id} #{pane_id} #{socket_path}' -s "$session" -c "$cwd" > "$session_file" ||
+        die "could not create tmux session $session"
+    own_session
     # Asked here, since a session is known by the processes above this one, and beside the pane's shell as that starts,
     # which takes about as long. The runner reads the answer.
     # Open for reading too, so neither end waits for the other to come.
@@ -341,18 +363,18 @@ start() {
     ( told=$(started_by); printf '%s\n\n\n' "$told" >&"$said" ) >/dev/null 2>&1 &
     asked=$!
     line=$(printf 'JOB_STATE_DIR=%q JOB_AWAKE=%q JOB_TTY=%q JOB_CALL=%q %q __exec %q' "$state_root" "$awake" "$tty" "$call" "$self" "$name")
-    tmux send-keys -t "=$session:" -l "$line"
-    tmux send-keys -t "=$session:" Enter
+    own_tmux send-keys -t "$pane_id" -l "$line"
+    own_tmux send-keys -t "$pane_id" Enter
 
     # The runner writes meta within its first moments; its absence means the
     # line never ran, after a dead shell, a bad path, or the wrong pane.
     ends_in 10
     until_event file "$meta" ends "$ends"
     if [ ! -s "$meta" ]; then
-        tmux capture-pane -p -J -t "=$session:" -S -15 >&2
-        tmux kill-session -t "=$session"
+        own_tmux capture-pane -p -J -t "$pane_id" -S -15 >&2
+        own_tmux kill-session -t "$session_id"
         kill_tree "$asked"
-        rm -f "$log" "$meta" "$dir/env" "$dir/argv" "$dir/agent"
+        rm -f "$log" "$meta" "$dir/env" "$dir/argv" "$dir/agent" "$session_file"
         rmdir "$dir" 2>/dev/null
         die "$name wrote no meta in 10s; the pane's last lines are above"
     fi
@@ -381,7 +403,7 @@ retire() {
     pid=$(metaval pid "$meta")
     [ "$(job_state "$status" "$pid")" = running ] &&
         die "job '$name' is running (pid $pid, since $(metaval started "$meta")); \`job wait $name\` for it, or \`job stop $name\`"
-    tmux kill-session -t "=$session" 2>/dev/null
+    own_session && own_tmux kill-session -t "$session_id" 2>/dev/null
     rm -f "$dir/env" "$dir/argv" "$dir/agent"
     rmdir "$dir/claim" 2>/dev/null
     # A run that never wrote meta (a failed start) left nothing to keep, and
@@ -396,8 +418,8 @@ retire() {
 
 # What `run` saved of its caller's environment, read into caller_env. The command runs in exactly that
 # environment, and so do notify and session-message, which the runner starts on the caller's behalf, but that `notify
-# raise` has the pane's $TMUX: its button goes to the server the session is on. The runner itself keeps the pane's, and
-# takes from the caller's only what it reads by name, its PATH included.
+# raise` has the job's own session in $TMUX: its button goes to the server the session is on. The runner itself keeps
+# the pane's environment, and takes from the caller's only what it reads by name, its PATH included.
 load_caller_env() {
     caller_env=()
     [ -f "$dir/env" ] && mapfile -d '' -t caller_env < "$dir/env"
@@ -425,6 +447,8 @@ as_caller() { PERL_BADLANG=0 perl -e "$in_env" <(printf '%s\0' "${caller_env[@]}
 cmd_exec() {
     paths "$1"; shift
     awake=${JOB_AWAKE:-0} tty=${JOB_TTY:-0} call=${JOB_CALL:-0}
+    # Before anything can take the name: from then on the file is another run's.
+    own_session
     load_caller_env
     mapfile -d '' -t argv < "$dir/argv"
     rm -f "$dir/argv"
@@ -462,10 +486,10 @@ cmd_exec() {
     if [ "$tty" = 1 ]; then
         # In the foreground, in the runner's process group, so Ctrl-C in the
         # pane and `job stop` reach it and the runner alike.
-        tmux pipe-pane -t "$TMUX_PANE" "cat >> $(printf %q "$log")"
+        own_tmux pipe-pane -t "$pane_id" "cat >> $(printf %q "$log")"
         "${wrap[@]}" env PERL_BADLANG=0 perl -e "$in_env" "$dir/env" "$@"
         rc=$?
-        tmux pipe-pane -t "$TMUX_PANE"
+        own_tmux pipe-pane -t "$pane_id"
     else
         # $! is unset after a process substitution on a command's own redirect
         # inside a function, hence the exec. tee is not a pipeline stage, which
@@ -517,7 +541,7 @@ cmd_exec() {
     # tmux closes a session with this option as soon as no client is on it,
     # which takes this runner with it, and a message still waiting to be sent:
     # nothing can follow.
-    tmux set-option -t "$TMUX_PANE" destroy-unattached on
+    own_tmux set-option -t "$session_id" destroy-unattached on
     exit "$rc"
 }
 
@@ -567,7 +591,7 @@ waits_on_max() {
     # The notification goes first and the mark last: a call returns on the mark, and by then max has been told.
     if command -v notify >/dev/null; then
         notifies=1
-        as_caller env TMUX="$TMUX" notify raise "job-$name" --tmux "$session" "job $name waits for you" "$(printf '%s' "$*" | redact)" 2>/dev/null
+        as_caller env TMUX="$socket,$server_pid,${session_id#?}" notify raise "job-$name" --tmux "$session" "job $name waits for you" "$(printf '%s' "$*" | redact)" 2>/dev/null
     fi
     sed -i '0,/^tty=0$/s//tty=1/' "$meta"
 }
@@ -937,7 +961,10 @@ cmd_rm() {
 }
 
 forget() {
-    tmux kill-session -t "=$session" 2>/dev/null
+    if ! { own_session && own_tmux kill-session -t "$session_id" 2>/dev/null; } &&
+        [ "$(job_state "$status" "$(metaval pid "$meta")")" = running ]; then
+        die "$name is running, and no tmux session is known to be its own; \`job stop $name\` ends it"
+    fi
     rm -rf "$dir"
 }
 

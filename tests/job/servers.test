@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# tier: full-path (tmux)
+# A job changes and closes the tmux session its own run created and no other, wherever its environment points.
+#
+# Two throwaway servers, A and B. Beside every job, the server it is not on gets a session of the same name, whose
+# session and pane have the same ids as the job's: whatever reaches the wrong server by any of those shows there.
+
+set -uo pipefail
+
+job="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../bin" && pwd)/job"
+. "$(dirname "${BASH_SOURCE[0]}")/../check.sh"
+needs tmux perl
+scratch=$(mktemp -d)
+unset TMUX TMUX_PANE JOB_TMUX_SOCKET CLAUDE_CODE_SESSION_ID CLAUDE_PID CLAUDE_CONFIG_DIR ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_SOURCE_METADATA
+SHELL=$(type -P bash)
+# Panes without the user's startup files, a notify that reaches no desktop, and no session-message, which would install
+# itself anew for the moved home.
+export SHELL HOME=$scratch/home
+mkdir -p "$HOME" "$scratch/bin"
+printf '#!/bin/sh\n' > "$scratch/bin/notify"
+printf '#!/bin/sh\nexit 1\n' > "$scratch/bin/session-message"
+chmod +x "$scratch/bin/"*
+export PATH=$scratch/bin:$PATH
+socket_in() { echo "$1/tmux-$(id -u)/default"; }
+pids=()
+cleanup() {
+    local pid jobs name
+    # First and at once: with its TMUX_TMPDIR removed, a tmux still to start would take the user's own server.
+    for pid in "${pids[@]}"; do kill -KILL -- "-$pid" 2>/dev/null; done
+    for jobs in "$scratch"/*/jobs; do
+        for name in $(JOB_STATE_DIR=$jobs "$job" probe | awk '$2 == "running" { print $1 }'); do
+            JOB_STATE_DIR=$jobs "$job" stop "$name" >/dev/null
+        done
+    done
+    cat "$scratch"/*/*.pid 2>/dev/null | xargs -r kill 2>/dev/null
+    rm -rf "$scratch"
+}
+trap cleanup EXIT
+
+# on <A|B> <tmux arguments>...: a tmux command to that server of the pair in $pair.
+on() { local server=$1; shift; env -u TMUX -u TMUX_PANE tmux -S "$(socket_in "$pair/$server")" "$@"; }
+
+# servers <pair> <A|B|none>: starts the pair, both with JOB_TMUX_SOCKET in their panes' environment naming that server.
+servers() {
+    pair=$scratch/$1 n=0
+    export JOB_STATE_DIR=$pair/jobs
+    local server
+    for server in A B; do
+        mkdir -p "$pair/$server"
+        ( export TMUX_TMPDIR=$pair/$server
+          [ "$2" = none ] || export JOB_TMUX_SOCKET="$(socket_in "$pair/$2")"
+          tmux -f /dev/null new-session -d -s keeps-server )
+        on "$server" display-message -p '#{pid}' > "$pair/$server.pid"
+    done
+}
+
+# from <TMUX> <TMUX_TMPDIR> <JOB_TMUX_SOCKET> <command>...: runs it with each naming A or B, or unset where `none`.
+from() {
+    local set=(TMUX_TMPDIR="$pair/$2") tmux=$1 socket=$3
+    shift 3
+    [ "$tmux" = none ] || set+=(TMUX="$(socket_in "$pair/$tmux"),$(cat "$pair/$tmux.pid"),0" TMUX_PANE=%0)
+    [ "$socket" = none ] || set+=(JOB_TMUX_SOCKET="$(socket_in "$pair/$socket")")
+    env "${set[@]}" "$@"
+}
+other() { case $1 in A) echo B ;; B) echo A ;; none) echo none ;; esac; }
+
+# Every session on both servers: its name and ids, its pane's process, whether the pane is piped, and its options.
+sessions() {
+    local server id
+    for server in A B; do
+        on "$server" list-panes -a -F "$server #{session_name} #{session_id} #{pane_id} #{pane_pid} pipe=#{pane_pipe}"
+        for id in $(on "$server" list-sessions -F '#{session_id}'); do
+            on "$server" show-options -t "$id" | sed "s/^/$server $id /"
+        done
+    done
+}
+# bystander <A|B> <job>: a session of that job's name there, its pane piped, so that a pipe opened or closed on it shows.
+bystander() { on "$1" new-session -d -s "job-$2" 'exec sleep 600' \; pipe-pane 'cat > /dev/null'; }
+process_ends() { "$job" wait --status "$pair/none" --log /dev/null --pid "$1" --deadline 20 >/dev/null; [ $? = 4 ]; } # <pid>
+runner_ends() { process_ends "$(sed -n 's/^pid=//p' "$JOB_STATE_DIR/$1/meta")" || fail "the runner of $1 ended within 20 s"; } # <job>
+unchanged() { diff <(echo "$1") <(sessions) && echo unchanged; } # <sessions before>
+
+every_mix() { # <JOB_TMUX_SOCKET in the servers' own environment>
+    local tmux tmpdir socket on_server before mix
+    servers "panes-$1" "$1"
+    for tmux in none A B; do for tmpdir in A B; do for socket in none A B; do
+        on_server=$tmpdir
+        [ "$tmux" = none ] || on_server=$tmux
+        [ "$socket" = none ] || on_server=$socket
+        mix="TMUX=$tmux TMUX_TMPDIR=$tmpdir JOB_TMUX_SOCKET=$socket, the panes' $1"
+
+        n=$((n + 1))
+        bystander "$(other "$on_server")" "ends-$n"
+        before=$(sessions)
+        from "$tmux" "$tmpdir" "$socket" "$job" run "ends-$n" --tty -- true >/dev/null
+        runner_ends "ends-$n"
+        check "a job that ends closes its session alone: $mix" unchanged "$(unchanged "$before")"
+
+        # Removed from where every variable names the other server.
+        bystander "$(other "$on_server")" "removed-$n"
+        before=$(sessions)
+        from "$tmux" "$tmpdir" "$socket" "$job" call "removed-$n" --within 0 -- sleep 600 >/dev/null
+        check "a job starts on the server its caller names: $mix" "removed-$n" \
+            "$(on "$on_server" list-sessions -F '#S' | sed -n "s/^job-\(removed-$n\)$/\1/p")"
+        from "$(other "$tmux")" "$(other "$tmpdir")" "$(other "$socket")" "$job" rm "removed-$n" >/dev/null
+        check "rm from the other server's side closes the job's session alone: $mix" unchanged "$(unchanged "$before")"
+    done; done; done
+}
+
+# A server that took the socket of the one the job was started on, with ids counted from the start again.
+taken_socket() {
+    servers taken none
+    local before
+    mkfifo "$pair/go"
+    from none A none "$job" call orphan --within 0 -- bash -c 'trap "" HUP; read -r _ < "$0"' "$pair/go" >/dev/null
+    from none A none "$job" call stopped --within 0 -- bash -c 'trap "" HUP; exec sleep 600' >/dev/null
+    kill "$(cat "$pair/A.pid")"
+    process_ends "$(cat "$pair/A.pid")"
+    TMUX_TMPDIR=$pair/A tmux -f /dev/null new-session -d -s keeps-server
+    on A display-message -p '#{pid}' > "$pair/A.pid"
+    bystander A orphan
+    bystander A stopped
+    before=$(sessions)
+    from none A none "$job" rm orphan 2>/dev/null
+    check "rm refuses a running job whose session's server is gone" 64 $?
+    from none A none "$job" stop stopped >/dev/null
+    check "stop ends one" 0 $?
+    from none A none "$job" rm stopped >/dev/null
+    check "and then rm removes it" 0 $?
+    echo > "$pair/go"
+    runner_ends orphan
+    check "a job whose server is gone leaves the server that took its socket alone" unchanged "$(unchanged "$before")"
+}
+
+same_server() {
+    servers same none
+    local before
+    bystander A taken
+    before=$(sessions)
+    from none A none "$job" run taken -- true 2>/dev/null
+    check "a run whose session name is taken is refused" 64 $?
+    from none A none "$job" rm taken >/dev/null
+    check "and removing it leaves the session that has the name" unchanged "$(unchanged "$before")"
+
+    # Someone can move a job's pane into a session of theirs.
+    mkfifo "$pair/go"
+    from none A none "$job" call moved --within 0 -- bash -c 'read -r _ < "$0"' "$pair/go" >/dev/null
+    on A move-pane -d -s =job-moved: -t =keeps-server:
+    before=$(sessions)
+    echo > "$pair/go"
+    runner_ends moved
+    check "a job whose pane was moved leaves the session it is in now alone" unchanged "$(unchanged "$before")"
+}
+
+# The session of an ended job stays while someone is attached to it, until a new run takes the name.
+replaced() {
+    servers replaced none
+    on A set-hook -g client-attached 'wait-for -S attached'
+    mkfifo "$pair/go"
+    from none A none "$job" call again --within 0 -- bash -c 'read -r _ < "$0"' "$pair/go" >/dev/null
+    on A new-session -d -s viewer "env -u TMUX tmux attach -t =job-again"
+    timeout 10 env -u TMUX tmux -S "$(socket_in "$pair/A")" wait-for attached || fail "a client attached within 10 s"
+    echo > "$pair/go"
+    runner_ends again
+    check "the session of an ended job stays while a client is on it" job-again "$(on A list-sessions -F '#S' | grep again)"
+    from none B none "$job" call again --within 0 -- sleep 600 >/dev/null
+    check "a run from the other server that takes the name closes it, and starts there" "A keeps-server,B job-again,B keeps-server" \
+        "$( (on A list-sessions -F 'A #S'; on B list-sessions -F 'B #S') | grep -v viewer | paste -sd,)"
+}
+
+# A shell that never runs the line typed into it.
+failed_start() {
+    servers failed none
+    local before
+    printf '#!/bin/sh\nexec sleep 600\n' > "$pair/deaf"
+    chmod +x "$pair/deaf"
+    on A set-option -g default-shell "$pair/deaf"
+    bystander B deaf
+    before=$(sessions)
+    from none A none "$job" run deaf -- true 2>/dev/null
+    check "a run whose pane never runs the job fails" 64 $?
+    check "and closes the session it opened alone" unchanged "$(unchanged "$before")"
+    check "and leaves nothing of the job" "" "$(ls "$JOB_STATE_DIR")"
+}
+
+# The groups share nothing, each on servers of its own.
+groups=("every_mix none" "every_mix A" "every_mix B" taken_socket same_server replaced failed_start)
+set -m  # each in a process group of its own, for cleanup to kill whole
+for i in "${!groups[@]}"; do
+    ( trap - EXIT; ${groups[i]}; exit 0 ) > "$scratch/said-$i" 2>&1 &
+    pids[i]=$!
+done
+set +m
+for i in "${!groups[@]}"; do
+    wait "${pids[i]}" || fail "${groups[i]} ran to its end"
+    cat "$scratch/said-$i"
+    failures=$((failures + $(grep -c '^FAIL' "$scratch/said-$i")))
+done
+pids=()
+finish
