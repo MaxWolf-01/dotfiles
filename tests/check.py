@@ -4,6 +4,7 @@ Examples are checked with check() and settles(), properties registered with prop
 and finish() ends the file. What the runner makes of the exit code and the skip lines: the Makefile's header.
 """
 
+import importlib
 import importlib.util
 import os
 import shutil
@@ -16,6 +17,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from types import ModuleType
 from typing import NoReturn
 
 SKIPPED = 77
@@ -91,6 +93,20 @@ def agents_bin(name: str) -> Path:
     """A script of the agents checkout, in its mx/bin/ or its own bin/. Skips the file where there is none."""
     places = (mx_adapters().parent / "bin" / name, mx_adapters().parents[1] / "bin" / name)
     return next((p for p in places if p.is_file()), None) or skip(f"no {name} in the agents checkout")
+
+
+def hub_fakes() -> ModuleType:
+    """The agents repo's tests/container-hub/fakes.py: a hub on a HOME of its own, and what sessions leave on disk. It
+    imports the `check` of its own repo."""
+    tests = mx_adapters().parents[1] / "tests"
+    if not (tests / "container-hub/fakes.py").is_file():
+        skip("no tests/container-hub/fakes.py in the agents checkout")
+    own, path = sys.modules.pop("check"), sys.path[:]
+    sys.path[:0] = [str(tests), str(tests / "container-hub")]
+    try:
+        return importlib.import_module("fakes")
+    finally:
+        sys.modules["check"], sys.path[:] = own, path
 
 
 def skipped(what: str, why: str) -> None:

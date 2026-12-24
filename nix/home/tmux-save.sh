@@ -34,7 +34,7 @@
 #   it, which the shell passes over, marks the command as a resume to
 #   tmux-restore.sh and tmux-resume-restored.sh.
 #   It resumes nothing once the session's transcript has a release beside it
-#   (bin/container-hub --help): the session is another host's by then, and a
+#   (container-hub --help): the session is another host's by then, and a
 #   save taken before the release would otherwise resume it here at boot.
 set -u
 

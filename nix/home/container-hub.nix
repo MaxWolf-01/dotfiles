@@ -1,7 +1,7 @@
 # container-hub: the one server every page an agent opens goes through, and the
 # hub tab that shows max's sessions. It listens on a unix socket only max can
 # open; `container-hub open` hands it each page there. What a unit is, how a page
-# finds its own, and where the hub listens: bin/container-hub --help. Up from
+# finds its own, and where the hub listens: container-hub --help. Up from
 # login, so the hub tab is the way back to every unit after a reboot.
 #
 # `tailscale serve` puts the hub on the tailnet at
@@ -18,10 +18,9 @@
 # The hub is a uv PEP 723 script, so uv resolves its deps at run. git reads the
 # sessions' commits; curl fetches trellis on first use, and asks a page on
 # another origin whether it allows framing; the tracker it reads comes from the
-# newest mx plugin a base harness installed, and is a uv script too. mx's
-# adapters, which it reads every session through, come from the agents
-# checkout: without mx/adapters/front_end.py there, the hub exits at its start. diffview, which renders a ticket's recorded
-# ranges, sits beside the hub in bin/.
+# newest mx plugin a base harness installed, and is a uv script too. The hub
+# itself, mx's adapters it reads every session through and diffview come from
+# the agents checkout. The agent hours its homepage draws are bin/agent-hours'.
 #
 # The hub types the user's answers into a session's tmux pane. It needs the
 # tmux package the sessions' server runs, since a client speaks only its own
@@ -43,7 +42,7 @@
 # failing and trying again every 30s, while the hub shows what it last read of
 # the peer.
 #
-# A peer that releases sessions to this host (bin/container-hub --help) has
+# A peer that releases sessions to this host (container-hub --help) has
 # them pulled at once by the hub, which starts the session-copies service
 # (./session-copies.nix) rather than running a pull of its own: one place
 # says how this host pulls, and a run under way is waited out, not doubled.
@@ -170,7 +169,7 @@ in
     }
   ];
 
-  # where the hub reads them (PROFILES in bin/container-hub)
+  # where the hub reads them (PROFILES in container-hub)
   config.xdg.configFile."container-hub/profiles.json".text = builtins.toJSON {
     default = cfg.defaultProfile;
     inherit (cfg) profiles;
@@ -180,7 +179,8 @@ in
     container-hub = {
       Unit.Description = "The container hub: every page an agent opens, in its orchestrator's unit";
       Service = {
-        ExecStart = lib.escapeShellArgs ([ "${dotfiles}/bin/container-hub" "--socket" socket "--host" cfg.host ]
+        ExecStart = lib.escapeShellArgs ([ "${config.home.homeDirectory}/repos/github/MaxWolf-01/agents/mx/bin/container-hub" "--socket" socket "--host" cfg.host
+          "--agent-hours" "${dotfiles}/bin/agent-hours --json" ]
           ++ lib.optionals cfg.loopback [ "--port" port ]
           ++ lib.optionals (cfg.url != null) [ "--url" cfg.url ]
           ++ lib.optionals (cfg.tailnet != null) [ "--tailnet" cfg.tailnet ]
