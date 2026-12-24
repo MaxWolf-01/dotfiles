@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # tier: fast
 # Drive `update-review run` over a repo with one input to bump, and check what it asks mx's model-runs for and what it
-# says where no model answers. nix, nvd and model-runs are stubs, and so is the page's renderer.
+# says where no model answers, and that a run which failed leaves the next one free. nix, nvd and model-runs are stubs,
+# and so is the page's renderer. FAIL_AT names the step a run fails at.
 
 set -uo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$repo/tests/check.sh"
-needs git jq
+needs git jq flock setsid
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -22,17 +23,29 @@ mkdir -p "$HOME" "$STUBS" "$DOTFILES/.claude/commands" "$DOTFILES/update-review"
 cat > "$STUBS/nix" <<'STUB'
 #!/usr/bin/env bash
 case "$1" in
-    flake) echo moved >> "$4/flake.lock" ;;
+    flake) [ "${FAIL_AT:-}" = update ] && { echo "error: no such input" >&2; exit 1; }; echo moved >> "$4/flake.lock" ;;
     eval) echo '["pc"]' ;;
-    build) [[ -n "${BREAKS:-}" && "$3" = *-new ]] && { echo "error: it broke" >&2; exit 1; }; echo "$3" ;;
+    build) [ "${FAIL_AT:-}" = killed ] && kill -9 0  # its whole process group, as systemd does at the unit's timeout
+        [[ -n "${BREAKS:-}" && "$3" = *-new ]] && { echo "error: it broke" >&2; exit 1; }; echo "$3" ;;
 esac
 STUB
 cat > "$STUBS/nvd" <<'STUB'
 #!/usr/bin/env bash
 echo "openssl 3.5.1 -> 3.5.2"
 STUB
+cat > "$STUBS/date" <<STUB
+#!/bin/sh
+[ -n "\${DAY:-}" ] && [ "\$*" = +%F ] && { echo "\$DAY"; exit; }
+exec "$(command -v date)" "\$@"
+STUB
+cat > "$STUBS/upload-pack" <<'STUB'
+#!/bin/sh
+[ "${FAIL_AT:-}" != fetch ] && exec git-upload-pack "$@"
+STUB
 cat > "$STUBS/model-runs" <<'STUB'
 #!/usr/bin/env bash
+[ -n "${MEANWHILE:-}" ] && env -u MEANWHILE "$MEANWHILE" run > "$STUBS/meanwhile" 2>&1
+[ "${FAIL_AT:-}" = review ] && exit 1
 printf '%s\n' "$@" > "$STUBS/argv"
 cat > "$STUBS/prompt"
 for need in --json --schema --inherit; do  # without which the real one refuses the run or gives no verdict
@@ -46,6 +59,7 @@ STUB
 printf '#!/bin/sh\nexit 1\n' > "$STUBS/claude"
 cat > "$DOTFILES/update-review/render.py" <<'STUB'
 #!/usr/bin/env bash
+[ "${FAIL_AT:-}" = render ] && exit 1
 jq -r .headline "$1"
 STUB
 chmod +x "$STUBS"/* "$DOTFILES/update-review/render.py"
@@ -57,12 +71,13 @@ git -C "$DOTFILES" add -A
 git -C "$DOTFILES" commit -qm base
 git clone -q --bare "$DOTFILES" "$work/origin"
 git -C "$DOTFILES" remote add origin "$work/origin"
+git -C "$DOTFILES" config remote.origin.uploadpack "$STUBS/upload-pack"
+mkdir -p "$DOTFILES/.git/hooks"
+printf '#!/bin/sh\n[ "${FAIL_AT:-}" != worktree ]\n' > "$DOTFILES/.git/hooks/post-checkout"
+printf '#!/bin/sh\n[ "${FAIL_AT:-}" != commit ]\n' > "$DOTFILES/.git/hooks/pre-commit"
+chmod +x "$DOTFILES/.git/hooks"/*
 
-# A run that failed leaves its worktree, which the next one cannot replace.
-bump() {
-    git -C "$DOTFILES" worktree remove --force "$HOME/.cache/update-review/checkout" 2>/dev/null
-    "$repo/bin/update-review" run 2>&1
-}
+bump() { "$repo/bin/update-review" run 2>&1; }
 asked() { grep -A1 -x -- "$1" "$STUBS/argv" | tail -n +2; }  # the value an option was given
 last_run() { tail -1 "$RUN_LOG_DIR/update-review.jsonl" | jq -r "$1"; }
 
@@ -99,4 +114,22 @@ check "and ends with where the bump is" "The bump is in this directory, $review.
 said=$(SAYS="$verdict" BREAKS=1 bump)
 check "a build that failed is named to the model" 1 "$(tail -1 "$STUBS/prompt" | grep -cE 'Builds that failed: pc( |\.)')"
 check "and holds the bump, whatever the verdict" held "$(level)"
+check "the logs of the day's earlier runs are kept" "model-runs: claude is not on PATH, so no run was started" "$(cat "$review-1/review.log")"
+
+reports="$HOME/.local/share/update-review"
+left() { (cd "$reports" && find "$1" -type f -exec sha256sum {} + 2>/dev/null | sort); }
+for step in fetch worktree update commit killed review render; do
+    SAYS="$verdict" FAIL_AT=$step DAY=2026-12-05 setsid --wait "$repo/bin/update-review" run > /dev/null 2>&1
+    check "a run fails at: $step" 1 $(($? != 0))
+    flock "$HOME/.local/state/update-review/run.lock" true  # the killed run's processes are gone
+    before=$(left 2026-12-05)
+    said=$(SAYS="$verdict" DAY=2026-12-12 bump)
+    check "the next one ends well" "0 | 2026-12-12" "$? | $(jq -r .date "$HOME/.local/state/update-review/state.json")"
+    check "keeps what the failed one left to look at" "$before" "$(left 2026-12-05)"
+    check "and leaves no branch but its own" update/2026-12-12 "$(git -C "$DOTFILES" branch --list 'update/*' --format='%(refname:short)')"
+done
+
+said=$(SAYS="$verdict" MEANWHILE="$repo/bin/update-review" bump)
+check "a run started during another one is refused, and the first ends well" \
+    "0 | update-review: another run is still going" "$? | $(cat "$STUBS/meanwhile")"
 finish
