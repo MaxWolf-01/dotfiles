@@ -84,10 +84,11 @@ class Clock:
 def load(clock: Clock, state: Path):
     """bin/container-hub as a module of its own, on its clock, keeping its units under `state`. Its reads wait on the
     child processes they ask (BEHIND.waits), since a check reads right after the write it checks; latency.test's do
-    not."""
+    not. It counts no agent hours, which a clock moved on would ask for at every hour."""
     module = bin_module("container-hub", f"container_hub_{next(LOADS)}")
     module.time, module.STATE = clock, state
     module.BEHIND.waits = True
+    module.read_agent_hours = lambda: None
     return module
 
 
