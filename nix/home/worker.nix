@@ -24,6 +24,7 @@ let
     antigravity-cli # agy, which works a ticket a Gemini model is spawned on
     ast-grep
     bubblewrap # what a test run is contained in
+    bun
     chromium
     curl
     fd
