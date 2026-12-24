@@ -34,6 +34,8 @@ class Home(NamedTuple):
 
 
 class Run(NamedTuple):
+    id: str
+    """Its line's own: calls sent together can be alike in all the rest."""
     start: float
     end: float
     site: str
@@ -116,7 +118,7 @@ def read_runs(homes: list[Home], theirs: Profile) -> list[Run]:
                 or not seconds or not d.get("at")):
             continue
         start = epoch(d["at"])
-        runs[d["id"]] = Run(start, start + seconds, d.get("site") or "", repo, d.get("ticket") or "", d.get("session") or "")
+        runs[d["id"]] = Run(d["id"], start, start + seconds, d.get("site") or "", repo, d.get("ticket") or "", d.get("session") or "")
     return list(runs.values())
 
 
