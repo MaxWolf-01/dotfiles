@@ -457,6 +457,7 @@ in
     antigravity-cli # agy
     ast-grep
     bubblewrap # what a test run is contained in
+    bun
     cargo
     csvlens
     curl
