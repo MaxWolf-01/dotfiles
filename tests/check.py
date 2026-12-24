@@ -87,6 +87,12 @@ def mx_adapters() -> Path:
     return next((p for p in places if (p / "front_end.py").is_file()), None) or skip("no agents checkout with mx/adapters/front_end.py")
 
 
+def agents_bin(name: str) -> Path:
+    """A script of the agents checkout, in its mx/bin/ or its own bin/. Skips the file where there is none."""
+    places = (mx_adapters().parent / "bin" / name, mx_adapters().parents[1] / "bin" / name)
+    return next((p for p in places if p.is_file()), None) or skip(f"no {name} in the agents checkout")
+
+
 def skipped(what: str, why: str) -> None:
     """One case this host cannot check, while the rest of the file runs."""
     print(f"skip {what}: {why}", file=OUT)

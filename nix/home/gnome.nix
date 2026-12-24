@@ -182,10 +182,10 @@
       binding = "<Primary><Super>n";
     };
 
-    # Custom: what a waiting notification's button does (bin/notify)
+    # Custom: what a waiting notification's button does (notify, one of mx's commands). By its path: GNOME's own PATH has no mx on it.
     "org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom2" = {
       name = "Go to what waits on me";
-      command = "notify go";
+      command = "${config.home.homeDirectory}/repos/github/MaxWolf-01/agents/mx/bin/notify go";
       binding = "<Super>g";
     };
 
