@@ -69,6 +69,8 @@ class Session(NamedTuple):
     turns: dict[Span, list[Piece]]
     cwd: str
     path: Path
+    last: float
+    """When its last entry was written, a turn under way included."""
 
 
 class Reading(NamedTuple):
@@ -109,9 +111,19 @@ def read(homes: list[Home], runs: list[Run], theirs: Profile, since: float) -> S
     with ProcessPoolExecutor(min(6, os.cpu_count() or 1)) as pool:
         readings = list(pool.map(read_transcript, *zip(*jobs, strict=True), chunksize=8)) if jobs else []
     seen = {(session, span): pieces for (_, session, _, _), reading in zip(asked, readings, strict=True) for span, pieces in reading.runs.items()}
-    return Spent([r.session for r in readings if r.session and not theirs.has_directory(r.session.cwd)],
+    sessions: dict[str, Session] = {}
+    for session in (r.session for r in readings if r.session and not theirs.has_directory(r.session.cwd)):
+        sessions[session.id] = joined(sessions[session.id], session) if session.id in sessions else session
+    return Spent(list(sessions.values()),
                  {run: seen.get((run.session, run.span)) or [(run.start, run.end, "unseen")] for run in runs},
                  {session: path for session, (_, path) in longest.items()})
+
+
+def joined(one: Session, other: Session) -> Session:
+    """A session that moved to another machine left a copy behind. A turn in both is `one`'s, which this host's own
+    transcripts come first as: only theirs know when it slept."""
+    fuller = max(one, other, key=lambda s: len(s.turns))
+    return fuller._replace(typed=one.typed + other.typed, turns=other.turns | one.turns, last=max(one.last, other.last))
 
 
 def read_transcript(path: Path, session: str, may_be_his: bool, runs: list[Span], naps: list[Span]) -> Reading:
@@ -127,7 +139,7 @@ def read_transcript(path: Path, session: str, may_be_his: bool, runs: list[Span]
     model, calls = at_work(entries)
     pieces = {span: cut(span, model, calls, naps) for span in {*turns, *runs}}
     typed = [] if cwd.startswith(TEMPORARY) else [epoch(e["timestamp"]) for e in entries if by_hand(e, marked)]
-    return Reading(Session(session, typed, {t: pieces[t] for t in turns}, cwd, path) if his else None, {r: pieces[r] for r in runs})
+    return Reading(Session(session, typed, {t: pieces[t] for t in turns}, cwd, path, epoch(entries[-1]["timestamp"]) if entries else 0.0) if his else None, {r: pieces[r] for r in runs})
 
 
 def said_in(path: Path) -> list[dict]:

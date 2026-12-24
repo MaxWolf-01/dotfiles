@@ -89,14 +89,10 @@ class Sorted(NamedTuple):
 
 
 def sample(spent: Spent, since: float, untouched: float, rng: random.Random) -> list[Sampled]:
-    """Runs of workers and sessions that worked since then, drawn with equal chances, the sessions among those that did
+    """Runs of workers and sessions that worked since then, drawn with equal chances, the sessions among those that wrote
     nothing after `untouched`."""
-    longest = {}
-    for s in spent.sessions:  # one that moved to another machine left a copy behind
-        if len(s.turns) > len(longest[s.id].turns if s.id in longest else ()):
-            longest[s.id] = s
     sessions = [Sampled("session", s.path, sorted(piece for pieces in s.turns.values() for piece in pieces))
-                for s in longest.values() if max(end for _, end in s.turns) < untouched]
+                for s in spent.sessions if s.last < untouched]
     workers = [Sampled("worker", spent.where[r.session], pieces) for r, pieces in spent.runs.items() if r.site == "worker" and r.session in spent.where]
     worked = lambda of: [x for x in (x._replace(pieces=[p for p in x.pieces if p[1] > since and p[2] not in STILL]) for x in of)
                          if sum(b - a for a, b, _ in x.pieces) >= SHORTEST]
@@ -132,6 +128,7 @@ def steps(entries: list[dict], pieces: list[Piece]) -> list[Step]:
                     last = at
             if not results and (said := one_line(flat(content), 500)):
                 add(f"TOLD {said}", at)
+                last = at
         else:
             for b in blocks:
                 if b.get("type") == "text" and b["text"].strip():
@@ -139,10 +136,9 @@ def steps(entries: list[dict], pieces: list[Piece]) -> list[Step]:
                 elif b.get("type") == "tool_use":
                     add(called(b["name"], b.get("input") or {}), at)
                     opened[b["id"]] = len(lines) - 1
-                else:
+                else:  # the model's thinking: its time is the next step's
                     continue
                 last = at
-        last = at
     worked = clock(pieces)
     return [Step(sum(max(0.0, worked(b) - worked(a)) for a, b in spans), line) for spans, line in zip(took, lines, strict=True)]
 

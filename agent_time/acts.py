@@ -1,8 +1,8 @@
 """What a tool call does, told from its name and its command line.
 
 A command line counts as the heaviest act among its parts: one that reads two files and runs the suite spent its time on
-the suite. A job counts as the command it was started with, and a script as what is in it, where the transcript wrote
-either; else its name tells.
+the suite. A job counts as the command it was started with and a script as what is in it, where the transcript wrote
+either.
 """
 
 import re
@@ -46,10 +46,6 @@ COMMANDS = [(act, re.compile(rule)) for act, rule in (
 )]
 TESTS_WITHIN = re.compile(r"\b(make\s+(-\S+\s+)*\S*(test|check|cov)|pytest|vitest)|\.test\b|/test_\w+\.py|leaktest|mutat")
 """A test somewhere in a script, or in the arguments of a program nothing above knows."""
-
-# What a job is, where the transcript did not start it, by the words agents name jobs with.
-JOB_NAMES = [("test", re.compile(r"test|suite|full|check|cov|fast|mut|lint")), ("review", re.compile(r"review|\brev")),
-             ("agents", re.compile(r"dispatch|spawn|worker|agent"))]
 
 # What stands before the command it runs: a function's opening, an assignment, a keyword, `timeout 60`, `nix develop -c`,
 # `uv run --with x`, `ssh host`, a variable that takes the command's output.
@@ -126,11 +122,9 @@ def act_of_simple(part: str, known: Known, depth: int) -> str:
 
 def act_of_job(name: str, known: Known, depth: int) -> str:
     if name not in known.jobs or depth >= DEEPEST:
-        return next((act for act, said in JOB_NAMES if said.search(name)), "sleep")
+        return "sleep"
     act = heaviest(known.jobs[name], known, depth + 1)
-    if act in ("read", "write"):  # nobody waits on those: the job ran a program they stood beside
-        return "run"
-    return "test" if act == "run" and re.search(r"test|suite|mut", name) else act
+    return "run" if act in ("read", "write") else act  # nobody waits on those: the job ran a program they stood beside
 
 
 def job_named(words: str) -> str:
