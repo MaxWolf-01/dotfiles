@@ -3,6 +3,7 @@
 let
   home = config.home.homeDirectory;
   dotfiles = "${home}/.dotfiles";
+  agents = "${home}/repos/github/MaxWolf-01/agents";
   secrets = "${dotfiles}/secrets";
 
   backupPath = lib.makeBinPath (with pkgs; [
@@ -50,7 +51,7 @@ let
   retroPath = "${home}/.nix-profile/bin:${home}/.claude/local:${home}/.local/bin:/usr/local/bin:/usr/bin:/bin";
 
   # The repos ./repo-retros lists, read when this module is built, so a change to the list reaches
-  # the timeout on the next switch; bin/workflow-retro reads the list itself at each run.
+  # the timeout on the next switch; workflow-retro reads the list itself at each run.
   repoRetros = builtins.filter (line: line != "")
     (map (line: lib.trim (builtins.head (lib.splitString "#" line)))
       (lib.splitString "\n" (builtins.readFile ./repo-retros)));
@@ -519,7 +520,7 @@ in
   # mx's retros, run from the agents repo's checkout and checked every night: the workflow retro,
   # of the agents repo and every Claude Code session, then the repo retro of each repo on
   # ./repo-retros, one after another, each only when `retro --help`'s --after-merges says it is due.
-  # bin/workflow-retro says what each records. Persistent: a laptop asleep at 02:00 checks on
+  # `workflow-retro --help`, in mx's services/, says what each records. Persistent: a laptop asleep at 02:00 checks on
   # waking. The repo retros wait for the workflow retro to end.
   # Both are oneshots, which have no start timeout by default, so a wedged run would leave the unit
   # activating and every later night a silent no-op. On TERM the retro gives its stage a minute to
@@ -537,7 +538,7 @@ in
       TimeoutStartSec = "12h"; # a real run takes an hour or two
       TimeoutStopSec = "3min";
       Environment = [ "PATH=${retroPath}" ownLogin ];
-      ExecStart = "${dotfiles}/bin/workflow-retro ${home}/repos/github/MaxWolf-01/agents";
+      ExecStart = "${agents}/mx/services/workflow-retro --run-log ${dotfiles}/bin/run-log ${agents}";
     };
   };
 
@@ -593,7 +594,7 @@ in
       TimeoutStartSec = "${toString (2 * builtins.length repoRetros)}h"; # up to two hours a repo
       TimeoutStopSec = "3min";
       Environment = [ "PATH=${retroPath}" ownLogin ];
-      ExecStart = "${dotfiles}/bin/workflow-retro --repos ${home}/repos/github/MaxWolf-01/agents";
+      ExecStart = "${agents}/mx/services/workflow-retro --run-log ${dotfiles}/bin/run-log --repos ${dotfiles}/nix/home/repo-retros ${agents}";
     };
   };
 

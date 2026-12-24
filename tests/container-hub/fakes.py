@@ -164,7 +164,7 @@ def kept_status(home: Path, session: str, account: Path | str, at: float, contex
 def job(home: Path, name: str, session: str | None, tty: bool = True, pid: int | None = None,
         started: str = "2026-11-01T09:00:00+00:00", command: str = "sudo apt-get install -y pcscd", ended: bool = False) -> Path:
     """A job as `job run` leaves it in the job state directory under `home`: the meta its runner writes on entry (`cmd_exec`
-    in bin/job, whose shape this copies), naming
+    in mx's bin/job, whose shape this copies), naming
     the session that started it (none where `session` is None) and whether it runs `--tty`, and the status line it
     writes on exit where the job has `ended`. Its runner is this test's own process unless `pid` names another."""
     d = home / ".local/state/jobs" / name
