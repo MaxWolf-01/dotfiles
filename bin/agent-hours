@@ -6,12 +6,16 @@
 """How many hours of agent work go with each hour of max's own, week by week, on every machine this host holds
 sessions of.
 
-Agent hours are the turns of the sessions he types into, and every model run in a run log (`model-runs --help`): workers,
-reviews, retros. Two agents at work for the same hour are two hours. A run counts once it has ended, and one that waits,
-a worker on its review, counts whole. Runs of a study (site `role-study`) are left out.
+Agent hours are the turns of the sessions a person started, on whatever base harness mx's adapters read
+(`mx-adapters --help`), and every model run in a run log (`model-runs --help`): workers, reviews, retros. Where a
+transcript marks no turn's end, a turn is from a prompt to the last thing done before the next. Two agents at work for
+the same hour are two hours. A run counts once it has ended, and one that waits, a worker on its review, counts whole.
+Runs of a study (site `role-study`) are left out.
 
-His hours are a guess from the messages he typed: 2.5 minutes to either side of each, and a gap under 5 minutes between
-two of those stretches closed. `ratio_low` and `ratio_high` have 5 minutes and 1 minute to either side instead.
+His hours are a guess from the messages he typed: 4 minutes to either side of each, and a gap under 5 minutes between
+two of those stretches closed. `ratio_low` and `ratio_high` have 5 minutes and 3 to either side instead. What another
+session, an agent or `job` put into a session is not his, nor is anything typed into one held in a temporary
+directory, where tests hold theirs.
 
 Whether the work was of use is read from the workers' tickets, in the agent repos of the projects he had sessions in:
 `landed_per_hour` is the workers' hours whose ticket is done, accepted and merged, per hour of his, and `waiting_hours` the
@@ -44,6 +48,7 @@ Examples:
     agent-hours --json | jq '.weeks[] | [.ratio, .landed_per_hour]'
 """
 
+import importlib
 import json
 import os
 import re
@@ -53,7 +58,9 @@ import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import cache
 from pathlib import Path
+from types import ModuleType
 from typing import Annotated, NamedTuple
 
 import tyro
@@ -62,10 +69,13 @@ HOME = Path.home()
 COPIES = HOME / ".local/share/session-copies"
 EMPLOYER = "helferline"
 """The profile that is his employer's, as profiles.json and machines.json name it."""
-MARGIN, LEAST, MOST = 150, 60, 300
+MARGIN, LEAST, MOST = 240, 180, 300
 """Seconds he is taken to be there before and after each message, and the two other guesses the ratio is given for."""
 CLOSED = 300
 STUDIES = {"role-study"}
+TEMPORARY = ("/tmp/", "/var/tmp/")
+BY_JOB = re.compile(r"Job \S+ (?:ended with exit|is still running)")
+"""How a message `job` types into the session that started it opens, which its transcript marks as a person's."""
 
 Span = tuple[float, float]
 
@@ -84,7 +94,8 @@ class Home(NamedTuple):
     """One user's home on one machine, as it is there or as its copy holds it."""
 
     name: str
-    root: Path
+    accounts: tuple[Path, ...]
+    """The directories its base harnesses keep its sessions under."""
     log: Path
     account: str | None
     """The profile the whole user is, for a worker user."""
@@ -93,7 +104,7 @@ class Home(NamedTuple):
 class Session(NamedTuple):
     typed: list[float]
     turns: list[Span]
-    cwd: str | None
+    cwd: str
 
 
 class Run(NamedTuple):
@@ -113,9 +124,10 @@ def main(args: Args) -> None:
     since = min(starts[0], now - 7 * 86400)
 
     theirs = Profile(EMPLOYER)
-    homes = [Home(f"{os.uname().nodename}/{HOME.name}", HOME, run_log(), None), *copied()]
+    homes = [Home(f"{os.uname().nodename}/{HOME.name}", tuple(front_end().homes()), run_log(), None), *copied()]
     ours = [h for h in homes if h.account != theirs.name]
-    sessions = read_sessions([f for h in ours if h.account is None for f in transcripts(h, theirs)], since)
+    held = [f for h in ours if h.account is None for a, f in transcripts(h) if not theirs.has_transcript(a, f)]
+    sessions = [s for s in read_sessions(held, since) if not theirs.has_directory(s.cwd)]
     runs = read_runs(homes, theirs)
 
     typed = sorted({t for s in sessions for t in s.typed})
@@ -141,17 +153,21 @@ class Profile:
     def __init__(self, name: str):
         self.name = name
         said = read_json(HOME / ".config/container-hub/profiles.json", {}).get("profiles", {}).get(name, {})
-        self.account = Path(said.get("dir") or f"~/.claude-{name}").name
+        self.account = Path(said.get("dir", "")).name
         paths = [Path(p).expanduser() for p in said.get("paths", [])]
         self.repos = {d.name for p in paths if p.is_dir() for d in [p, *p.iterdir()] if (d / ".git").exists()}
 
-    def has_project(self, project: Path) -> bool:
-        """Whether a directory of an account's `projects/`, which Claude Code names by the path the session runs in, is
-        of its work."""
-        return project.parents[1].name == self.account or self.name in project.name.lower()
+    def has_transcript(self, account: Path, transcript: Path) -> bool:
+        """Whether a transcript is of its work by where it is: under its account, or in a directory a base harness named
+        by the path the session runs in."""
+        return (account.name == self.account or front_end().at(account).label(account) == self.name
+                or self.has_directory(transcript.parent.name))
+
+    def has_directory(self, path: str) -> bool:
+        return self.name in path.lower()
 
     def has_repo(self, repo: str) -> bool:
-        return repo in self.repos or self.name in repo.lower()
+        return repo in self.repos or self.has_directory(repo)
 
 
 def run_log() -> Path:
@@ -161,13 +177,26 @@ def run_log() -> Path:
 def copied() -> list[Home]:
     workers = {(m["name"], w["user"]): w.get("account")
                for m in read_json(HOME / ".config/machines.json", []) for w in m.get("workers", [])}
-    return [Home(f"{d.parent.name}/{d.name}", d, d / "logs/agent/runs.jsonl", workers.get((d.parent.name, d.name)))
+    return [Home(f"{d.parent.name}/{d.name}", tuple(front_end().homes_in(d)), d / "logs/agent/runs.jsonl",
+                 workers.get((d.parent.name, d.name)))
             for d in sorted(COPIES.glob("*/*")) if d.is_dir()]
 
 
-def transcripts(home: Home, theirs: Profile) -> list[Path]:
-    return [f for account in home.root.glob(".claude*") if not account.is_symlink()
-            for project in account.glob("projects/*") if not theirs.has_project(project) for f in project.glob("*.jsonl")]
+def transcripts(home: Home) -> list[tuple[Path, Path]]:
+    """Every transcript with the account it is under."""
+    return [(account, f) for account in home.accounts if not account.is_symlink()
+            for files in front_end().at(account).transcripts(account).values() for f in files]
+
+
+@cache
+def front_end() -> ModuleType:
+    """mx's interface to the base harnesses."""
+    found = subprocess.run([Path(__file__).resolve().parent / "mx-adapters"], stdout=subprocess.PIPE, text=True, check=False)
+    if found.returncode != 0:
+        sys.exit("agent-hours: sessions are read through mx's adapters, and none are here")
+    sys.dont_write_bytecode = True  # its cache would land in mx's directory
+    sys.path.insert(0, found.stdout.strip())
+    return importlib.import_module("front_end")
 
 
 # --- what is read
@@ -180,42 +209,64 @@ def read_sessions(files: list[Path], since: float) -> list[Session]:
 
 
 def read_session(path: Path) -> Session:
-    typed, turns, cwd = [], [], None
-    with path.open(errors="replace") as lines:
-        for line in lines:
-            if cwd is None and '"cwd":"' in line:
-                cwd = (parsed(line) or {}).get("cwd")
-            if '"turn_duration"' in line:
-                d = parsed(line)
-                if d and d.get("subtype") == "turn_duration" and not d.get("isSidechain"):
-                    end = epoch(d["timestamp"])
-                    turns.append((end - d["durationMs"] / 1000, end))
-            elif '"human"' in line or '"queued_command"' in line:
-                d = parsed(line)
-                if d and by_hand(d):
-                    typed.append(epoch(d["timestamp"]))
-    return Session(typed, turns, cwd)
+    adapter = front_end().of(path)
+    cwd, person = adapter.started_in(path)
+    if not person:  # a model run, which its line in the run log stands for
+        return Session([], [], cwd)
+    marked = adapter is front_end().default()  # the transcript marks who typed a prompt and when a turn ended
+    with path.open(errors="replace") as text:
+        lines = (d for d in map(parsed, (line for line in text if not marked or MARKS.search(line))) if d)
+        entries = [e for e in adapter.entries(lines, path) if e.get("timestamp") and not e.get("isSidechain")]
+    typed = [] if cwd.startswith(TEMPORARY) else [epoch(e["timestamp"]) for e in entries if by_hand(e, marked)]
+    return Session(typed, marked_turns(entries) if marked else turns_between(entries), cwd)
 
 
-def by_hand(line: dict) -> bool:
-    """Whether a transcript line is a message he typed: a prompt, or one typed while a turn ran, which Claude Code
-    writes as an attachment, with an origin only where another than he sent it."""
-    if line.get("isSidechain"):
+MARKS = re.compile(r'"(?:turn_duration|human|queued_command)"')
+
+
+def by_hand(entry: dict, marked: bool) -> bool:
+    """Whether an entry is a message he typed: a prompt, or one typed while a turn ran, which is written as an
+    attachment that holds its sender itself, and names none in an older transcript."""
+    queued = entry.get("attachment") or {}
+    if entry.get("type") == "user":
+        content = (entry.get("message") or {}).get("content")
+        sender = "" if marked else "human" if flat(content) else ""
+    elif queued.get("type") == "queued_command" and queued.get("commandMode", "prompt") == "prompt":
+        content, sender = queued.get("prompt"), "human"
+    else:
         return False
-    origin = (line.get("origin") or {}).get("kind")
-    if line.get("type") == "user":
-        return origin == "human"
-    said = line.get("attachment") or {}
-    return (line.get("type") == "attachment" and said.get("type") == "queued_command" and origin in (None, "human")
-            and said.get("commandMode", "prompt") == "prompt" and not str(said.get("prompt")).startswith("<task-notification"))
+    said = entry.get("origin") or queued.get("origin") or {}
+    return (said.get("kind", sender) == "human" and "peers" not in entry
+            and not flat(content).startswith("<task-notification") and not BY_JOB.match(flat(content)))
+
+
+def flat(content: object) -> str:
+    front_end()  # whose directory holds the module
+    return importlib.import_module("transcripts").flat(content)
+
+
+def marked_turns(entries: list[dict]) -> list[Span]:
+    ends = [(epoch(e["timestamp"]), e["durationMs"] / 1000) for e in entries if e.get("subtype") == "turn_duration"]
+    return [(end - long, end) for end, long in ends]
+
+
+def turns_between(entries: list[dict]) -> list[Span]:
+    turns: list[Span] = []
+    for e in entries:
+        at = epoch(e["timestamp"])
+        if e.get("type") == "user" and flat((e.get("message") or {}).get("content")):
+            turns.append((at, at))
+        elif turns:
+            turns[-1] = turns[-1][0], max(turns[-1][1], at)
+    return turns
 
 
 def read_runs(homes: list[Home], theirs: Profile) -> list[Run]:
     """Every logged run, once, though a dispatcher's log holds its workers' lines too."""
     lines = {h: [d for d in map(parsed, h.log.open(errors="replace")) if d and d.get("id")] for h in homes if h.log.is_file()}
     left_out = {d["id"] for h, ds in lines.items() if h.account == theirs.name for d in ds}
-    sessions = {f.stem for h in homes for project in h.root.glob(".claude*/projects/*")
-                if h.account == theirs.name or theirs.has_project(project) for f in project.glob("*.jsonl")}
+    sessions = {f.stem for h in homes for account, f in transcripts(h)
+                if h.account == theirs.name or theirs.has_transcript(account, f)}
     runs = {}
     for d in (d for ds in lines.values() for d in ds):
         repo, seconds = d.get("repo") or "", d.get("duration_s")
@@ -324,9 +375,9 @@ FIGURES = [
     Figure("worker_hours", "workers' hours", "workers' hours", "of the agent hours, the workers'"),
     Figure("ticket_hours", "ticket found", "workers' hours whose ticket is found", "what landed and waiting are told from"),
 ]
-NOTE = (f"Your hours are guessed from the messages you typed, {MARGIN / 60:g} minutes to either side of each; the band has them "
-        f"at {MOST / 60:g} minutes and at {LEAST / 60:g}. Landed and waiting count workers alone: no log says what a session's or a "
-        "review's hours came to.")
+NOTE = (f"Your hours are a guess: {MARGIN / 60:g} minutes before and after each message you typed. The band shows {LEAST / 60:g} and "
+        f"{MOST / 60:g} minutes instead. Messages from other agents, from jobs and from tests don't count as yours. Landed and waiting "
+        "count workers alone: no log says what a session's or a review's hours came to.")
 
 
 def figures(a: float, b: float, his: dict[int, list[Span]], work: list[Span], worked: dict[str, list[Span]]) -> dict:
