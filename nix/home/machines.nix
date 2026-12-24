@@ -1,18 +1,21 @@
 # The machines: every host max runs, and the dispatch worker users on each, in
 # the one list below. Home Manager writes it out as ~/.config/machines.json,
-# which the host tools in bin/ read; MACHINES_FILE points them at another copy.
+# which the host tools read (mx's `hosts --help` says what it reads of an
+# entry); MACHINES_FILE points them at another copy.
 # A machine the host tools learn of is an entry here. What a host needs beyond
 # that lives elsewhere: its ssh alias in ./common.nix, and for a NixOS host
 # its config in the flake, with a Home Manager config per worker user
 # (./hosts/<host>-<user>.nix) and the hand-written half of that user's record,
-# ./hosts/<host>-<user>/HOST.md, whose frontmatter this module writes.
+# ./hosts/<host>-<user>/HOST.md, whose frontmatter this module writes. @BODY@
+# there is the machine's tools and limits, ./hosts/<host>-worker-body.md, one
+# file shared by every worker user on it.
 #
 # The hosts that run max's sessions (`sessions`) each run a container hub, and
 # each one's hub relays every other trusted as much as it or less
 # (./container-hub.nix), since relaying one means holding max's ssh login to
 # it; a host is never handed a login to one it trusts more. The session copies
 # follow the same rule (./session-copies.nix). hub.mwolf.dev
-# (bin/container-hub-address) tries their hubs in the list's order and opens
+# (container-hub-address, in the agents repo's bin/) tries their hubs in the list's order and opens
 # the first that answers, so the host up the most comes first.
 { config, lib, ... }:
 let
@@ -115,9 +118,7 @@ let
     };
   };
 
-  # A worker user's HOST.md frontmatter, every field it sets. It goes into the
-  # written-out list as well, so a tool printing the record of a host it cannot
-  # reach prints the frontmatter the host's own copy holds.
+  # A worker user's HOST.md frontmatter, every field it sets.
   frontmatter = host: w:
     lib.concatLines ([ "---" "host: ${host}" "user: ${w.user}" "isolated: ${lib.boolToString w.isolated}" ]
       ++ lib.optional (w.placement != null) "placement: ${w.placement}"
@@ -128,9 +129,25 @@ let
 
   names = map (m: m.name) config.machines;
 
-  # Each worker user's entry, its frontmatter beside it.
-  written = map (m: m // { workers = map (w: w // { frontmatter = frontmatter m.name w; }) m.workers; })
-    config.machines;
+  record = host: w:
+    let body = ./hosts + "/${host}-worker-body.md"; in
+    frontmatter host w + builtins.replaceStrings
+      [ "@BODY@\n" ] [ (lib.optionalString (builtins.pathExists body) (builtins.readFile body)) ]
+      (builtins.readFile (./hosts + "/${host}-${w.user}/HOST.md"));
+
+  # The restic backups a timer file runs, by the name bin/restic-config-name gives each one's config.
+  backups = timers: lib.unique (map (lib.concatStringsSep "-") (builtins.filter builtins.isList
+    (builtins.split "backup/restic/([a-z0-9_-]+)/([a-z0-9_-]+)\\.conf" (builtins.readFile (../.. + "/${timers}")))));
+
+  # What no reader of the list has a path of this repo for, it holds: each worker user's record, for a host that
+  # cannot be reached, a step's secret as a file, and the backups themselves. The same on every host, so `~`.
+  written = map (m: removeAttrs m [ "timers" ] // {
+    unlock = map (st: st // { secret = if st.secret == null then null else "~/.dotfiles/secrets/creds/raw/${st.secret}"; }) m.unlock;
+    backups = lib.optionals (m.timers != null) (backups m.timers);
+    workers = map (w: w // {
+      record = builtins.replaceStrings [ "@TOOLCHAIN@" ] [ "(unknown: the tool list is spliced in on the host)" ] (record m.name w);
+    }) m.workers;
+  }) config.machines;
 in
 {
   options.machines = mkOption {
@@ -187,9 +204,9 @@ in
     type = types.attrsOf types.str;
     readOnly = true;
     default = lib.listToAttrs (lib.concatMap
-      (m: map (w: { name = "${w.user}@${m.name}"; value = w.frontmatter; }) m.workers)
-      written);
-    description = "Each worker user's HOST.md frontmatter, by user@host.";
+      (m: map (w: { name = "${w.user}@${m.name}"; value = record m.name w; }) m.workers)
+      config.machines);
+    description = "Each worker user's HOST.md, by user@host, its tool list still @TOOLCHAIN@.";
   };
 
   config = {

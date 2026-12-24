@@ -130,22 +130,14 @@ in
 
   imports = [ ./machines.nix ];
 
-  # What dispatch reads before planning a wave, and what `hosts` (bin/)
-  # shows for this user. Its frontmatter is the user's entry in ./machines.nix;
-  # the rest is hand-written: the user's own lead paragraph, in
-  # ./hosts/<host>-<user>/HOST.md, kept in the checkout so that a host which is
-  # down still describes itself to the orchestrator. @BODY@ there is the
-  # machine's tools and limits, ./hosts/<host>-worker-body.md, one file shared
-  # by every worker user on it; @TOOLCHAIN@ inside that is the package list
-  # above.
+  # What dispatch reads before planning a wave, and what mx's `hosts` shows for
+  # this user, as ./machines.nix composes it; @TOOLCHAIN@ in it is the package
+  # list above.
   home.file."HOST.md".text =
     let
       tools = lib.concatStringsSep " " (
         map (c: "`${c}`") (lib.sort lib.lessThan (map (p: p.meta.mainProgram) toolchain))
       );
-      record = builtins.readFile (./hosts + "/${host}-${name}/HOST.md");
-      body = builtins.readFile (./hosts + "/${host}-worker-body.md");
     in
-    config.machineRecords."${name}@${host}"
-    + builtins.replaceStrings [ "@TOOLCHAIN@" ] [ tools ] (builtins.replaceStrings [ "@BODY@\n" ] [ body ] record);
+    builtins.replaceStrings [ "@TOOLCHAIN@" ] [ tools ] config.machineRecords."${name}@${host}";
 }

@@ -1242,7 +1242,7 @@ in
   # The offset makes pc alert first and this host stay quiet, so a healthy setup
   # notifies once. /usr/bin for journalctl: this host's own, not a nix build, so
   # it reads a journal written by the same systemd that wrote it. uv runs
-  # bin/hosts, which says which host runs each backup.
+  # mx's `hosts`, which says which host runs each backup.
 
   systemd.user.services.overdue-check = {
     Unit = {
