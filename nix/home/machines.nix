@@ -130,17 +130,18 @@ let
   names = map (m: m.name) config.machines;
 
   record = host: w:
-    let body = ./hosts + "/${host}-worker-body.md"; in
-    frontmatter host w + builtins.replaceStrings
-      [ "@BODY@\n" ] [ (lib.optionalString (builtins.pathExists body) (builtins.readFile body)) ]
-      (builtins.readFile (./hosts + "/${host}-${w.user}/HOST.md"));
+    let own = builtins.readFile (./hosts + "/${host}-${w.user}/HOST.md"); in
+    frontmatter host w + (if lib.hasInfix "@BODY@\n" own
+      then builtins.replaceStrings [ "@BODY@\n" ] [ (builtins.readFile (./hosts + "/${host}-worker-body.md")) ] own
+      else own);
 
   # The restic backups a timer file runs, by the name bin/restic-config-name gives each one's config.
   backups = timers: lib.unique (map (lib.concatStringsSep "-") (builtins.filter builtins.isList
     (builtins.split "backup/restic/([a-z0-9_-]+)/([a-z0-9_-]+)\\.conf" (builtins.readFile (../.. + "/${timers}")))));
 
-  # What no reader of the list has a path of this repo for, it holds: each worker user's record, for a host that
-  # cannot be reached, a step's secret as a file, and the backups themselves. The same on every host, so `~`.
+  # The list's readers know no path of this repo, so it carries what they would look up here: each worker user's
+  # record, printed when its host is down, the file each unlock secret is in, and the backups each machine runs.
+  # A secret's path starts with `~`, since every host writes out the same list.
   written = map (m: removeAttrs m [ "timers" ] // {
     unlock = map (st: st // { secret = if st.secret == null then null else "~/.dotfiles/secrets/creds/raw/${st.secret}"; }) m.unlock;
     backups = lib.optionals (m.timers != null) (backups m.timers);

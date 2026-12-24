@@ -89,12 +89,6 @@ def mx_adapters() -> Path:
     return next((p for p in places if (p / "front_end.py").is_file()), None) or skip("no agents checkout with mx/adapters/front_end.py")
 
 
-def agents_bin(name: str) -> Path:
-    """A script of the agents checkout, in its mx/bin/ or its own bin/. Skips the file where there is none."""
-    places = (mx_adapters().parent / "bin" / name, mx_adapters().parents[1] / "bin" / name)
-    return next((p for p in places if p.is_file()), None) or skip(f"no {name} in the agents checkout")
-
-
 def hub_fakes() -> ModuleType:
     """The agents repo's tests/container-hub/fakes.py: a hub on a HOME of its own, and what sessions leave on disk. It
     imports the `check` of its own repo."""
