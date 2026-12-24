@@ -51,15 +51,14 @@ WORKERS, SESSIONS = 16, 14
 LONGEST = 400
 """Steps read of one run, a random stretch of a longer one."""
 IN_ALL = 5000
-"""Steps read of all of them. 2,281 cost about $0.37 in December 2026 (the agents repo's
-agent/research/35-which-model-sorts-the-hours)."""
+"""Steps read of all of them. 1,372 cost $0.36 in December 2026."""
 PART = 150
 """Steps a call sorts: a call answers within a minute or hangs for several."""
 TRIES, WAIT = 4, 60
 LIMIT = 2.0
 """Dollars a sorting costs at most."""
 DEAREST = 0.15
-"""Dollars held back for each call under way, some six times what a full one costs; the dearest one so far, where that cost more."""
+"""Dollars held back for each call under way, some four times what a full one costs; the dearest one so far, where that cost more."""
 UNTOLD = 0.05
 """Dollars a call that ended with no result is taken to have cost, about what a full one does."""
 AT_ONCE = 6
