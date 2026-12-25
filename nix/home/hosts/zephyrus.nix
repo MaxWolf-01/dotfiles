@@ -53,6 +53,9 @@ in
     host = "zephylux";
     loopback = true;
     tailnet = "https://zephylux.tail710178.ts.net:8377";
+    # the hypervisor's, which runs here (hypervisor/extension/src/queue.ts in the agents repo)
+    judgments = "${config.home.homeDirectory}/.local/share/hypervisor/judgments.json";
+    lifelog = true; # lifelog's sources are here; pc's hub relays the life items from this one
   };
 
   # The working backups here are the only ones that keep the worker users'
