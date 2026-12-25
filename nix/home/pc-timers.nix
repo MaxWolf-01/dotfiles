@@ -3,6 +3,7 @@
 let
   home = config.home.homeDirectory;
   dotfiles = "${home}/.dotfiles";
+  agents = "${home}/repos/github/MaxWolf-01/agents";
   secrets = "${dotfiles}/secrets";
 
   backupPath = lib.makeBinPath (with pkgs; [
@@ -26,7 +27,7 @@ let
 
   # systemd for journalctl: the watchdog asks it when units without a run log
   # last finished cleanly, here and (over ssh) on the laptop; uv runs
-  # bin/hosts, which says which host runs each backup.
+  # mx's `hosts`, which says which host runs each backup.
   watchdogPath = "${backupPath}:${lib.makeBinPath [ pkgs.systemd pkgs.uv ]}";
 
   # The quota spender: uv runs it, bash and sops read each drained account's
@@ -458,7 +459,7 @@ in
         "PATH=${config.home.profileDirectory}/bin:${home}/.local/bin:${lib.makeBinPath (with pkgs; [ bash coreutils gnugrep gnused jq git uv ])}"
         "CLAUDE_ACCOUNT_SWITCH=ignore"
       ];
-      ExecStart = "${dotfiles}/bin/mx-plugin-update";
+      ExecStart = "${agents}/bin/mx-plugin-update";
     };
   };
 
@@ -559,7 +560,7 @@ in
         # unit's own PATH.
         "\"QUOTA_SPENDER_TELL=ssh -o BatchMode=yes -o ConnectTimeout=20 zephylux PATH=$HOME/.nix-profile/bin:$PATH repos/github/MaxWolf-01/agents/hypervisor/hv tell --ping\""
       ];
-      ExecStart = "${dotfiles}/bin/quota-spender run";
+      ExecStart = "${agents}/bin/quota-spender run";
       Restart = "on-failure";
       RestartSec = "30s";
     };
