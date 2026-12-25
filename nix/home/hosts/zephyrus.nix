@@ -13,6 +13,9 @@ in
 
   home.sessionVariables.SOPS_AGE_KEY_FILE = "${config.home.homeDirectory}/.local/secrets/age-key.txt";
 
+  # The drain runs on pc; its commands here run there (`drain --help`).
+  xdg.configFile."drain/host".text = "pc\n";
+
   # A monitor on a dGPU port gets its frames copied from the iGPU. mutter's
   # default copy has the iGPU write into a buffer in NVIDIA's video memory,
   # which the open driver cannot share, and gnome-shell aborts on the first
