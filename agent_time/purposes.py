@@ -116,7 +116,7 @@ def steps(entries: list[dict], pieces: list[Piece]) -> list[Step]:
         lines.append(line)
         took.append([(last, at)])
 
-    for e in entries:
+    for e in sorted(entries, key=lambda e: epoch(e["timestamp"])):  # an adapter may list calls made at once before their answers
         at, content = epoch(e["timestamp"]), (e.get("message") or {}).get("content")
         if not low <= at <= high or e.get("isMeta") or e.get("type") not in ("user", "assistant"):
             continue
@@ -176,9 +176,9 @@ def stretches(runs: list[list[Step]], rng: random.Random) -> list[list[Step]]:
     return [r[(at := rng.randint(0, max(0, len(r) - most))):at + most] for r in runs]
 
 
-def sort(picked: list[Sampled], rng: random.Random, ask: Callable[[str], dict | None]) -> Sorted:
+def sort(picked: list[Sampled], rng: random.Random, ask: Callable[[str, str], dict | None]) -> Sorted:
     """The sample's hours by purpose. `ask` puts a prompt to the
-    model and gives the result object, or None where no answer came."""
+    model, for the reason given (`model-runs run --because`), and gives the result object, or None where no answer came."""
     runs = stretches([steps(said_in(p.transcript), p.pieces) for p in picked], rng)
     kept = [(p, s) for p, s in zip(picked, runs, strict=True) if s]
     if not kept:
@@ -191,12 +191,13 @@ def sort(picked: list[Sampled], rng: random.Random, ask: Callable[[str], dict | 
         i, lo = part
         of = kept[i][1][lo:lo + PART]
         text = "\n".join(f"{n} [{round(step.seconds)}s] {step.line}" for n, step in enumerate(of, 1))
+        because = "first"
         for _ in range(TRIES):
             if len(lost) > len(kept) / 4 or not asked.may_start():
                 break
             said = None
             try:
-                said = ask(f"Steps 1 to {len(of)} of a part of a run.\n\n{text}")
+                said = ask(f"Steps 1 to {len(of)} of a part of a run.\n\n{text}", because)
             finally:
                 asked.ended(said)
             if said and (found := STRETCH.findall(said.get("result") or "")):
@@ -205,12 +206,13 @@ def sort(picked: list[Sampled], rng: random.Random, ask: Callable[[str], dict | 
                     for n in range(max(1, int(a)), min(len(of), int(b)) + 1):
                         kinds[n - 1] = kind
                 return kinds
+            because = "checks" if said else "cut-off"
         lost.add(i)
         return None
 
     with ThreadPoolExecutor(AT_ONCE) as pool:
         answers = dict(zip(parts, pool.map(answer, parts), strict=True))
-    if asked.stopped or len(lost) > len(kept) / 4:  # the limit leaves out the last ones, the sessions
+    if asked.stopped or len(lost) > len(kept) / 4:
         raise Failed(f"the model sorted {len(kept) - len(lost)} of {len(kept)} runs, for ${asked.dollars:.2f}"
                      + (f", and the rest might have cost over ${LIMIT:g}" if asked.stopped else ""))
     hours: dict[str, dict[str, float]] = {}
@@ -240,16 +242,16 @@ class Spend:
             return not self.stopped
 
     def ended(self, said: dict | None) -> None:
-        cost = said and said.get("total_cost_usd")
+        cost = (said or {}).get("total_cost_usd")
         with self.changed:
             cost = UNTOLD if cost is None else cost
             self.dollars, self.dearest, self.under_way = self.dollars + cost, max(self.dearest, cost), self.under_way - 1
             self.changed.notify_all()
 
 
-def ask_model(prompt: str) -> dict | None:
+def ask_model(prompt: str, because: str) -> dict | None:
     run = subprocess.run(["model-runs", "run", "--site", "sort-purposes", "--model", MODEL, "--effort", EFFORT, "--kind", "understand",
-                          "--because", "first", "--system-prompt", SYSTEM, "--bare", "--short-cache", "--unsaved", "--timeout", str(WAIT), "--json"],
+                          "--because", because, "--system-prompt", SYSTEM, "--bare", "--short-cache", "--unsaved", "--timeout", str(WAIT), "--json"],
                          input=prompt, capture_output=True, text=True, check=False)
     try:
         said = json.loads(run.stdout)

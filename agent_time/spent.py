@@ -21,7 +21,7 @@ from agent_time.homes import HERE, Home, Profile, Run, epoch, front_end, parsed,
 
 Span = tuple[float, float]
 Piece = tuple[float, float, str]
-"""From, to, and the part of PARTS it is."""
+"""From, to, and the key of the part in GROUPS it is."""
 
 
 class Part(NamedTuple):
