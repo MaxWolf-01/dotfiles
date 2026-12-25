@@ -65,10 +65,13 @@ host writes its own logs and nothing collects them into one place, so pc's are
 read over ssh by whatever needs them.
 
 ```bash
-jq . ~/logs/runs/working-rsyncnet.jsonl             # every run, oldest first
-jq 'select(.outcome != "ok")' ~/logs/runs/*.jsonl  # everything that did not work
-ssh pc jq . logs/runs/phone-sync.jsonl
+jq -R 'fromjson?' ~/logs/runs/working-rsyncnet.jsonl  # every run, oldest first
+jq -R 'fromjson? | select(.outcome != "ok")' ~/logs/runs/*.jsonl  # everything that did not work
+ssh pc cat logs/runs/phone-sync.jsonl | jq -R 'fromjson?'
 ```
+
+`-R 'fromjson?'` passes over a line that does not parse. A full disk or a crash
+leaves half-written ones, and a plain `jq .` stops at the first.
 
 A `skip` says a precondition the job does not control was absent, so it
 deliberately did nothing: expected, and never an alert on its own. A skip
@@ -168,7 +171,7 @@ page that silently stopped refreshing is itself an overdue unit.
 The row's note names the cause; it comes from the job run log line the job wrote.
 From there:
 
-1. `jq . ~/logs/runs/<unit>.jsonl` — the failing run in full, including the
+1. `jq -R 'fromjson?' ~/logs/runs/<unit>.jsonl` — the failing run in full, including the
    path to whatever log it left behind.
 2. `journalctl --user -u <unit>.service` — what the process printed, when the
    job run log line is missing or says nothing useful. On pc, prefix with
