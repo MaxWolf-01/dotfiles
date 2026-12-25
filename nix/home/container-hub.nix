@@ -128,6 +128,11 @@ in
             type = lib.types.enum [ "blue" "violet" "cyan" "rose" "olive" ];
             description = "Its colour in the hub tab.";
           };
+          shared = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = "Its plan is others' too: the rail never says that what is left of it is about to lapse.";
+          };
           hidden = lib.mkOption {
             type = lib.types.bool;
             default = false;
@@ -137,7 +142,7 @@ in
       });
       default = {
         personal = { dir = "~/.claude"; colour = "blue"; };
-        helferline = { dir = "~/.claude-helferline"; paths = [ "~/work/helferline" ]; colour = "violet"; };
+        helferline = { dir = "~/.claude-helferline"; paths = [ "~/work/helferline" ]; colour = "violet"; shared = true; };
       };
       description = "The profiles a session starts under, by name.";
     };
