@@ -57,7 +57,7 @@ let
   state = "${config.home.homeDirectory}/.local/state/container-hub";
   socket = "${state}/hub.sock";
   peerSocket = name: "${state}/peers/${name}.sock";
-  scriptPath = lib.makeBinPath ((with pkgs; [ bash coreutils uv git curl ]) ++ [ config.programs.tmux.package ] ++ cfg.tools);
+  scriptPath = lib.makeBinPath ((with pkgs; [ bash coreutils gnused perl uv git curl ]) ++ [ config.programs.tmux.package ] ++ cfg.tools);
   dotfiles = "${config.home.homeDirectory}/.dotfiles";
   peers = cfg.peers;
 in
