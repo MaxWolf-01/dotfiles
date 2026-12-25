@@ -17,7 +17,7 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 // A non-interactive ssh to pc has no ~/.nix-profile/bin on its PATH, where uv is; the remote shell reads the
 // assignment.
 const SPENDER = ['ssh', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=30', 'pc',
-    'PATH=$HOME/.nix-profile/bin:$PATH', 'bin/quota-spender'];
+    'PATH=$HOME/.nix-profile/bin:$PATH', 'repos/github/MaxWolf-01/agents/bin/quota-spender'];
 const MODES = ['idle', 'armed', 'spending', 'paused'];
 // No event says pc is back after the stream broke, beyond a change of network.
 const RETRY_SECONDS = 60;

@@ -3,6 +3,7 @@
 let
   home = config.home.homeDirectory;
   dotfiles = "${home}/.dotfiles";
+  agents = "${home}/repos/github/MaxWolf-01/agents";
   secrets = "${dotfiles}/secrets";
 
   backupPath = lib.makeBinPath (with pkgs; [
@@ -49,8 +50,15 @@ let
   # The retros' units: claude for the retro's stages, uv for its scripts, jq for both run logs.
   retroPath = "${home}/.nix-profile/bin:${home}/.claude/local:${home}/.local/bin:/usr/local/bin:/usr/bin:/bin";
 
+  # Whether the retros' stages run on a free worker host of the personal account, reached with the ssh
+  # agent's key, instead of on this laptop (`retro --help`, --place).
+  placeRetros = false;
+  retroEnv = [ "PATH=${retroPath}${lib.optionalString placeRetros ":${agents}/mx/bin"}" ownLogin ] # `hosts`
+    ++ lib.optional placeRetros "SSH_AUTH_SOCK=${sshAuthSock}";
+  placed = lib.optionalString placeRetros " --place personal";
+
   # The repos ./repo-retros lists, read when this module is built, so a change to the list reaches
-  # the timeout on the next switch; bin/workflow-retro reads the list itself at each run.
+  # the timeout on the next switch; workflow-retro reads the list itself at each run.
   repoRetros = builtins.filter (line: line != "")
     (map (line: lib.trim (builtins.head (lib.splitString "#" line)))
       (lib.splitString "\n" (builtins.readFile ./repo-retros)));
@@ -519,7 +527,7 @@ in
   # mx's retros, run from the agents repo's checkout and checked every night: the workflow retro,
   # of the agents repo and every Claude Code session, then the repo retro of each repo on
   # ./repo-retros, one after another, each only when `retro --help`'s --after-merges says it is due.
-  # bin/workflow-retro says what each records. Persistent: a laptop asleep at 02:00 checks on
+  # `workflow-retro --help`, in mx's services/, says what each records. Persistent: a laptop asleep at 02:00 checks on
   # waking. The repo retros wait for the workflow retro to end.
   # Both are oneshots, which have no start timeout by default, so a wedged run would leave the unit
   # activating and every later night a silent no-op. On TERM the retro gives its stage a minute to
@@ -536,8 +544,8 @@ in
       Type = "oneshot";
       TimeoutStartSec = "12h"; # a real run takes an hour or two
       TimeoutStopSec = "3min";
-      Environment = [ "PATH=${retroPath}" ownLogin ];
-      ExecStart = "${dotfiles}/bin/workflow-retro ${home}/repos/github/MaxWolf-01/agents";
+      Environment = retroEnv;
+      ExecStart = "${agents}/mx/services/workflow-retro --run-log ${dotfiles}/bin/run-log ${agents}${placed}";
     };
   };
 
@@ -590,10 +598,10 @@ in
     };
     Service = {
       Type = "oneshot";
-      TimeoutStartSec = "${toString (2 * builtins.length repoRetros)}h"; # up to two hours a repo
+      TimeoutStartSec = "${toString ((if placeRetros then 4 else 2) * builtins.length repoRetros)}h"; # up to two hours a repo, and two more waiting for a worker host
       TimeoutStopSec = "3min";
-      Environment = [ "PATH=${retroPath}" ownLogin ];
-      ExecStart = "${dotfiles}/bin/workflow-retro --repos ${home}/repos/github/MaxWolf-01/agents";
+      Environment = retroEnv;
+      ExecStart = "${agents}/mx/services/workflow-retro --run-log ${dotfiles}/bin/run-log --repos ${dotfiles}/nix/home/repo-retros ${agents}${placed}";
     };
   };
 
@@ -1242,7 +1250,7 @@ in
   # The offset makes pc alert first and this host stay quiet, so a healthy setup
   # notifies once. /usr/bin for journalctl: this host's own, not a nix build, so
   # it reads a journal written by the same systemd that wrote it. uv runs
-  # bin/hosts, which says which host runs each backup.
+  # mx's `hosts`, which says which host runs each backup.
 
   systemd.user.services.overdue-check = {
     Unit = {

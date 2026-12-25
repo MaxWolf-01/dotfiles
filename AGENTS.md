@@ -44,7 +44,7 @@ NEVER include any work related details whatsoever in commit messages, PRs, issue
 
 Global `~/.claude` config lives in `~/repos/github/MaxWolf-01/agents` (`claude/`), not here. `.claude/` in this repo is dotfiles-local.
 
-The container hub, `job`, and anything else that prompts agents or runs them is harness machinery, designed in the agents repo: read its `AGENTS.md` and the tickets in flight in its `agent/tickets/` before changing any of it here.
+The container hub, `job`, and anything else that prompts agents or runs them is harness machinery and lives in the agents repo (`mx/bin/`, `mx/services/`, `bin/`); here are the units, timers and bindings that run it. Read that repo's `AGENTS.md` and the tickets in flight in its `agent/tickets/` before changing any of it.
 
 `claude` on PATH is a wrapper in front of the real one (`nix/home/claude-token.sh` says how). On zephylux the personal profile runs on its own `/login` and every other profile on its account's token; `clawd use <account>` puts the personal profile's new sessions on that account's setup-token, and `clawd use personal` brings them back (`clawd --help`); on pc each profile always runs on its account's token. A unit that runs claude puts `${config.home.profileDirectory}/bin` ahead of `~/.local/bin`, or it skips the wrapper, and sets `CLAUDE_ACCOUNT_SWITCH=ignore` (`ownLogin` in `timers.nix`), or the switch moves it too. The worker users on pc and xmg19 get their account's token from `clawd push`.
 
@@ -52,7 +52,7 @@ The container hub, `job`, and anything else that prompts agents or runs them is 
 
 `bin/` contains standalone scripts on `$PATH` (`~/bin`). These are available everywhere — interactive shells, Claude Code, cron, systemd timers, ssh. Prefer scripts over shell functions for anything that doesn't need to modify the current shell's state (cd, export, source, etc.).
 
-`bin/` holds one-off utilities (clipboard, archive extraction, gitignore-aware tree), restic/backup helpers, vault publishing tools, and Claude Code maintenance scripts. Before writing a new tool, `ls ~/bin` — a header comment at the top of each script says what it does. If a common operation is needed repeatedly, add a new script here.
+`bin/` holds one-off utilities (clipboard, archive extraction, gitignore-aware tree), restic/backup helpers, and vault publishing tools. Before writing a new tool, `ls ~/bin` — a header comment at the top of each script says what it does. If a common operation is needed repeatedly, add a new script here.
 
 Shell functions that need to affect the current shell (cd, set, source, disown) stay in `zsh/functions`.
 

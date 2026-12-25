@@ -25,14 +25,14 @@ let
   # without the key it was made on.
   handles = map (key: "${config.home.homeDirectory}/.ssh/id_ed25519_sk_${key}") [ "keychain" "backup" ];
 
-  # bin/notify, built into the store: the unit's PATH holds only what the
-  # askpass names. It reaches the desktop through the session bus the user
-  # manager gives every unit.
+  # mx's `notify`, run from the agents checkout, with what it runs beside it: the
+  # unit's PATH holds only what the askpass names. It reaches the desktop through
+  # the session bus the user manager gives every unit.
   notify = pkgs.writeShellApplication {
     name = "notify";
-    runtimeInputs = with pkgs; [ coreutils util-linux libnotify glib gnused ];
+    runtimeInputs = with pkgs; [ bash coreutils util-linux libnotify glib gnused ];
     bashOptions = [ "nounset" "pipefail" ];
-    text = builtins.readFile ../../bin/notify;
+    text = ''exec "$HOME"/repos/github/MaxWolf-01/agents/mx/bin/notify "$@"'';
   };
   askpass = pkgs.writeShellApplication {
     name = "ssh-sk-askpass";

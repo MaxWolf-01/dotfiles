@@ -32,11 +32,10 @@ in
   claudeToken.mode = "switch";
 
   # This machine's capability record, read by a worker running locally and by
-  # `hosts` (bin/): its entry in ../machines.nix, and the hand-written
-  # rest. No @TOOLCHAIN@ token: what is installed here is spread across
+  # mx's `hosts` (../machines.nix). No @TOOLCHAIN@ token: what is installed here is spread across
   # common.nix and its imports rather than one list, so the record points at
   # the config instead of enumerating it.
-  home.file."HOST.md".text = config.machineRecords."max@zephylux" + builtins.readFile ./zephylux-max/HOST.md;
+  home.file."HOST.md".text = config.machineRecords."max@zephylux";
 
   # The slots dispatch's workers here take (`host-slots --help`). Every worker
   # here runs as max, so the slots are his own, in his runtime directory, which
@@ -54,6 +53,9 @@ in
     host = "zephylux";
     loopback = true;
     tailnet = "https://zephylux.tail710178.ts.net:8377";
+    # the hypervisor's, which runs here (hypervisor/extension/src/queue.ts in the agents repo)
+    judgments = "${config.home.homeDirectory}/.local/share/hypervisor/judgments.json";
+    lifelog = true; # lifelog's sources are here; pc's hub relays the life items from this one
   };
 
   # The working backups here are the only ones that keep the worker users'
