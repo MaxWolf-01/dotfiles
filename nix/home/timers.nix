@@ -50,6 +50,13 @@ let
   # The retros' units: claude for the retro's stages, uv for its scripts, jq for both run logs.
   retroPath = "${home}/.nix-profile/bin:${home}/.claude/local:${home}/.local/bin:/usr/local/bin:/usr/bin:/bin";
 
+  # Whether the retros' stages run on a free worker host of the personal account, reached with the ssh
+  # agent's key, instead of on this laptop (`retro --help`, --place).
+  placeRetros = false;
+  retroEnv = [ "PATH=${retroPath}${lib.optionalString placeRetros ":${agents}/mx/bin"}" ownLogin ] # `hosts`
+    ++ lib.optional placeRetros "SSH_AUTH_SOCK=${sshAuthSock}";
+  placed = lib.optionalString placeRetros " --place personal";
+
   # The repos ./repo-retros lists, read when this module is built, so a change to the list reaches
   # the timeout on the next switch; workflow-retro reads the list itself at each run.
   repoRetros = builtins.filter (line: line != "")
@@ -537,8 +544,8 @@ in
       Type = "oneshot";
       TimeoutStartSec = "12h"; # a real run takes an hour or two
       TimeoutStopSec = "3min";
-      Environment = [ "PATH=${retroPath}" ownLogin ];
-      ExecStart = "${agents}/mx/services/workflow-retro --run-log ${dotfiles}/bin/run-log ${agents}";
+      Environment = retroEnv;
+      ExecStart = "${agents}/mx/services/workflow-retro --run-log ${dotfiles}/bin/run-log ${agents}${placed}";
     };
   };
 
@@ -591,10 +598,10 @@ in
     };
     Service = {
       Type = "oneshot";
-      TimeoutStartSec = "${toString (2 * builtins.length repoRetros)}h"; # up to two hours a repo
+      TimeoutStartSec = "${toString ((if placeRetros then 4 else 2) * builtins.length repoRetros)}h"; # up to two hours a repo, and two more waiting for a worker host
       TimeoutStopSec = "3min";
-      Environment = [ "PATH=${retroPath}" ownLogin ];
-      ExecStart = "${agents}/mx/services/workflow-retro --run-log ${dotfiles}/bin/run-log --repos ${dotfiles}/nix/home/repo-retros ${agents}";
+      Environment = retroEnv;
+      ExecStart = "${agents}/mx/services/workflow-retro --run-log ${dotfiles}/bin/run-log --repos ${dotfiles}/nix/home/repo-retros ${agents}${placed}";
     };
   };
 
