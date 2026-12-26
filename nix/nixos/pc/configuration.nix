@@ -35,6 +35,7 @@
     ../uv-python.nix
     ../gpu-queue.nix
     ../sudo-touch.nix
+    ../yapit-workers.nix
   ];
 
   # Boot

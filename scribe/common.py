@@ -65,7 +65,7 @@ def duration_of(audio: Path) -> float:
 def claude(system: str, prompt: str, schema: dict, model: str, progress: "Progress", what: str, effort: str = "") -> dict:
     """One answer in the schema's shape, from mx's `model-runs`."""
     cmd = [
-        "model-runs", "run", "--site", "scribe", "--json", "--bare", "--model", model, *(["--effort", effort] if effort else []),
+        "model-runs", "run", "--site", "scribe", "--kind", "make", "--because", "first", "--json", "--bare", "--model", model, *(["--effort", effort] if effort else []),
         "--schema", json.dumps(schema), "--system-prompt", system,
     ]
     LOG.write(f"claude: {what}, model {model}, prompt {len(prompt)} characters")

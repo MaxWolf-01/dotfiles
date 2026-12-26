@@ -83,6 +83,7 @@ class Stage:
             "REC_FILE_SECONDS": str(file_seconds),
             "TZ": "Europe/Berlin",
         }
+        self.env.pop("TMUX_PANE", None)  # the pane the tests themselves run in
         atexit.register(self.clear)
 
     def sends(self, what: str) -> None:
