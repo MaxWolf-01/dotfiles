@@ -20,7 +20,9 @@
 #                    workers. Without its key a machine gets "Permission denied
 #                    (publickey)" from these users, and `hosts` shows
 #                    that message in place of the host's state.
-{ memoryMax, sessionsReserve, slots, dispatcherKeys }:
+#   closedPorts      TCP ports of the host's own services, which the workers
+#                    have no business with and would reach over loopback
+{ memoryMax, sessionsReserve, slots, dispatcherKeys, closedPorts ? [ ] }:
 { pkgs, lib, ... }:
 
 let
@@ -50,7 +52,11 @@ let
     # REJECT rather than DROP: a blocked worker fails immediately instead of
     # hanging until some timeout.
     "OUTPUT -o tailscale0 -m owner --uid-owner ${name} -j REJECT"
-  ]) names;
+  ] ++ map (port:
+    # Every address of the host's own, its tailnet one included: a connection to
+    # that goes over lo, and never meets the rule above or the tailnet policy.
+    "OUTPUT -p tcp --dport ${toString port} -m addrtype --dst-type LOCAL -m owner --uid-owner ${name} -j REJECT --reject-with tcp-reset"
+  ) closedPorts) names;
 in
 {
   users.users = lib.mkMerge [
