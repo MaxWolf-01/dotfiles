@@ -44,7 +44,10 @@ LEVELS = {
 
 
 def web_url(url: str) -> bool:
-    return urlsplit(html.unescape(url)).scheme in ("http", "https")
+    try:
+        return urlsplit(html.unescape(url)).scheme in ("http", "https")
+    except ValueError:  # such as http://[
+        return False
 
 
 class WebLinksOnly(Treeprocessor):
