@@ -42,6 +42,16 @@ let
     xvfb-run
   ];
 
+  leftovers = pkgs.writeShellApplication {
+    name = "worker-leftovers";
+    # dispatch-ctl's needs too, which it runs. uv is not among them: only its cache is touched.
+    runtimeInputs = with pkgs; [
+      bash coreutils findutils gawk git gnugrep gnused jq procps systemd tmux util-linux
+      osConfig.virtualisation.docker.rootless.package
+    ];
+    text = builtins.readFile ./worker-leftovers.sh;
+  };
+
   # max's own value, from his Claude Code settings in the agents repo.
   cleanupPeriodDays = 99999;
 in
@@ -52,7 +62,7 @@ in
 
   targets.genericLinux.enable = false;
 
-  home.packages = toolchain;
+  home.packages = toolchain ++ [ leftovers ];
 
   # The claude installer puts its binary here and cannot add it to PATH itself:
   # home-manager owns .zshrc as a read-only store symlink.
@@ -97,6 +107,24 @@ in
       fi
     fi
   '';
+
+  systemd.user.services.worker-leftovers = {
+    Unit.Description = "Clear what dispatched work left behind";
+    Service = {
+      Type = "oneshot";
+      ExecStart = lib.getExe leftovers;
+      Environment = "DOCKER_HOST=${config.home.sessionVariables.DOCKER_HOST}";
+      # A run's work goes first.
+      Nice = 19;
+      IOSchedulingClass = "idle";
+    };
+  };
+  systemd.user.timers.worker-leftovers = {
+    Unit.Description = "Clear what dispatched work left behind, daily";
+    # Persistent: xmg19 is powered off now and then.
+    Timer = { OnCalendar = "daily"; Persistent = true; };
+    Install.WantedBy = [ "timers.target" ];
+  };
 
   # Commit identity. There is no GitHub credential here; the identity matters
   # because the commits leave this host by push and land in `git log`.
