@@ -201,7 +201,8 @@ in
           ++ lib.optionals cfg.lifelog [ "--lifelog" "${dotfiles}/secrets/lifelog" ]
           ++ lib.optionals (cfg.judgments != null) [ "--judgments" cfg.judgments ]
           ++ lib.optionals (peers != { }) ([ "--peer" ] ++ lib.mapAttrsToList (name: _: "${name}=${peerSocket name}") peers)
-          ++ lib.optionals (peers != { }) [ "--pull" "${config.systemd.user.systemctlPath} --user start session-copies.service" ]);
+          ++ lib.optionals (peers != { }) [ "--pull" "${config.systemd.user.systemctlPath} --user start session-copies.service" ]
+          ++ lib.optionals config.sessionCopies.workerHosts [ "--sort-purposes" "${config.systemd.user.systemctlPath} --user start --no-block sort-purposes.service" ]);
         # "-": the hub never waits on tailscale, so a laptop offline or with
         # tailscaled stopped keeps its hub. tailscale is the Ubuntu system
         # package in /usr/bin. max is its operator, which lets him proxy a port

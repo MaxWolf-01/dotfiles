@@ -159,7 +159,7 @@ in
     '';
   };
 
-  imports = [ ./machines.nix ];
+  imports = [ ./machines.nix ./session-trailer.nix ];
 
   # What dispatch reads before planning a wave, and what mx's `hosts` shows for
   # this user, as ./machines.nix composes it; @TOOLCHAIN@ in it is the package
