@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+# tier: full-path (the kernel's queues, in network namespaces of its own)
+"""slow-line on a made-up line: this machine, a router whose upload is slow and whose queue is seconds long, and a
+server 40 ms behind it, all in network namespaces, so nothing of the real network is touched and no root is needed.
+
+What max relies on: with uploads filling the line, the ping stays near its idle value; the cap follows a line that
+changes speed; background uploads give way to the others and still finish the line's spare time; `off` leaves nothing.
+
+Its scenarios run side by side, each on a line of its own. `line.test watch SCENARIO` runs one and prints the
+cap and the ping each second.
+"""
+
+import json
+import os
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.stdout.reconfigure(line_buffering=True)
+HERE = Path(__file__).resolve().parent
+TOOL = HERE.parents[1] / "bin" / "slow-line"
+
+SCENARIOS = ["slower", "faster", "background", "deep", "tunnel"]
+
+if "inside" not in sys.argv:
+    probe = subprocess.run(["unshare", "-rnm", "true"], capture_output=True, text=True)
+    missing = [t for t in ("tc", "nft", "ip", "ss", "ping") if not shutil.which(t, path="/usr/sbin:/usr/bin:" + os.environ["PATH"])]
+    if probe.returncode or missing or not os.path.exists("/usr/bin/python3"):
+        print("skip: needs user namespaces, /usr/bin/python3, and " + ", ".join(missing or ["nothing else"]))
+        sys.exit(77)
+    own = ["unshare", "-rnm", "--kill-child", "--pid", "--fork", "--mount-proc", sys.executable, __file__, "inside"]
+    if sys.argv[1:]:
+        os.execvp("unshare", [*own, *sys.argv[1:]])
+    running = [(name, subprocess.Popen([*own, name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)) for name in SCENARIOS]
+    failed = False
+    for name, process in running:
+        print(f"== {name}\n{process.communicate()[0]}")
+        failed = failed or process.returncode != 0
+    sys.exit(failed)
+
+sys.path.insert(0, str(HERE.parent))
+from check import check, fail, finish, until  # noqa: E402
+
+os.environ["PATH"] = "/usr/sbin:/usr/bin:" + os.environ["PATH"]
+WATCH = "watch" in sys.argv
+scratch = Path(tempfile.mkdtemp())
+os.environ |= {"SLOW_LINE_RUN": str(scratch / "run"), "SLOW_LINE_STATE": str(scratch / "state"), "SLOW_LINE_TARGET": "10.2.0.2"}
+
+
+def sh(command, **more):
+    done = subprocess.run(command, shell=True, capture_output=True, text=True, **more)
+    if done.returncode:
+        sys.exit(f"{command}: {done.stderr}")
+    return done.stdout
+
+
+def host():
+    """A namespace of its own, held open by a sleep; answers how to run a command in it."""
+    held = subprocess.Popen(["unshare", "-n", "sleep", "infinity"])
+    while os.readlink(f"/proc/{held.pid}/ns/net") == os.readlink("/proc/self/ns/net"):
+        time.sleep(0.01)
+    return held.pid
+
+
+router, server = host(), host()
+at = lambda pid, command: sh(f"nsenter -t {pid} -n sh -c '{command}'")
+sh("mount -t sysfs own /sys")  # the devices of this namespace, not the machine's
+sh(f"ip link set lo up; ip link add up0 type veth peer name in0 netns {router}; ip addr add 10.1.0.2/24 dev up0; ip link set up0 up")
+at(router, f"ip link add out0 type veth peer name eth0 netns {server}; ip addr add 10.1.0.1/24 dev in0; ip addr add 10.2.0.1/24 dev out0; "
+           "ip link set in0 up; ip link set out0 up; echo 1 >/proc/sys/net/ipv4/ip_forward")
+at(server, "ip addr add 10.2.0.2/24 dev eth0; ip link set eth0 up; ip link set lo up; ip route add default via 10.2.0.1; "
+           "tc qdisc add dev eth0 root netem delay 40ms limit 10000")
+sh("ip route add default via 10.1.0.1")
+line = lambda kbit: at(router, f"tc qdisc replace dev out0 root tbf rate {kbit}kbit burst 4k limit 500k")
+line(1000)
+
+SINK = """
+import socket, threading
+def give():
+    d = socket.create_server(("", 9001))
+    while True:
+        c = d.accept()[0]
+        try:
+            while True: c.sendall(bytes(65536))
+        except OSError: pass
+threading.Thread(target=give, daemon=True).start()
+s = socket.create_server(("", 9000), backlog=50)
+def eat(c):
+    try:
+        while c.recv(65536): pass
+    except ConnectionResetError: pass  # an upload the test killed
+while True:
+    threading.Thread(target=eat, args=(s.accept()[0],), daemon=True).start()
+"""
+SEND = """
+import socket, struct, sys
+c = socket.create_connection((next((a for a in sys.argv[1:] if a[0].isdigit()), "10.2.0.2"), 9000))
+c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))  # killed, it drops what it had queued
+while True: c.sendall(bytes(65536))
+"""
+TUN = """
+import fcntl, os, select, socket, struct, sys
+tun = os.open("/dev/net/tun", os.O_RDWR)
+fcntl.ioctl(tun, 0x400454CA, struct.pack("16sH", sys.argv[1].encode(), 0x1001))  # TUNSETIFF, IFF_TUN | IFF_NO_PI
+out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+out.bind(("", 41641))
+while True:
+    for ready in select.select([tun, out], [], [])[0]:
+        if ready is out: os.write(tun, out.recv(2000)[32:])
+        else: out.sendto(bytes(32) + os.read(tun, 2000), (sys.argv[2], 41641))  # as many bytes as WireGuard adds
+"""
+(scratch / "send.py").write_text(SEND)
+subprocess.Popen(["nsenter", "-t", str(server), "-n", "/usr/bin/python3", "-c", SINK])
+until(lambda: "9000" in at(server, "ss -tlnH"), "the server listens")
+
+
+def upload(background=False):
+    """One upload that never ends; a background one looks like `claude -p`."""
+    name, last = ("claude", " -p") if background else ("someone", " " + ("10.3.0.1" if scenario == "tunnel" else ""))
+    return subprocess.Popen(["bash", "-c", f"exec -a {name} /usr/bin/python3 {scratch}/send.py{last}"])
+
+
+def pings(seconds):
+    out = subprocess.run(["ping", "-i", "0.2", "-c", str(int(seconds * 5)), "-W", "5", "10.2.0.2"], capture_output=True, text=True).stdout
+    times = [float(part.split("=")[1].split()[0]) for part in out.splitlines() if "time=" in part for part in [part[part.index("time="):]]]
+    return times
+
+
+def status():
+    try:
+        return json.loads((scratch / "run" / "status.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def acked(process):
+    out = sh("ss -tnpiOH state established")
+    return sum(int(l.split("bytes_acked:")[1].split()[0]) for l in out.splitlines() if f"pid={process.pid}," in l and "bytes_acked:" in l)
+
+
+def settled(what, low, high, seconds):
+    """Waits until the cap stands between two values and the ping is low."""
+
+    seen = []
+
+    def look():
+        s = status()
+        if not seen or seen[-1] != s:
+            seen.append(s)
+        if WATCH:
+            print("   ", {k: s.get(k) for k in ("phase", "cap_kbit", "line_kbit", "sent_kbit", "ping_ms", "idle_ping_ms")}, flush=True)
+            time.sleep(1)
+        return s.get("phase") == "holding" and low <= s["cap_kbit"] <= high and (s["ping_ms"] or 9999) < 150
+
+    try:
+        until(look, what, within=seconds)
+    except RuntimeError as gave_up:
+        fail(str(gave_up), "\n".join(" ".join(str(s.get(k)) for k in ("phase", "cap_kbit", "line_kbit", "sent_kbit", "ping_ms", "idle_ping_ms")) for s in seen))
+
+
+def served(what, line_kbit, seconds=8, share=0.9):
+    """The ping and the cap over some seconds; `share` of the pings have to be near the idle one."""
+    times = pings(seconds)
+    s = status()
+    print(f"    {what}: ping median {statistics.median(times):.0f} ms, 90th percentile {sorted(times)[int(len(times) * 0.9)]:.0f} ms, cap {s.get('cap_kbit')} of {line_kbit}")
+    check(f"{what}: the ping stays within 50 ms of its idle 40", True, sorted(times)[int(len(times) * share)] < (90 if line_kbit > 300 else 130))  # one packet is 40 ms of a 300 kbit/s line
+    check(f"{what}: the cap is 70 to 100 % of the line", True, 0.7 * line_kbit <= (s.get("cap_kbit") or 0) <= line_kbit)
+
+
+scenario = sys.argv[-1]
+if scenario == "deep":
+    line(300)  # 13 s of queue
+if scenario != "tunnel":
+    sh("ip link add tailscale0 type dummy; ip link set tailscale0 up")
+else:
+    # A tunnel to the server run by a program, as Tailscale's is: outside, all of it is one connection.
+    (scratch / "tunnel.py").write_text(TUN)
+    mine = subprocess.Popen(["/usr/bin/python3", str(scratch / "tunnel.py"), "tailscale0", "10.2.0.2"])
+    theirs = subprocess.Popen(["nsenter", "-t", str(server), "-n", "/usr/bin/python3", str(scratch / "tunnel.py"), "tun0", "10.1.0.2"])
+    until(lambda: "tailscale0" in sh("ip link") and "tun0" in at(server, "ip link"), "the tunnel's two ends")
+    sh("ip addr add 10.3.0.2/24 dev tailscale0; ip link set tailscale0 mtu 1280 up")
+    at(server, "ip addr add 10.3.0.1/24 dev tun0; ip link set tun0 mtu 1280 up")
+uploads = [upload() for _ in range(3)]
+time.sleep(4 if scenario != "deep" else 12)
+check("without it, the uploads fill the router's queue", True, statistics.median(pings(2) or [9999]) > 500)
+service = subprocess.Popen(["/usr/bin/python3", "-I", str(TOOL), "serve", "0", "0"], stdout=None if WATCH else subprocess.DEVNULL)
+if scenario == "deep":
+    settled("a cap for a line of 300 kbit/s behind 13 s of queue", 210, 300, 90)
+else:
+    settled("a cap for a line of 1000 kbit/s", 700, 1000, 45)
+background = []
+
+
+if scenario == "slower":
+    served("switched on while the line is full", 1000)
+    inside = sh("tc qdisc show dev tailscale0")
+    check("the tunnel has a cap of its own", True, "cake" in inside and "unlimited" not in inside)
+    line(400)
+    settled("the cap of the slower line", 280, 400, 45)
+    served("the line slowed to 400 kbit/s", 400)
+elif scenario == "faster":
+    line(2000)
+    settled("the cap of the faster line", 1400, 2000, 100)
+    served("the line went up to 2000 kbit/s", 2000, share=0.7)  # it still tries for more, and finds the end now and then
+elif scenario == "tunnel":
+    # Small packets inside the tunnel, as a download's acknowledgements are: the tunnel's own bytes are most of each.
+    small = subprocess.Popen(["/usr/bin/python3", "-c", "import socket, time\ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+                              "while True: s.sendto(bytes(24), ('10.3.0.1', 9)); time.sleep(0.0015)"])
+    time.sleep(8)
+    inside = subprocess.run(["ping", "-i", "0.1", "-c", "150", "-W", "5", "10.3.0.1"], capture_output=True, text=True).stdout
+    lost = 150 - inside.count("time=")
+    print(f"    inside the tunnel, {lost} of 150 pings lost; {inside.splitlines()[-1]}")
+    check("inside a full tunnel one ping in fifty is lost at most", True, lost <= 3)
+    # The cap counts the whole device, of which the tunnel is kept to 95 %, so it can stand a little over the line.
+    served("beside the full tunnel", 1100, share=0.8)
+    small.kill()
+elif scenario == "deep":
+    served("switched on behind 13 s of queue", 300)
+elif scenario == "background":
+    background = [upload(background=True) for _ in range(5)]
+    time.sleep(6)
+    first = [acked(p) for p in uploads], [acked(p) for p in background]
+    time.sleep(10)
+    fore, back = (sum(acked(p) - b for p, b in zip(ps, bs)) for ps, bs in zip((uploads, background), first))
+    print(f"    3 uploads got {fore / 1250:.0f} kbit/s, 5 background ones {back / 1250:.0f}")
+    check("five background uploads take less than a fifth of the line from three others", True, fore > 4 * back)
+    check("and are not starved", True, back > 0)
+    for p in uploads:
+        p.kill()
+    time.sleep(4)
+    first = sum(acked(p) for p in background)
+    time.sleep(6)
+    alone = (sum(acked(p) for p in background) - first) / 750
+    print(f"    background uploads alone get {alone:.0f} kbit/s")
+    check("alone, they have the line", True, alone > 550)
+
+service.send_signal(signal.SIGTERM)
+check("it ends when told", 0, service.wait(5))
+left = sh("tc qdisc show; nft list tables")
+check("and leaves no cap and no rule", False, "cake" in left or "slow_line" in left)
+check("the network's cap is remembered", True, "cap" in (scratch / "state" / "networks.json").read_text())
+for p in [*uploads, *background, service]:
+    p.kill()
+finish()

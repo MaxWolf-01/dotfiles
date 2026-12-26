@@ -180,6 +180,13 @@ off; it turns the dot amber instead.
 The watcher also publishes the exit node's state, shown as a dot in the top bar
 by the GNOME extension in `desktop/vpn-dot`.
 
+## Slow line
+
+`slow-line` (`bin/slow-line`) keeps the internet usable where the upload is slow:
+it finds and follows an upload cap and serves background uploads last, inside the
+VPN too. `slow-line top` shows who is uploading. `on` takes a YubiKey touch.
+`slow-line --help` says how it works.
+
 ## Monitoring
 
 Scheduled jobs record every run in `~/logs/runs/<unit>.jsonl` (`bin/run-log`)

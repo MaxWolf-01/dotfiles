@@ -1,0 +1,823 @@
+#!/usr/bin/python3 -I
+"""Keep the internet usable on a line whose upload is slow.
+
+A full upload makes everything wait in the router's queue: names stop resolving, pages and Claude sessions hang. While
+slow-line is on it keeps the upload just under what the line carries, so the queue forms on this machine, where every
+connection gets its turn and background work goes last.
+
+Usage: slow-line on [--rate KBIT]   start; asks sudo once, unless it runs already
+       slow-line off                stop, and leave nothing behind
+       slow-line status [--json]    the cap, the ping and what the line was found to carry
+       slow-line top [--once]       who is uploading and downloading, live
+
+on      finds the cap by itself and follows the line: when the ping rises while this machine uploads, it lets the
+        router's queue drain, reads the line's speed from how fast it drains, and caps the upload under that; while the
+        ping stays low it tries a little more. A line that never fills is never capped. Each network (wifi by name and
+        router) starts from what was found there last. It stays on across networks until `off` or a reboot.
+        --rate KBIT holds one cap instead, on this network; `on` without it goes back to finding it.
+top     up and down are KB/s. `waiting` is KB a program has handed over and the line has not taken yet: a Claude session
+        with a high number is stalled on its upload. `lane` says "low" for what goes last. --once prints one sample.
+
+Goes last, by itself: `claude -p` runs, rsync, restic and rclone with the ssh they run in, what a systemd timer started,
+and all that runs in the user slice netbulk.slice (`systemd-run --user --scope --slice=netbulk.slice COMMAND`). It uses
+the whole line whenever nothing else wants it.
+
+With a Tailscale exit node on, the same holds for the programs inside the tunnel. Downloads are not capped.
+
+JSON schema (status --json):
+
+    {"on": "bool", "network": "str", "device": "str", "phase": "open|draining|holding|fixed", "cap_kbit": "int|null",
+     "line_kbit": "int|null", "sent_kbit": "int", "ping_ms": "float|null", "idle_ping_ms": "float|null"}
+
+Exit codes: 0 done, 1 it could not, 2 usage; `status` exits 3 when it is off.
+"""
+
+import json
+import os
+import pwd
+import re
+import select
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+from collections import deque
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+UNIT = "slow-line"
+RUN = Path(os.environ.get("SLOW_LINE_RUN", "/run/slow-line"))
+STATE = Path(os.environ.get("SLOW_LINE_STATE", "/var/lib/slow-line"))
+TARGET = os.environ.get("SLOW_LINE_TARGET", "1.1.1.1")
+TUNNEL = "tailscale0"
+PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+# --- Finding the cap: values in, a cap out ---------------------------------------------------------------------------
+
+TICK = 0.25  # seconds between two looks
+QUEUED = 35  # ms over the idle ping that count as a queue in the router, beside the packet a ping waits for
+PACKET = 12.1  # kbit, the largest packet
+FLOOR = 100  # kbit/s, the lowest cap
+UNDER = 0.9  # of what the line carries, the cap
+DRAIN_MOST = 25  # seconds
+QUIET = 60  # seconds a queue this machine does not make is left alone
+FIRST_TRY, LAST_TRY = 10, 160  # seconds a cap stands before more is tried, doubled each time the line proved no faster
+
+
+@dataclass(frozen=True)
+class Answer:
+    """A ping that came back: when it went out and when it was heard."""
+
+    sent: float
+    heard: float
+
+    @property
+    def ms(self) -> float:
+        return (self.heard - self.sent) * 1000
+
+
+@dataclass(frozen=True)
+class Look:
+    """One look at the line: when, the kbit sent since some start, the ping (None: no answer), and the answers new to it."""
+
+    at: float
+    total: float
+    ping: float | None
+    answers: tuple[Answer, ...] = ()
+
+
+@dataclass
+class Finder:
+    """Finds and follows the cap. `cap` is what the upload may be at now, in kbit/s, None for no cap.
+
+    How it reads the line's speed: a router's queue is first in, first out, and while it is not empty the line sends at
+    its full speed. So between the answers to two pings that both queued, the line sent just what this machine had sent
+    between those two pings."""
+
+    cap: float | None = None
+    idle: float | None = None
+    line: float | None = None  # what the line was last found to carry
+    phase: str = "open"
+    looks: deque = field(default_factory=lambda: deque(maxlen=int(40 / TICK)))
+    answers: deque = field(default_factory=lambda: deque(maxlen=int(40 / TICK)))
+    idle_fell: float = 0  # when the idle ping last proved lower
+    began: float = 0  # the drain
+    since: float = 0  # the cap in force during it
+    guess: float | None = None
+    before: float | None = None  # the cap it started from
+    quiet_until: float = 0
+    next_try: float = 0
+    patience: float = FIRST_TRY
+    step: float = 0.02
+
+    def __post_init__(self):
+        if self.cap:
+            self.phase = "holding"
+
+    def sent(self, seconds: float = 3) -> float:
+        """The upload of the last seconds, in kbit/s."""
+        if len(self.looks) < 2:
+            return 0.0
+        first = self.looks[max(0, len(self.looks) - 1 - int(seconds / TICK))]
+        last = self.looks[-1]
+        return (last.total - first.total) / max(TICK, last.at - first.at)
+
+    def standing(self) -> float:
+        """The queue in ms: how far even the best of the last second's pings was over the idle one. A single packet ahead
+        of a ping delays that ping, and only a queue delays them all."""
+        pings = [look.ping for look in list(self.looks)[-int(1 / TICK):] if look.ping is not None]
+        return min(pings) - self.idle if pings and self.idle is not None else 0.0
+
+    def queued_ms(self) -> float:
+        """How far over the idle ping a queue begins. At 100 kbit/s one packet alone holds a ping up for 120 ms."""
+        return QUEUED + (1000 * PACKET / self.cap if self.cap else 0)
+
+    def total_at(self, at: float) -> float:
+        """The kbit sent by a moment, between two looks on the line through both."""
+        after = None
+        for look in reversed(self.looks):
+            if look.at <= at:
+                return look.total + ((after.total - look.total) * (at - look.at) / (after.at - look.at) if after else 0)
+            after = look
+        return after.total if after else 0.0
+
+    def carried(self, since: float) -> float | None:
+        """What the line carried, read from pings sent after `since`, where they allow it: from the first that queued to
+        the last before the queue was empty, since an empty queue lets the line rest."""
+        queued = []
+        for answer in self.answers:
+            if answer.sent < since:
+                continue
+            if answer.ms > (self.idle or 0) + self.queued_ms():
+                queued.append(answer)
+            elif queued:
+                break
+        if not queued or queued[-1].heard - queued[0].heard < 0.8:
+            return None
+        kbit = self.total_at(queued[-1].sent) - self.total_at(queued[0].sent)
+        return max(1.0, kbit / (queued[-1].heard - queued[0].heard))
+
+    def see(self, look: Look) -> float | None:
+        self.looks.append(look)
+        self.answers.extend(look.answers)
+        if look.ping is None:
+            return self.cap
+        fresh = self.idle is None
+        self.learn_idle(look)
+        queue = self.standing()
+        if self.phase == "draining":
+            self.draining(look, queue)
+        elif look.at >= self.quiet_until and self.busy() and (queue > self.queued_ms() or (fresh and look.ping > 300)):
+            self.start_drain(look)
+        elif self.phase == "holding":
+            self.try_more(look, queue)
+        return self.cap
+
+    def busy(self) -> bool:
+        return self.sent() > (0.6 * self.cap if self.cap else FLOOR)
+
+    def learn_idle(self, look: Look) -> None:
+        """The idle ping falls at once and rises slowly, and only while this machine sends little: a line whose idle ping
+        changed is learned, a queue is not taken for one."""
+        if self.idle is None or look.ping < self.idle:
+            if self.idle is None or look.ping < self.idle - 5:
+                self.idle_fell = look.at
+            self.idle = look.ping
+        elif self.phase != "draining" and self.sent() < FLOOR / 2:
+            self.idle += (look.ping - self.idle) * TICK / 30
+
+    def start_drain(self, look: Look) -> None:
+        sent = self.sent()
+        self.before, self.phase, self.began = self.cap, "draining", look.at
+        self.guess = min(self.carried(look.at - 6) or sent, sent)
+        self.slow_to(self.guess / 2, look)
+
+    def slow_to(self, cap: float, look: Look) -> None:
+        self.cap, self.since = max(FLOOR, cap), look.at
+
+    def draining(self, look: Look, queue: float) -> None:
+        after = [a for a in self.answers if a.sent >= self.since]  # those before it tell of the queue as it was
+        if after and queue < self.queued_ms() / 2 and look.at - self.idle_fell > 1.5:
+            return self.hold(look)
+        read = self.carried(self.since)
+        if read:
+            self.guess = read
+            if self.cap > 0.7 * read and self.cap > FLOOR and queue > 5 * QUEUED:
+                return self.slow_to(read / 2, look)
+        if after and after[-1].heard - after[0].heard > 4 and after[-1].ms > 0.9 * after[0].ms:
+            return self.leave_alone(look)  # half of it is held back, and the queue is as long: others fill it
+        if look.at - self.began > DRAIN_MOST:
+            return self.hold(look) if after else self.leave_alone(look)  # no answer at all is an outage, not a queue
+        return None
+
+    def hold(self, look: Look) -> None:
+        line = max(FLOOR, self.guess)
+        same = self.line and abs(line - self.line) < 0.2 * self.line
+        self.patience = min(LAST_TRY, 2 * self.patience) if same else FIRST_TRY
+        self.line, self.cap, self.phase, self.step = line, max(FLOOR, UNDER * line), "holding", 0.02
+        self.next_try = look.at + self.patience
+
+    def leave_alone(self, look: Look) -> None:
+        self.cap, self.phase = self.before, "holding" if self.before else "open"
+        self.quiet_until = self.next_try = look.at + QUIET
+
+    def try_more(self, look: Look, queue: float) -> None:
+        """More, while the cap is really used and no queue forms: a little at first and rarely, and in growing steps once
+        the cap has passed what the line was found to carry, since the line is a faster one then."""
+        if look.at < self.next_try or queue > self.queued_ms() / 2 or self.sent() < 0.8 * self.cap:
+            return
+        self.cap *= 1 + self.step
+        if self.line and self.cap > 1.05 * self.line:
+            self.line, self.patience = self.cap, FIRST_TRY
+            self.step = min(0.15, 1.5 * self.step)
+        self.next_try = look.at + 3
+
+
+# --- What goes last --------------------------------------------------------------------------------------------------
+
+COPIERS = {"rsync", "restic", "rclone"}
+UNIT_DIRS = ["/etc/systemd/system", "/usr/lib/systemd/system", "/etc/systemd/user", "/usr/lib/systemd/user"]
+
+
+@dataclass(frozen=True)
+class Process:
+    args: tuple[str, ...]
+    parent: int
+    cgroup: str
+
+    @property
+    def name(self) -> str:
+        # Some programs, a browser's helpers and sshd among them, write one line of text over their arguments.
+        return os.path.basename(re.split(r" -|: ", self.args[0])[0]) if self.args else ""
+
+
+def goes_last(pid: int, table: dict[int, Process], timed: set[str]) -> bool:
+    """Whether a process is background work. `table` is every process, `timed` the units a timer starts."""
+    process = table.get(pid)
+    if not process:
+        return False
+    if process.name in COPIERS or (process.name == "claude" and "-p" in process.args):
+        return True
+    unit = process.cgroup.rsplit("/", 1)[-1]
+    if "/netbulk.slice" in process.cgroup or unit in timed:
+        return True
+    if process.name == "ssh":  # what rsync runs
+        return (parent := table.get(process.parent)) is not None and parent.name in COPIERS
+    if process.name.startswith("sshd"):  # another machine's rsync, which reads from here
+        near = {pid} | {p for p, it in table.items() if it.parent == pid}
+        return any(it.name in COPIERS for it in table.values() if it.parent in near)
+    return False
+
+
+def read(path) -> str:
+    try:
+        return Path(path).read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def processes() -> dict[int, Process]:
+    table = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        stat = read(f"/proc/{entry}/stat").rpartition(")")[2].split()
+        if stat:
+            args = tuple(read(f"/proc/{entry}/cmdline").rstrip("\0").split("\0"))
+            table[int(entry)] = Process(args if args != ("",) else (), int(stat[1]), read(f"/proc/{entry}/cgroup").strip())
+    return table
+
+
+def timed_units(home: str, uid: int) -> set[str]:
+    dirs = [*UNIT_DIRS, f"{home}/.config/systemd/user", f"/run/user/{uid}/systemd/transient"]
+    return {path.stem + ".service" for d in dirs for path in Path(d).glob("*.timer")}
+
+
+@dataclass(frozen=True)
+class Connection:
+    here: str
+    there: str
+    waiting: int
+    acked: int
+    received: int
+    pids: tuple[int, ...]
+
+
+def run(*command: str, check: bool = False, text: str | None = None) -> str:
+    done = subprocess.run(command, capture_output=True, text=True, input=text)
+    if check and done.returncode:
+        raise RuntimeError(f"{' '.join(command)}: {done.stderr.strip()}")
+    return done.stdout
+
+
+def connections() -> list[Connection]:
+    """Every TCP connection that leaves the machine."""
+    found = []
+    for line in run("ss", "-tnpiOH", "state", "established").splitlines():
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        here, there = (re.sub(r"%[^:\]]+", "", field).rsplit(":", 1)[0] for field in fields[2:4])
+        if here == there or there.startswith(("127.", "[::1]", "[::ffff:127.")):  # to itself, by any of its addresses
+            continue
+        count = lambda key: int((re.search(rf"\b{key}:(\d+)", line) or (0, 0))[1])
+        found.append(Connection(fields[2], fields[3], int(fields[1]), count("bytes_acked"), count("bytes_received"),
+                                tuple(int(pid) for pid in re.findall(r"pid=(\d+)", line))))
+    return found
+
+
+# --- The kernel's side: CAKE holds the cap, nftables marks what goes last --------------------------------------------
+
+# A packet whose priority is <CAKE's handle>:1 goes to CAKE's first class, which diffserv3 serves last (tc-cake(8), PRIORITY
+# QUEUE PARAMETERS). The packet itself is not changed.
+RULES = """
+table inet slow_line {
+    set last4 { type ipv4_addr . inet_service . inet_service; }
+    set last6 { type ipv6_addr . inet_service . inet_service; }
+    chain output {
+        type filter hook output priority mangle; policy accept;
+        ip daddr . tcp sport . tcp dport @last4 meta priority set ca:1
+        ip6 daddr . tcp sport . tcp dport @last6 meta priority set ca:1
+    }
+}
+"""
+
+
+WRAPPED = 74  # bytes the tunnel adds to every packet: Ethernet 14, IPv4 20, UDP 8, WireGuard 32
+
+
+def set_cap(device: str, kbit: float | None) -> None:
+    """CAKE as the device's queue, at a cap or at none, under the handle RULES names. ack-filter drops an acknowledgement
+    that a later one in the queue makes needless: a fast download's own fill a good part of a slow upload."""
+    rate = ["bandwidth", f"{round(kbit)}kbit"] if kbit else ["unlimited"]
+    run("tc", "qdisc", "replace", "dev", device, "root", "handle", "ca:", "cake", *rate, "diffserv3", "ack-filter",
+        "overhead", str(WRAPPED if device == TUNNEL else 0), check=True)
+
+
+def clear(device: str) -> None:
+    run("tc", "qdisc", "del", "dev", device, "root")
+
+
+def mark(last: list[Connection]) -> None:
+    """These connections go last from now on, and no others."""
+    keys = {"last4": set(), "last6": set()}
+    for c in last:
+        port, (there, to) = c.here.rsplit(":", 1)[1], c.there.rsplit(":", 1)
+        address = there.strip("[]").split("%")[0].removeprefix("::ffff:")
+        keys["last6" if ":" in address else "last4"].add(f"{address} . {port} . {to}")
+    lines = [f"flush set inet slow_line {name}" for name in keys]
+    lines += [f"add element inet slow_line {name} {{ {', '.join(sorted(every))} }}" for name, every in keys.items() if every]
+    run("nft", "-f", "-", text="\n".join(lines))
+
+
+@dataclass(frozen=True)
+class Network:
+    device: str
+    name: str  # what a person calls it
+    gateway: str
+    router: str  # the gateway's hardware address, "" until the machine has spoken to it
+
+    @property
+    def key(self) -> str:
+        return f"{self.name} {self.router or self.gateway}"
+
+    def still(self, before: "Network | None") -> bool:
+        """Whether this is the network seen before, whose router may be unknown for a moment."""
+        return before is not None and replace(self, router=self.router or before.router) == before
+
+
+def network() -> Network | None:
+    """The network traffic leaves by when no tunnel is in the way."""
+    route = re.search(r"^default via (\S+) dev (\S+)", run("ip", "-4", "route", "show", "table", "main"), re.M)
+    if not route:
+        return None
+    gateway, device = route.groups()
+    router = re.search(r"lladdr (\S+)", run("ip", "neigh", "show", gateway, "dev", device))
+    wifi = os.path.exists(f"/sys/class/net/{device}/wireless") and shutil.which("iw")
+    ssid = wifi and re.search(r"^\s*SSID: (.+)$", run("iw", "dev", device, "link"), re.M)
+    return Network(device, ssid[1] if ssid else device, gateway, router[1] if router else "")
+
+
+class Pinger:
+    """One ping per look, past any tunnel. The answer is the last ping's time, or how long the oldest unanswered one has
+    waited where that is longer, so a queue of seconds shows before its first ping comes back."""
+
+    LOST = 30  # seconds: more than any router queues
+
+    def __init__(self, device: str):
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode())
+        self.socket.setblocking(False)
+        self.id, self.number, self.sent, self.last, self.heard = os.getpid() & 0xFFFF, 0, {}, None, 0.0
+        self.answers: list[Answer] = []
+
+    def send(self) -> None:
+        self.number = (self.number + 1) & 0xFFFF
+        packet = lambda check: struct.pack("!BBHHH", 8, 0, check, self.id, self.number)
+        total = sum(struct.unpack("!4H", packet(0)))
+        total = (total & 0xFFFF) + (total >> 16)
+        try:
+            self.socket.sendto(packet(~total & 0xFFFF), (TARGET, 0))
+            self.sent[self.number] = time.monotonic()
+        except OSError:
+            pass  # no route for a moment, as between two networks
+
+    def hear(self) -> None:
+        while True:
+            try:
+                data = self.socket.recv(512)
+            except OSError:
+                return
+            kind, _, _, ident, number = struct.unpack("!BBHHH", data[(data[0] & 15) * 4:][:8])
+            if kind == 0 and ident == self.id and number in self.sent:
+                now = time.monotonic()
+                self.answers.append(Answer(self.sent[number], now))
+                self.last, self.heard = self.answers[-1].ms, now
+                # Pings answer in the order they went, so one sent before this and still out is lost.
+                at = self.sent[number]
+                self.sent = {n: t for n, t in self.sent.items() if t > at}
+
+    def ping(self) -> float | None:
+        now = time.monotonic()
+        self.sent = {n: t for n, t in self.sent.items() if now - t < self.LOST}
+        waited = (now - min(self.sent.values())) * 1000 if self.sent else 0
+        if self.last is None or now - self.heard > self.LOST:
+            return waited or None
+        return max(self.last, waited if waited > 2 * self.last + 50 else 0)
+
+    def news(self) -> tuple[Answer, ...]:
+        """The answers heard since this was last asked."""
+        heard, self.answers = tuple(self.answers), []
+        return heard
+
+    def close(self) -> None:
+        self.socket.close()
+
+
+# --- The service, as root --------------------------------------------------------------------------------------------
+
+
+def known() -> dict:
+    try:
+        return json.loads(read(STATE / "networks.json"))
+    except ValueError:
+        return {}
+
+
+def remember(net: Network, finder: Finder) -> None:
+    if finder.line and finder.phase == "holding":
+        found = known() | {net.key: {"cap": round(finder.cap), "line": round(finder.line), "idle": round(finder.idle, 1)}}
+        write(STATE / "networks.json", found)
+
+
+def write(path: Path, value) -> None:
+    fresh = path.with_suffix(".new")
+    fresh.write_text(json.dumps(value))
+    fresh.replace(path)
+
+
+class Service:
+    def __init__(self, uid: int, rate: float | None):
+        self.uid, self.home, self.rate = uid, pwd.getpwuid(uid).pw_dir, rate
+        self.net, self.finder, self.pinger, self.caps = None, Finder(), None, {}
+        self.counted = 0
+        self.fixed_on: Network | None = None  # a cap of --rate is one network's
+        self.over = False
+        self.control = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        (RUN / "control").unlink(missing_ok=True)
+        self.control.bind(str(RUN / "control"))
+        os.chmod(RUN / "control", 0o666)  # who may speak is checked by user id
+        self.control.listen()
+
+    def join(self, net: Network | None) -> None:
+        """Start over on another network, from what was found there last."""
+        self.leave()
+        self.net = net
+        if not net:
+            return
+        if self.rate and not net.still(self.fixed_on):
+            self.rate = None if self.fixed_on else self.rate
+        self.fixed_on = net
+        last = known().get(net.key, {})
+        self.finder = Finder(cap=last.get("cap"), line=last.get("line"), idle=last.get("idle"))
+        self.pinger = Pinger(net.device)
+        self.apply()
+        print(f"on {net.name} ({net.device}), starting at {self.say_cap()}", flush=True)
+
+    def leave(self) -> None:
+        if self.net:
+            remember(self.net, self.finder)
+            self.pinger.close()
+        for device in self.caps:
+            clear(device)
+        self.net, self.caps = None, {}
+
+    def say_cap(self) -> str:
+        cap = self.rate or self.finder.cap
+        return f"{cap:.0f} kbit/s" if cap else "no cap"
+
+    def apply(self) -> None:
+        """The cap on the network's device, and one a little lower inside the tunnel, so that the queue forms where the
+        programs' connections can still be told apart."""
+        cap = self.rate or self.finder.cap
+        wanted = {self.net.device: cap}
+        if os.path.exists(f"/sys/class/net/{TUNNEL}"):
+            wanted[TUNNEL] = cap and 0.95 * cap
+        for gone in self.caps.keys() - wanted.keys():
+            del self.caps[gone]
+        for device, kbit in wanted.items():
+            had = self.caps.get(device, 0)
+            if had == 0 or bool(had) != bool(kbit) or (kbit and abs(kbit - had) >= 0.01 * had):
+                try:
+                    set_cap(device, kbit)
+                    self.caps[device] = kbit
+                except RuntimeError as error:
+                    if os.path.exists(f"/sys/class/net/{device}"):
+                        raise
+                    print(error, file=sys.stderr, flush=True)  # it went away between two looks
+
+    def obey(self) -> None:
+        client, _ = self.control.accept()
+        with client:
+            uid = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+            client.settimeout(1)
+            try:
+                words = client.recv(100).decode(errors="replace").split()
+                if uid not in (0, self.uid):
+                    client.sendall(b"refused: not the user who started it")
+                elif self.over:
+                    client.sendall(b"refused: it is ending")
+                elif words == ["off"]:
+                    self.over = True
+                    client.sendall(b"ok")
+                elif len(words) == 2 and words[0] == "rate" and words[1].isdigit():
+                    self.rate, self.fixed_on = float(words[1]) or None, self.net
+                    if self.net:
+                        self.apply()
+                    write(RUN / "status.json", self.status())
+                    client.sendall(b"ok")
+                else:
+                    client.sendall(b"refused: unknown command")
+            except OSError:
+                pass
+
+    def sent_bytes(self) -> int:
+        """What the device has sent; one that is gone has sent no more than it had."""
+        self.counted = int(read(f"/sys/class/net/{self.net.device}/statistics/tx_bytes") or self.counted)
+        return self.counted
+
+    def status(self) -> dict:
+        f = self.finder
+        whole = lambda value: None if value is None else round(value)
+        return {"on": True, "network": self.net.name if self.net else "none", "device": self.net.device if self.net else "",
+                "phase": "fixed" if self.rate else f.phase, "cap_kbit": whole(self.rate or f.cap), "line_kbit": whole(f.line),
+                "sent_kbit": round(f.sent()), "ping_ms": round(f.looks[-1].ping, 1) if f.looks and f.looks[-1].ping else None,
+                "idle_ping_ms": round(f.idle, 1) if f.idle else None}
+
+    def loop(self) -> None:
+        run("nft", "delete", "table", "inet", "slow_line")
+        run("nft", "-f", "-", text=RULES, check=True)
+        looked = marked = said = 0.0
+        phase = None
+        while not self.over:
+            now = time.monotonic()
+            if now - looked >= 2:  # iw and ip tell no one that waits, short of two netlink listeners
+                looked, net = now, network()
+                if not (net.still(self.net) if net else self.net is None):
+                    self.join(net)
+            # Reading every process costs a tenth of a second of CPU, so only while the order matters: the cap is being used.
+            if now - marked >= 3 and (cap := self.rate or self.finder.cap) and self.finder.sent() > 0.3 * cap:
+                marked, table = now, processes()
+                timed = timed_units(self.home, self.uid)
+                mark([c for c in connections() if any(goes_last(pid, table, timed) for pid in c.pids)])
+            if self.net:
+                self.pinger.send()
+            until = time.monotonic() + TICK
+            while not self.over and (left := until - time.monotonic()) > 0:
+                ready, _, _ = select.select([self.control, *([self.pinger.socket] if self.net else [])], [], [], left)
+                if self.control in ready:
+                    self.obey()
+                elif ready:
+                    self.pinger.hear()
+            if self.over:
+                break
+            if self.net:
+                self.look()
+                self.apply()
+                if self.finder.phase != phase:
+                    phase = self.finder.phase
+                    print(f"{phase} at {self.say_cap()}, line {self.finder.line or 0:.0f} kbit/s", flush=True)
+            if now - said >= 1:
+                said = now
+                write(RUN / "status.json", self.status())
+
+    def look(self) -> None:
+        look = Look(time.monotonic(), self.sent_bytes() * 8 / 1000, self.pinger.ping(), self.pinger.news())
+        if self.rate:
+            self.finder.looks.append(look)
+        else:
+            self.finder.see(look)
+
+
+def serve(uid: int, rate: float | None) -> None:
+    os.environ["PATH"] = PATH
+    for path in (RUN, STATE):
+        path.mkdir(exist_ok=True)
+        path.chmod(0o755)
+    service = Service(uid, rate)
+
+    def end(*_):
+        service.over = True
+
+    signal.signal(signal.SIGTERM, end)
+    signal.signal(signal.SIGINT, end)
+    try:
+        service.loop()
+    finally:
+        service.leave()
+        run("nft", "delete", "table", "inet", "slow_line")
+        for name in ("control", "status.json"):
+            (RUN / name).unlink(missing_ok=True)
+
+
+# --- The commands ----------------------------------------------------------------------------------------------------
+
+
+def fail(why: str, code: int = 1):
+    print(f"slow-line: {why}", file=sys.stderr)
+    sys.exit(code)
+
+
+def ask(words: str) -> str | None:
+    """The running service's answer, None where none runs."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(5)
+            client.connect(str(RUN / "control"))
+            client.sendall(words.encode())
+            return client.recv(200).decode()
+    except (FileNotFoundError, ConnectionRefusedError):
+        return None
+    except OSError as error:
+        fail(f"the service does not answer: {error}; see journalctl -u {UNIT}")
+
+
+def current() -> dict | None:
+    if not (RUN / "control").exists():
+        return None
+    try:
+        return json.loads(read(RUN / "status.json"))
+    except ValueError:
+        return None
+
+
+def within(seconds: float, holds) -> bool:
+    """Whether something of the service's comes true in time."""
+    deadline = time.monotonic() + seconds
+    while not holds():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def turn_on(rate: int | None) -> None:
+    answer = ask(f"rate {rate or 0}")
+    if answer not in (None, "ok"):
+        fail(answer)
+    if answer is None:
+        user = pwd.getpwuid(os.getuid())
+        # Read once, at the start: no Restart, which would run as root whatever this file holds by then.
+        started = subprocess.run([
+            "sudo", "systemd-run", "--quiet", "--collect", f"--unit={UNIT}", "--description=Keep a slow line usable",
+            f"--property=ExecStopPost=-/usr/sbin/nft delete table inet slow_line",
+            "/usr/bin/python3", "-I", os.path.realpath(__file__), "serve", str(user.pw_uid), str(rate or 0)])
+        if started.returncode:
+            fail("not started: sudo or systemd-run said no, above")
+        if not within(10, current):
+            fail(f"started, and it says nothing; see journalctl -u {UNIT}")
+    show_status(False)
+
+
+def turn_off() -> None:
+    answer = ask("off")
+    if answer is None:
+        print("slow-line is off already")
+    elif answer != "ok":
+        fail(answer)
+    elif not within(10, lambda: not (RUN / "control").exists()):
+        fail(f"told to end, and it has not; see journalctl -u {UNIT}")
+    else:
+        print("slow-line is off")
+
+
+def paint(code: str, text: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if sys.stdout.isatty() and not os.environ.get("NO_COLOR") else text
+
+
+def head(status: dict | None) -> str:
+    if not status:
+        return paint("2", "slow-line is off: no cap")
+    cap = f"cap {status['cap_kbit']} kbit/s" if status["cap_kbit"] else "no cap needed so far"
+    line = f" of about {status['line_kbit']}" if status["line_kbit"] and status["phase"] != "fixed" else ""
+    ping = "no answer" if status["ping_ms"] is None else f"{status['ping_ms']:.0f} ms"
+    idle = f" ({status['idle_ping_ms']:.0f} idle)" if status["idle_ping_ms"] else ""
+    word = {"draining": "emptying the router's queue", "fixed": "fixed by --rate"}.get(status["phase"], "")
+    return "  ".join(part for part in (paint("32", status["network"]), cap + line, f"up {status['sent_kbit']} kbit/s",
+                                       f"ping {ping}{idle}", paint("33", word) if word else "") if part)
+
+
+def show_status(as_json: bool) -> None:
+    status = current()
+    print(json.dumps(status or {"on": False}) if as_json else head(status))
+    if not status:
+        sys.exit(3)
+
+
+def label(pid: int | None, table: dict[int, Process]) -> str:
+    """What a person would call the process: a Claude session by its name, a service by its unit."""
+    process = table.get(pid)
+    if not process:
+        return "other users" if pid is None else "ended"
+    try:
+        cwd = os.path.basename(os.readlink(f"/proc/{pid}/cwd"))
+    except OSError:
+        cwd = "?"
+    if process.name == "claude":
+        if "-p" in process.args:
+            return f"claude -p in {cwd}"
+        try:
+            return "claude: " + (json.loads(read(os.path.expanduser(f"~/.claude/sessions/{pid}.json"))).get("name") or cwd)
+        except ValueError:
+            return f"claude in {cwd}"
+    unit = process.cgroup.rsplit("/", 1)[-1]
+    if unit.endswith(".service") and not unit.startswith("user@"):
+        return f"{process.name} ({unit.removesuffix('.service')})"
+    return f"{process.name} in {cwd}" if process.name in ("agy", "codex", "pi", "ssh", "rsync", "python", "python3") else process.name
+
+
+def sample(seconds: float) -> list[str]:
+    before, start = {(c.here, c.there): c for c in connections()}, time.monotonic()
+    time.sleep(seconds)
+    after, took, table = connections(), time.monotonic() - start, processes()
+    timed, rows = timed_units(os.path.expanduser("~"), os.getuid()), {}
+    for c in after:
+        old, pid = before.get((c.here, c.there)), c.pids[0] if c.pids else None
+        low = any(goes_last(p, table, timed) for p in c.pids)
+        row = rows.setdefault((label(pid, table), low), [0.0, 0.0, 0.0])
+        row[0] += max(0, c.acked - (old.acked if old else 0)) / took / 1000
+        row[1] += max(0, c.received - (old.received if old else 0)) / took / 1000
+        row[2] += c.waiting / 1000
+    busy = sorted(((v, k) for k, v in rows.items() if v[0] >= 0.1 or v[1] >= 0.1 or v[2] >= 1),
+                  key=lambda item: -(item[0][0] + item[0][2] / 100))
+    lines = [head(current()), "", paint("2", f"{'up':>7} {'down':>7} {'waiting':>8}  lane  who")]
+    return lines + [f"{up:7.1f} {down:7.1f} {waiting:8.0f}  {'low ' if low else '    '}  {who}" for (up, down, waiting), (who, low) in busy]
+
+
+def top(once: bool) -> None:
+    if once or not sys.stdout.isatty():
+        print("\n".join(sample(3)))
+        return
+    print("measuring ...", flush=True)
+    while True:
+        lines = sample(2)
+        width, height = os.get_terminal_size()
+        cut = lambda line: line if "\033" in line else line[:width]
+        print("\033[2J\033[H" + "\n".join(cut(line) for line in lines[:height - 1]), flush=True)
+
+
+def main(args: list[str]) -> None:
+    match args:
+        case [] | ["-h"] | ["--help"] | [_, "-h"] | [_, "--help"]:
+            print(__doc__.strip())
+        case ["on"]:
+            turn_on(None)
+        case ["on", "--rate", rate] if rate.isdigit() and int(rate) >= FLOOR:
+            turn_on(int(rate))
+        case ["on", "--rate", *_]:
+            fail(f"--rate takes a whole number of kbit/s, {FLOOR} or more", 2)
+        case ["off"]:
+            turn_off()
+        case ["status"]:
+            show_status(False)
+        case ["status", "--json"]:
+            show_status(True)
+        case ["top"]:
+            top(False)
+        case ["top", "--once"]:
+            top(True)
+        case ["serve", uid, rate] if os.geteuid() == 0:
+            serve(int(uid), float(rate) or None)
+        case _:
+            fail(f"no such command: {' '.join(args)}; slow-line --help lists them", 2)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except KeyboardInterrupt:
+        pass
