@@ -19,9 +19,8 @@ let
     text = ''
       mapfile -t known < <(yq '.services | keys | .[]' ${compose})
 
-      if [ "''${1:-}" = --help ]; then
-        cat <<USAGE
-      Usage: yapit-workers-update [<service>...]
+      case "''${1:-}" in -h | --help)
+        echo "Usage: yapit-workers-update [<service>...]
 
       Pulls the images of the named yapit workers, of all of them when none is
       named, and restarts each one whose image or settings changed.
@@ -29,10 +28,9 @@ let
 
       Services: ''${known[*]}
 
-      Example:  sudo -n yapit-workers-update kokoro-gpu yolo-gpu <<< redis://100.64.0.1:6379/0
-      USAGE
-        exit 0
-      fi
+      Example:  sudo -n yapit-workers-update kokoro-gpu yolo-gpu <<< redis://100.64.0.1:6379/0"
+        exit 0 ;;
+      esac
 
       is_known() {
         local service
