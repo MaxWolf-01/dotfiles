@@ -142,11 +142,11 @@ let
     bash coreutils gnused uv notmuch poppler-utils curl sops jq
   ]);
 
-  # The instagram-saves unit: ssh and rsync carry its store to and from pc, uv
-  # runs the script, jq builds bin/run-log's line, sops, curl and sed are what
-  # bin/alert-send needs.
+  # The instagram-saves unit: ssh and rsync carry its store to and from pc, grep
+  # picks the ledger lines pc lacks, uv runs the script, jq builds bin/run-log's
+  # line, sops, curl and sed are what bin/alert-send needs.
   instagramPath = lib.makeBinPath (with pkgs; [
-    bash coreutils openssh rsync uv jq sops curl gnused
+    bash coreutils gnugrep openssh rsync uv jq sops curl gnused
   ]);
 
   # hv fetch is node running the hypervisor's own TypeScript, and ssh with the
