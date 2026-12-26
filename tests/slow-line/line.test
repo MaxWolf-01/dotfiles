@@ -19,6 +19,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -90,7 +91,12 @@ def give():
             while True: c.sendall(bytes(65536))
         except OSError: pass
 threading.Thread(target=give, daemon=True).start()
-s = socket.create_server(("", 9000), backlog=50)
+def answer():
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.bind(("", 9002))
+    while True: u.sendto(*u.recvfrom(100))
+threading.Thread(target=answer, daemon=True).start()
+s = socket.create_server(("", 9000), backlog=200)
 def eat(c):
     try:
         while c.recv(65536): pass
@@ -110,11 +116,14 @@ tun = os.open("/dev/net/tun", os.O_RDWR)
 fcntl.ioctl(tun, 0x400454CA, struct.pack("16sH", sys.argv[1].encode(), 0x1001))  # TUNSETIFF, IFF_TUN | IFF_NO_PI
 out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 out.bind(("", 41641))
+peer = (sys.argv[2], 41641)
 while True:
     for ready in select.select([tun, out], [], [])[0]:
         try:
-            if ready is out: os.write(tun, out.recv(2000)[32:])
-            else: out.sendto(bytes(32) + os.read(tun, 2000), (sys.argv[2], 41641))  # as many bytes as WireGuard adds
+            if ready is out:
+                data, peer = out.recvfrom(2000)  # the other end may have moved, which WireGuard follows too
+                os.write(tun, data[32:])
+            else: out.sendto(bytes(32) + os.read(tun, 2000), peer)  # as many bytes as WireGuard adds
         except OSError: pass  # the device is not up yet
 """
 (scratch / "send.py").write_text(SEND)
@@ -167,30 +176,57 @@ def settled(what, low, high, seconds):
 
 
 def router_pings(seconds):
-    """slow-line's own pings, which wait in the router's queue and pass this machine's."""
+    """slow-line's own pings, which wait in the router's queue and pass this machine's. It says one a second."""
     times = []
-    for _ in range(seconds * 4):
+    for _ in range(seconds):
         times.append(status().get("ping_ms") or 9999)
-        time.sleep(0.25)
+        time.sleep(1)
     return times
+
+
+def asked(address, udp=False):
+    """Seconds until a new connection stands, or a question of one packet is answered, as a name being looked up is. 3 where
+    it fails."""
+    began = time.monotonic()
+    try:
+        if not udp:
+            socket.create_connection((address, 9001), timeout=3).close()
+            return time.monotonic() - began
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as question:
+            question.settimeout(3)
+            question.sendto(b"?", (address, 9002))
+            question.recv(100)
+            return time.monotonic() - began
+    except OSError:
+        return 3.0
 
 
 def served(what, line_kbit, seconds=8, ping=pings):
     """The ping and the cap over some seconds. The cap is tried a little over the line now and then, which costs a moment
     of queue: too high for a moment is cheap, and too low for long is what this must never be."""
+    caps, over = [], threading.Event()
+
+    def watch():
+        while not over.wait(0.5):
+            caps.append(status().get("cap_kbit") or 0)
+
+    watching = threading.Thread(target=watch)
+    watching.start()
     times = sorted(ping(seconds))
-    s = status()
+    over.set()
+    watching.join()
+    cap = statistics.median(caps)
     median, late = statistics.median(times), times[int(len(times) * 0.9)]
-    print(f"    {what}: ping median {median:.0f} ms, 90th percentile {late:.0f} ms, cap {s.get('cap_kbit')} of {line_kbit}")
+    print(f"    {what}: ping median {median:.0f} ms, 90th percentile {late:.0f} ms, cap mostly {cap:.0f} of {line_kbit}")
     check(f"{what}: the ping is mostly within 50 ms of its idle 40", True, median < 90)
     check(f"{what}: and nine pings in ten take under 250 ms", True, late < 250)
-    check(f"{what}: the cap is 65 to 115 % of the line", True, 0.65 * line_kbit <= (s.get("cap_kbit") or 0) <= 1.15 * line_kbit)
+    check(f"{what}: the cap is mostly 65 to 105 % of the line", True, 0.65 * line_kbit <= cap <= 1.05 * line_kbit)
 
 
 scenario = sys.argv[-1]
 if scenario == "deep":
     line(300)  # 13 s of queue
-if scenario != "tunnel":
+if scenario not in ("tunnel", "switch"):
     sh("ip link add tailscale0 type dummy; ip link set tailscale0 up")
 else:
     # A tunnel to the server run by a program, as Tailscale's is: outside, all of it is one connection.
@@ -250,24 +286,27 @@ elif scenario == "switch":
     sh("ip route replace default via 10.4.0.1 dev up1; ip link set up0 down")
     uploads += [upload() for _ in range(40)]
     until(lambda: status().get("network") not in (None, before), "it sees the new network", within=10)
-    slow = []
-    for i in range(50):  # short new connections, as names being looked up are
-        began = time.monotonic()
-        try:
-            socket.create_connection(("10.2.0.2", 9001), timeout=3).close()
-        except OSError:
-            pass
-        slow.append(time.monotonic() - began)
+    ways = {"a new connection": ("10.2.0.2", False), "a name looked up": ("10.2.0.2", True), "a name looked up in the tunnel": ("10.3.0.1", True)}
+    time.sleep(5)
+    slow = {way: [] for way in ways}
+    for _ in range(25):
+        for way, how in ways.items():
+            slow[way].append(asked(*how))
         time.sleep(0.4)
-    late = sorted(slow[15:])
-    print(f"    after the switch a new connection takes {1000 * late[len(late) // 2]:.0f} ms, one in ten over {1000 * late[int(len(late) * 0.9)]:.0f}")
-    check("from 6 s after the switch, nine new connections in ten are made within 400 ms", True, late[int(len(late) * 0.9)] < 0.4)
+    for way, times in slow.items():
+        times.sort()
+        print(f"    after the switch, {way} takes {1000 * times[len(times) // 2]:.0f} ms, one in ten over {1000 * times[int(len(times) * 0.9)]:.0f}")
+        check(f"from 6 s after the switch, {way} takes under 400 ms nine times in ten", True, times[int(len(times) * 0.9)] < 0.4)
     check("the old network has no cap left", False, "cake" in sh("tc qdisc show dev up0"))
     settled("a cap for the new line, and not the old one's", 2400, 4000, 60)
 elif scenario == "crowd":
     # Eighty uploads taking turns hold any other packet up by themselves: at a fixed cap of 800, `ping` takes 700 ms. So
     # this asks for the router's queue alone.
-    served("eighty connections, after a start at 100 kbit/s", 1000, ping=router_pings)
+    served("eighty connections, after a remembered 100 kbit/s", 1000, ping=router_pings)
+    times = sorted(asked("10.2.0.2") for _ in range(20))
+    print(f"    a new connection beside them takes {1000 * times[10]:.0f} ms, one in ten over {1000 * times[18]:.0f}")
+    check("beside eighty uploads nine new connections in ten are made within 400 ms", True, times[18] < 0.4)
+    check("all eighty uploads still run", [None] * 80, [p.poll() for p in uploads])
 elif scenario == "deep":
     served("switched on behind 13 s of queue", 300)
 elif scenario == "background":

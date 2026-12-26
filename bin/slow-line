@@ -71,7 +71,7 @@ QUIET = 30  # seconds a queue this machine does not make is left alone
 FIRST_TRY, LAST_TRY = 10, 80  # seconds a cap stands before more is tried, doubled each time the line proved no faster
 HARM = 12  # seconds of bad pings under a cap, after which the cap goes, whatever they come from
 REAL = 120  # ms a queue has to reach before the line's speed is read from it: less is a busy radio as often as a queue
-MOVING = 150  # ms a second a queue gets shorter by, at least, when this machine makes it and holds back; less is jitter
+MOVING = 150  # ms a second a queue changes by, at least, when it is this machine that fills or drains it; less may be others
 
 
 @dataclass(frozen=True)
@@ -124,6 +124,7 @@ class Finder:
     next_try: float = 0
     patience: float = FIRST_TRY
     step: float = 0.03
+    stood: float | None = None  # the last cap that was used whole and made no queue
     fine_at: float | None = None  # when the ping was last good
     best: float = 0  # the most the line was found to carry lately
 
@@ -159,10 +160,10 @@ class Finder:
             after = look
         return after.total if after else 0.0
 
-    def carried(self, since: float, empty: float | None = None, moving: float = 0) -> float | None:
-        """What the line carried, read from pings sent after `since`, where they allow it: from the first that queued to
-        the last before the queue was empty, since an empty queue lets the line rest. `empty` is the ping in ms that an
-        empty queue gives now, the idle one unless said, and `moving` how many ms a second the queue must have changed by."""
+    def carried(self, since: float, empty: float | None = None) -> tuple[float, float] | None:
+        """What the line carried, and by how many ms a second the queue got longer meanwhile, read from pings sent after
+        `since`, where they allow it: from the first that queued to the last before the queue was empty, since an empty
+        queue lets the line rest. `empty` is the ping in ms that an empty queue gives now, the idle one unless said."""
         queued = []
         for answer in self.answers:
             if answer.sent < since:
@@ -173,10 +174,9 @@ class Finder:
                 break
         if not queued or queued[-1].heard - queued[0].heard < 0.8 or max(a.ms for a in queued) < (self.idle or 0) + REAL:
             return None
-        if abs(queued[0].ms - queued[-1].ms) < moving * (queued[-1].heard - queued[0].heard):
-            return None
+        took = queued[-1].heard - queued[0].heard
         kbit = self.total_at(queued[-1].sent) - self.total_at(queued[0].sent)
-        return max(1.0, kbit / (queued[-1].heard - queued[0].heard))
+        return max(1.0, kbit / took), (queued[-1].ms - queued[0].ms) / took
 
     def see(self, look: Look) -> float | None:
         self.looks.append(look)
@@ -219,8 +219,9 @@ class Finder:
 
     def start_drain(self, look: Look) -> None:
         self.before, self.phase, self.began = self.cap, "draining", look.at
-        self.guess = self.carried(look.at - 6)
-        self.slow_to((self.guess or self.sent()) / 2, look)
+        speed, longer = self.carried(look.at - 6) or (self.sent(), 0)
+        self.guess = speed if longer > MOVING else None  # one that stood still may be others'
+        self.slow_to(speed / 2, look)
 
     def slow_to(self, cap: float, look: Look) -> None:
         self.cap, self.since = max(FLOOR, cap), look.at
@@ -228,29 +229,38 @@ class Finder:
     def draining(self, look: Look, queue: float) -> None:
         after = [a for a in self.answers if a.sent >= self.since]  # those before it tell of the queue as it was
         if after and queue < self.queued_ms() / 2 and look.at - self.idle_fell > 1.5:
+            if look.at - self.began < 3:
+                self.guess = self.guess or self.hump()
             return self.hold(look)
         # Others can keep the pings slow after this machine's queue is gone. The line then rests, and what is sent is the
         # cap and not the line's speed: so only a queue that moved tells the speed, and any other asks for a lower cap, to
         # see it move.
         if after:
-            empty = min(a.ms for a in after)
-            self.guess = self.carried(self.since, empty, MOVING) or self.guess
-            read = self.carried(self.since)
-            if read and self.cap > 0.7 * read and self.cap > FLOOR and queue > 5 * QUEUED:
-                return self.slow_to(read / 2, look)
+            speed, longer = self.carried(self.since, min(a.ms for a in after)) or (None, 0)
+            if speed and (longer < -MOVING or longer > 0):
+                self.guess = speed if longer < 0 else None  # it still grew: what was read before was not this machine's
+            speed, _ = self.carried(self.since) or (None, 0)
+            if speed and self.cap > 0.7 * speed and self.cap > FLOOR and queue > 5 * QUEUED:
+                return self.slow_to(speed / 2, look)
         # Half of it is held back, so a queue of this machine's gets shorter by the second. One that does not is made by
         # others, or by nothing a cap can help; one that did and stopped has left only theirs.
         if self.flat(after, look.at):
-            if max(a.ms for a in after) - min(a.ms for a in after) < 2 * REAL:
+            if after[0].ms - min(a.ms for a in after) < 2 * REAL:
                 return self.leave_alone(look)
             theirs = queue > self.queued_ms()
             self.hold(look)
             if theirs:
                 self.quiet_until, self.others = look.at + QUIET, queue
             return None
-        if look.at - self.began > (DRAIN_MOST if after else 20):
+        if look.at - self.began > DRAIN_MOST or (not after and look.at - self.since > 20):
             return self.leave_alone(look)
         return None
+
+    def hump(self) -> float | None:
+        """The line's speed from a queue that rose and fell too fast to be read on either side alone."""
+        pings = [a.ms for a in self.answers if a.sent >= self.began - 6 and a.ms > (self.idle or 0) + self.queued_ms()]
+        read = self.carried(self.began - 6)
+        return read[0] if read and max(pings) - min(pings) > 2 * REAL else None
 
     def flat(self, after: list[Answer], now: float) -> bool:
         """Whether the pings got no better over the last four seconds, by the best of each half of them."""
@@ -263,15 +273,15 @@ class Finder:
         if self.guess is None:  # it was gone before it could be read: a stall of the radio, or a queue just begun
             self.cap, self.phase = self.before, "holding" if self.before else "open"
             self.next_try = look.at + 3
-            if self.before and self.line and 0.95 < self.before / self.line < 1.3:  # it had tried for more than the line has
-                self.cap, self.patience = max(FLOOR, UNDER * self.line), min(LAST_TRY, 2 * self.patience)
+            if self.before and self.stood and self.before > self.stood:  # it had tried for more than the line has
+                self.cap, self.line, self.patience = self.stood, self.stood / UNDER, min(LAST_TRY, 2 * self.patience)
                 self.next_try = look.at + self.patience
             return
         line = max(FLOOR, self.guess)
         same = self.line and abs(line - self.line) < 0.2 * self.line
         self.patience = min(LAST_TRY, 2 * self.patience) if same else FIRST_TRY
         self.best = line if same else max(line, self.best)  # read twice alike, it is what the line carries now
-        self.line, self.cap = line, max(FLOOR, UNDER * line)
+        self.line, self.cap, self.stood = line, max(FLOOR, UNDER * line), None
         # Far under what it carried a moment ago, the line is a radio's on its way back up: ask soon.
         self.next_try = look.at + (3 if line < 0.6 * self.best else self.patience)
 
@@ -294,6 +304,7 @@ class Finder:
             if self.cap < UNDER * self.best:
                 self.cap, self.next_try = min(UNDER * self.best, 1.1 * self.cap), look.at + 3
             return
+        self.stood = self.cap
         if self.cap < 0.6 * self.best:
             self.cap, self.next_try = 1.3 * self.cap, look.at + 2
             self.line = max(self.line or 0, self.cap)
