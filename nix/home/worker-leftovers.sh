@@ -59,7 +59,8 @@ docker_images() {
         [[ $tagged < $before && $tagged != 0001-* ]] || continue
         [ -z "$(docker ps --all --quiet --filter "ancestor=$id")" ] || continue
         # shellcheck disable=SC2086 # one word per tag
-        if [ -n "$dry" ] || docker image rm ${refs:-$id} >/dev/null; then
+        # A digest among the names goes with the image's last tag, and docker then fails on it as unknown.
+        if [ -n "$dry" ] || docker image rm ${refs:-$id} >/dev/null || ! docker image inspect "$id" >/dev/null 2>&1; then
             removed "image ${refs:-$id}"
         else
             problem "docker kept the image ${refs:-$id}"
