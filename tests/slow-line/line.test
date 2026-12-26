@@ -25,7 +25,7 @@ sys.stdout.reconfigure(line_buffering=True)
 HERE = Path(__file__).resolve().parent
 TOOL = HERE.parents[1] / "bin" / "slow-line"
 
-SCENARIOS = ["slower", "faster", "background", "deep"]
+SCENARIOS = ["slower", "faster", "background", "deep", "tunnel"]
 
 if "inside" not in sys.argv:
     probe = subprocess.run(["unshare", "-rnm", "true"], capture_output=True, text=True)
@@ -81,6 +81,14 @@ line(1000)
 
 SINK = """
 import socket, threading
+def give():
+    d = socket.create_server(("", 9001))
+    while True:
+        c = d.accept()[0]
+        try:
+            while True: c.sendall(bytes(65536))
+        except OSError: pass
+threading.Thread(target=give, daemon=True).start()
 s = socket.create_server(("", 9000), backlog=50)
 def eat(c):
     try:
@@ -90,10 +98,21 @@ while True:
     threading.Thread(target=eat, args=(s.accept()[0],), daemon=True).start()
 """
 SEND = """
-import socket, struct
-c = socket.create_connection(("10.2.0.2", 9000))
+import socket, struct, sys
+c = socket.create_connection((next((a for a in sys.argv[1:] if a[0].isdigit()), "10.2.0.2"), 9000))
 c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))  # killed, it drops what it had queued
 while True: c.sendall(bytes(65536))
+"""
+TUN = """
+import fcntl, os, select, socket, struct, sys
+tun = os.open("/dev/net/tun", os.O_RDWR)
+fcntl.ioctl(tun, 0x400454CA, struct.pack("16sH", sys.argv[1].encode(), 0x1001))  # TUNSETIFF, IFF_TUN | IFF_NO_PI
+out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+out.bind(("", 41641))
+while True:
+    for ready in select.select([tun, out], [], [])[0]:
+        if ready is out: os.write(tun, out.recv(2000)[32:])
+        else: out.sendto(bytes(32) + os.read(tun, 2000), (sys.argv[2], 41641))  # as many bytes as WireGuard adds
 """
 (scratch / "send.py").write_text(SEND)
 subprocess.Popen(["nsenter", "-t", str(server), "-n", "/usr/bin/python3", "-c", SINK])
@@ -102,7 +121,7 @@ until(lambda: "9000" in at(server, "ss -tlnH"), "the server listens")
 
 def upload(background=False):
     """One upload that never ends; a background one looks like `claude -p`."""
-    name, last = ("claude", " -p") if background else ("someone", "")
+    name, last = ("claude", " -p") if background else ("someone", " " + ("10.3.0.1" if scenario == "tunnel" else ""))
     return subprocess.Popen(["bash", "-c", f"exec -a {name} /usr/bin/python3 {scratch}/send.py{last}"])
 
 
@@ -156,7 +175,16 @@ def served(what, line_kbit, seconds=8, share=0.9):
 scenario = sys.argv[-1]
 if scenario == "deep":
     line(300)  # 13 s of queue
-sh("ip link add tailscale0 type dummy; ip link set tailscale0 up")
+if scenario != "tunnel":
+    sh("ip link add tailscale0 type dummy; ip link set tailscale0 up")
+else:
+    # A tunnel to the server run by a program, as Tailscale's is: outside, all of it is one connection.
+    (scratch / "tunnel.py").write_text(TUN)
+    mine = subprocess.Popen(["/usr/bin/python3", str(scratch / "tunnel.py"), "tailscale0", "10.2.0.2"])
+    theirs = subprocess.Popen(["nsenter", "-t", str(server), "-n", "/usr/bin/python3", str(scratch / "tunnel.py"), "tun0", "10.1.0.2"])
+    until(lambda: "tailscale0" in sh("ip link") and "tun0" in at(server, "ip link"), "the tunnel's two ends")
+    sh("ip addr add 10.3.0.2/24 dev tailscale0; ip link set tailscale0 mtu 1280 up")
+    at(server, "ip addr add 10.3.0.1/24 dev tun0; ip link set tun0 mtu 1280 up")
 uploads = [upload() for _ in range(3)]
 time.sleep(4 if scenario != "deep" else 12)
 check("without it, the uploads fill the router's queue", True, statistics.median(pings(2) or [9999]) > 500)
@@ -179,6 +207,18 @@ elif scenario == "faster":
     line(2000)
     settled("the cap of the faster line", 1400, 2000, 100)
     served("the line went up to 2000 kbit/s", 2000, share=0.7)  # it still tries for more, and finds the end now and then
+elif scenario == "tunnel":
+    # Small packets inside the tunnel, as a download's acknowledgements are: the tunnel's own bytes are most of each.
+    small = subprocess.Popen(["/usr/bin/python3", "-c", "import socket, time\ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+                              "while True: s.sendto(bytes(24), ('10.3.0.1', 9)); time.sleep(0.0015)"])
+    time.sleep(8)
+    inside = subprocess.run(["ping", "-i", "0.1", "-c", "150", "-W", "5", "10.3.0.1"], capture_output=True, text=True).stdout
+    lost = 150 - inside.count("time=")
+    print(f"    inside the tunnel, {lost} of 150 pings lost; {inside.splitlines()[-1]}")
+    check("inside a full tunnel one ping in fifty is lost at most", True, lost <= 3)
+    # The cap counts the whole device, of which the tunnel is kept to 95 %, so it can stand a little over the line.
+    served("beside the full tunnel", 1100, share=0.8)
+    small.kill()
 elif scenario == "deep":
     served("switched on behind 13 s of queue", 300)
 elif scenario == "background":
