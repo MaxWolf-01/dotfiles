@@ -82,7 +82,7 @@ in
   # memory ceiling in nix/nixos/agent-user.nix.
   programs.zsh.envExtra = ''
     if (( $(</proc/self/oom_score_adj) < 500 )); then echo 500 >/proc/self/oom_score_adj; fi
-  '' + builtins.readFile ./worker-claude-token.zsh;
+  '' + builtins.readFile ./worker-claude-token.zsh + builtins.readFile ./worker-disk-low.zsh;
 
   # Claude Code deletes transcripts older than cleanupPeriodDays, 30 by
   # default, and a worker's transcripts are kept for good, as max's are: the
