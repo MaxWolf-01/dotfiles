@@ -178,7 +178,8 @@
     extraGroups = [ "wheel" "networkmanager" ];
     shell = pkgs.zsh;
     linger = true;
-    initialPassword = "max"; # change with passwd after first login
+    # No password here: this file is public, and the worker users could `su max` with it.
+    # The install sets one (docs/nixos-new-machine.md, step 6).
     openssh.authorizedKeys.keys = [
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPyy5xWC5my4ZPkc7mUEPKi/SfqdUEeq12pMKo5D/D4p"
     ];
