@@ -54,7 +54,9 @@ let
   # agent's key, instead of on this laptop (`retro --help`, --place).
   placeRetros = false;
   retroEnv = [ "PATH=${retroPath}${lib.optionalString placeRetros ":${agents}/mx/bin"}" ownLogin ] # `hosts`
-    ++ lib.optional placeRetros "SSH_AUTH_SOCK=${sshAuthSock}";
+    ++ lib.optional placeRetros "SSH_AUTH_SOCK=${sshAuthSock}"
+    # Work sessions stay out of the part on how max prompts, which commits his messages (`retro --help`, --unprompted).
+    ++ [ "RETRO_UNPROMPTED=${home}/work:${home}/.claude-helferline" ];
   placed = lib.optionalString placeRetros " --place personal";
 
   # The repos ./repo-retros lists, read when this module is built, so a change to the list reaches
