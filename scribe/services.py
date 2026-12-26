@@ -11,7 +11,6 @@ import json
 import math
 import os
 import re
-from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from itertools import pairwise
@@ -120,15 +119,6 @@ def as_written(phrase: str, heard: list[str]) -> list[str]:
     return [phrase[a:b] for a, b in pairwise([0, *cuts[1:], len(phrase)])]
 
 
-def mai_language(response: dict) -> str | None:
-    """The locale most of the speech is in."""
-    spoken = Counter()
-    for p in response["phrases"]:
-        if p.get("locale"):
-            spoken[p["locale"]] += p["durationMilliseconds"]
-    return max(spoken, key=spoken.get, default=None)
-
-
 # ------------------------------------------------------------ the choice
 
 
@@ -141,7 +131,7 @@ SERVICES = {
         company="Microsoft", model="MAI-Transcribe-2.5", credentials="azure-speech",
         variables={"AZURE_SPEECH_KEY": "", "AZURE_SPEECH_REGION": "westeurope"},
         # Microsoft states 2 h and 250 MB in one place, 5 h and 500 MB in another, and less, by no figure, with speakers told apart.
-        longest=3600, file_field="audio", ask=ask_mai, words=mai_words, language=mai_language,
+        longest=3600, file_field="audio", ask=ask_mai, words=mai_words, language=lambda r: next((p["locale"] for p in r["phrases"] if p.get("locale")), None),
         charge=lambda headers, seconds: (seconds / 3600 * MAI_USD_PER_HOUR, f"at ${MAI_USD_PER_HOUR:.2f} an hour, its price in December 2026"),
         trouble="https://azure.status.microsoft says whether the service is down"),
 }
