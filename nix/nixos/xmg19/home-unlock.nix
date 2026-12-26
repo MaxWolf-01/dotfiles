@@ -21,7 +21,10 @@ let
   makeHomes = lib.concatMapStrings (user: ''
     home=$(${pkgs.getent}/bin/getent passwd ${user} | ${pkgs.coreutils}/bin/cut -d: -f6)
     group=$(${pkgs.coreutils}/bin/id -gn ${user})
-    ${pkgs.coreutils}/bin/install -d -m 700 -o ${user} -g "$group" "$home" "$home/.tmp"
+    ${pkgs.coreutils}/bin/install -d -m 700 -o ${user} -g "$group" "$home"
+    # As the user, whose home it is: root would follow a link put there in its place, and give them what it names.
+    ${pkgs.util-linux}/bin/setpriv --reuid ${user} --regid "$group" --clear-groups \
+      ${pkgs.coreutils}/bin/mkdir -p -m 700 "$home/.tmp" || echo "xmg19: no $home/.tmp, so ${user}'s programs find no temp directory" >&2
   '') homeUsers;
 
   receive = pkgs.writeShellApplication {
