@@ -628,4 +628,41 @@ in
     };
     Install.WantedBy = [ "timers.target" ];
   };
+
+  # --- What the phone's pictures show, described by Haiku ---
+  # The filter first, on the GPU in its queue: a filter that fails ends the run
+  # with nothing sent. What goes and what it may spend are the flags of
+  # `picture-describe run --help`. It runs once phone-sync has brought the day's
+  # pictures and picture-index-ship's next walk has stored them.
+
+  systemd.user.services.picture-describe = {
+    Unit = {
+      Description = "Describe the phone's new pictures, then the backlog";
+      X-SwitchMethod = "keep-old";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      # The wait for the GPU counts: another user's training run may hold it for hours.
+      TimeoutStartSec = "12h";
+      Environment = [
+        # The profile's bin comes before ~/.local/bin, so that claude is the wrapper in front of the real one.
+        "PATH=${config.home.profileDirectory}/bin:${home}/.local/bin:/run/current-system/sw/bin:${lib.makeBinPath (with pkgs; [ bash coreutils gnugrep jq uv ])}"
+        "CLAUDE_ACCOUNT_SWITCH=ignore"
+      ];
+      ExecStartPre = "/run/current-system/sw/bin/gpu-run --eta 15m --name picture-filter -- ${secrets}/scripts/picture-filter hold";
+      ExecStart = "${secrets}/scripts/picture-describe run --record";
+      Nice = 10;
+    };
+  };
+
+  systemd.user.timers.picture-describe = {
+    Unit.Description = "Daily description of the phone's pictures";
+    Timer = {
+      OnCalendar = "*-*-* 02:40:00";
+      Persistent = true;
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
 }
