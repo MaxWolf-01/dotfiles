@@ -185,7 +185,7 @@ in
         sessions = true;
         timers = "nix/home/timers.nix";
         # The laptop's GPU overheats under load.
-        workers = [ { user = "max"; isolated = false; placement = "last"; withholds = [ "gpu" ]; } ];
+        workers = [ { user = "max"; isolated = false; placement = "last"; has = [ "claude-shell" "agy-login" ]; withholds = [ "gpu" ]; } ];
       }
       {
         name = "xmg19";
