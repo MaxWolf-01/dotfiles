@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# tier: full-path (nix)
+# Build yapit-workers-update from nix/nixos/yapit-workers.nix, on a host that imports the module and has a docker that
+# only writes down how it was called, and run it. Run it directly; no framework.
+#
+# What yapit's deploy relies on: the named workers are pulled, then started, from the pinned compose file, under the
+# project name the running containers have. What pc relies on, since max's account runs it as root without a touch:
+# an argument that is no worker's name never reaches docker, nor does the caller's PATH choose the docker.
+
+set -uo pipefail
+
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+. "$repo/tests/check.sh"
+needs nix
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+export CALLS="$scratch/calls"
+
+built=$(nix build --impure --no-link --print-out-paths --expr "
+let
+  f = builtins.getFlake \"git+file://$repo\";
+  pkgs = f.inputs.nixpkgs.legacyPackages.x86_64-linux;
+  docker = pkgs.writeShellScriptBin \"docker\" ''
+    echo \"\$REDIS_URL \$HOSTNAME: \$*\" >> \"\$CALLS\"
+    [ -z \"''\${PULL_FAILS:-}\" ] || exit 1
+  '';
+  host = (f.inputs.nixpkgs.lib.nixosSystem {
+    system = \"x86_64-linux\";
+    modules = [ (f.outPath + \"/nix/nixos/yapit-workers.nix\") {
+      networking.hostName = \"box\";
+      virtualisation.docker.package = docker // { override = _: docker; };
+      system.stateVersion = \"26.05\";
+    } ];
+  }).config;
+in pkgs.linkFarm \"yapit-workers\" {
+  command = pkgs.lib.findFirst (p: pkgs.lib.getName p == \"yapit-workers-update\") null host.environment.systemPackages;
+  compose = host.environment.etc.\"yapit/docker-compose.worker.yml\".source;
+}" 2>"$scratch/err") || { fail "the module builds on a host of its own" "$(tail -20 "$scratch/err")"; finish; }
+update="$built/command/bin/yapit-workers-update"
+compose=$(readlink -f "$built/compose")
+
+# Runs the command with the Redis URL on stdin, from a clean record of docker's calls; sets rc.
+run() {
+    : >"$CALLS"
+    "$update" "$@" <<<"redis://queue:6379/0" >"$scratch/out" 2>&1
+    rc=$?
+}
+
+run kokoro-gpu yolo-gpu
+check "the named workers are pulled, then started, from the file the host shows" \
+    "0 redis://queue:6379/0 box: compose -p yapit-worker -f $compose pull kokoro-gpu yolo-gpu
+redis://queue:6379/0 box: compose -p yapit-worker -f $compose up -d kokoro-gpu yolo-gpu" "$rc $(cat "$CALLS")"
+
+run
+check "with no worker named, all are" \
+    "0 redis://queue:6379/0 box: compose -p yapit-worker -f $compose pull
+redis://queue:6379/0 box: compose -p yapit-worker -f $compose up -d" "$rc $(cat "$CALLS")"
+
+PULL_FAILS=1 run kokoro-gpu
+check "a failed pull starts nothing and fails" "1 1" "$rc $(wc -l <"$CALLS")"
+
+refuses() {
+    local what="$1"
+    shift
+    run "$@"
+    check "refuses $what, docker never called" "2 " "$rc $(cat "$CALLS")"
+}
+refuses "a service the file does not have" kokoro-gpu postgres
+refuses "an option" kokoro-gpu --file=/tmp/other.yml
+refuses "an option with a worker's name on its second line" $'--file=/tmp/other.yml\nkokoro-gpu'
+refuses "an empty name" ""
+
+: >"$CALLS"
+"$update" kokoro-gpu </dev/null >/dev/null 2>&1
+check "refuses a run without a Redis URL, docker never called" "2 " "$? $(cat "$CALLS")"
+
+mkdir "$scratch/bin"
+printf '#!/bin/sh\necho caller >>"$CALLS"\n' | tee "$scratch/bin/docker" >"$scratch/bin/yq"
+chmod +x "$scratch/bin/docker" "$scratch/bin/yq"
+PATH="$scratch/bin:$PATH" HOSTNAME=caller run kokoro-gpu
+check "neither the caller's PATH nor its HOSTNAME reaches docker" "0 0" "$rc $(grep -c caller "$CALLS")"
+
+finish
