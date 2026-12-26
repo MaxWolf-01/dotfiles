@@ -102,5 +102,8 @@ in
       fi
     '';
   };
-  systemd.tmpfiles.rules = [ "d /root/.tmp 0700 root root -" ];
+  # `nix develop -c` replaces itself with the command it runs, so nothing is left to remove the nix-shell.* directory
+  # it made, nor what the command left in it. The ages leave out a directory's access time, as ../tmp.conf does.
+  systemd.tmpfiles.rules = [ "d /root/.tmp 0700 root root -" ]
+    ++ map (user: "e ${config.users.users.${user}.home}/.tmp - - - abcmBM:3d") homeUsers;
 }

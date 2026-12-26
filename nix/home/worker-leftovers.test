@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# tier: fast
+# What worker-leftovers takes and what it leaves: checkouts by whether their run ended and their work is merged, uv
+# environments by whether anything still uses them, images by when they were last tagged. The repos are real; the
+# docker and the dispatch-ctl it calls are stand-ins that write down what they were asked to remove.
+
+set -uo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$here/../../tests/check.sh"
+needs git
+
+work=$(mktemp -d)
+trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$work"' EXIT
+export HOME=$work/home UV_CACHE_DIR=$work/uv DISPATCH_STATE=$work/state
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+mkdir -p "$HOME" "$work/bin"
+PATH=$work/bin:$PATH
+leftovers() { bash -o errexit -o nounset -o pipefail "$here/worker-leftovers.sh" "$@"; }
+
+# --- checkouts
+scratch=$DISPATCH_STATE/toy-main trees=$work/trees
+mkdir -p "$scratch" "$trees"
+for repo in code agent listed; do
+    git init -q --bare -b main "$work/$repo.git"
+    tree=$(git -C "$work/$repo.git" mktree </dev/null)
+    git -C "$work/$repo.git" update-ref refs/heads/main "$(git -C "$work/$repo.git" commit-tree -m start "$tree")"
+done
+printf 'repo=toy\nbase=main\ngit=%s\nagent=%s\nagentbase=main\nworktrees=%s\n' "$work/code.git" "$work/agent.git" "$trees" >"$scratch/config"
+cat >"$scratch/dispatch-ctl" <<'CTL'
+here=$(dirname "$0")
+# an uncommitted change; --force deletes them.
+case $1 in probe) cat "$here/probe" ;; cleanup) echo "$2" >>"$here/cleaned" ;; esac
+CTL
+
+# A run whose work its base holds, ended 8 days ago, with a repo listed beside its own two.
+run() { # <slug> <state>
+    git -C "$work/code.git" worktree add -q -b "ticket/$1" "$trees/toy-$1" main
+    git -C "$work/agent.git" worktree add -q -b "ticket/$1" "$trees/toy-$1/agent" main
+    git -C "$work/listed.git" worktree add -q -b "ticket/$1" "$trees/listed-$1" main
+    printf 'listed\t%s\tmain\t%s\n' "$work/listed.git" "$trees/listed-$1" >"$scratch/repos-$1"
+    echo "dispatch-toy-$1 $2  run=dispatch-toy-$1-1  attempts=1" >>"$scratch/probe"
+    echo "dispatch-toy-$1" >>"$scratch/manifest"
+    touch -d '-8 days' "$scratch/dispatch-toy-$1-1.log"
+}
+run merged exited
+run live running
+run fresh exited && touch "$scratch/dispatch-toy-fresh-1.status"
+run code-unmerged exited && git -C "$trees/toy-code-unmerged" commit -q --allow-empty -m work
+run report-unmerged exited && git -C "$trees/toy-report-unmerged/agent" commit -q --allow-empty -m report
+run listed-unmerged exited && git -C "$trees/listed-listed-unmerged" commit -q --allow-empty -m work
+run off-its-branch exited && git -C "$trees/toy-off-its-branch" checkout -q --detach &&
+    git -C "$trees/toy-off-its-branch" commit -q --allow-empty -m work
+
+# --- uv environments
+environment() { # <name> <last opened>
+    mkdir -p "$UV_CACHE_DIR/environments-v2/$1"
+    touch -d "$2" "$UV_CACHE_DIR/environments-v2/$1/pyvenv.cfg"
+}
+environment stale-1 '-5 days'
+environment stale-2 '-5 days'
+environment recent-3 '-1 day'
+environment open-4 '-5 days'
+VIRTUAL_ENV=$UV_CACHE_DIR/environments-v2/open-4 sleep 60 &
+
+# --- images: built from cache alone, `rebuilt` is an old image tagged today
+cat >"$work/bin/docker" <<'DOCKER'
+#!/usr/bin/env bash
+case "$1 $2" in
+    "image ls") printf 'sha256:%s\n' old rebuilt held undated digest ${STUCK:-} ;;
+    "image inspect") printf '%s\tsha256:%s\t%s\n' 2020-01-01T00:00:00Z old old:latest \
+        "$(date -u +%FT%TZ)" rebuilt rebuilt:latest 2020-01-01T00:00:00Z held held:latest \
+        0001-01-01T00:00:00Z undated undated:latest 2020-01-01T00:00:00Z digest "digest:1 digest@sha256:d"
+        [ -z "${STUCK:-}" ] || printf '%s\tsha256:%s\t%s\n' 2020-01-01T00:00:00Z stuck stuck:latest ;;
+    "ps --all") [[ $* != *sha256:held* ]] || echo a-container ;;
+    "image rm") shift 2; echo "$*" >>"$REMOVED"; [[ $* != *@* && $* != stuck* ]] ;;
+esac
+DOCKER
+chmod +x "$work/bin/docker"
+export REMOVED=$work/images-removed
+
+environments() { ls "$UV_CACHE_DIR/environments-v2" | xargs; }
+leftovers --dry-run >"$work/dry"
+check "a dry run removes nothing" "open-4 recent-3 stale-1 stale-2||" \
+    "$(environments)|$(cat "$scratch/cleaned" 2>/dev/null)|$(cat "$REMOVED" 2>/dev/null)"
+
+leftovers >"$work/out"
+check "an image whose digest went with its tag is no failure" 0 $?
+check "of the checkouts, only the ended one whose every repo is merged goes" merged "$(cat "$scratch/cleaned")"
+check "an environment opened lately or by a running program stays" "open-4 recent-3" "$(environments)"
+check "an image in a container, tagged lately or with no time recorded stays" "old:latest|digest:1" "$(paste -sd'|' "$REMOVED")"
+check "the dry run named what then went" "$(sed 's/^removed/would remove/' "$work/out")" "$(cat "$work/dry")"
+
+sed -i '/uncommitted/d' "$scratch/dispatch-ctl"
+rm "$scratch/cleaned"
+leftovers >/dev/null
+check "a dispatch-ctl that may delete uncommitted work is not asked to" no "$([ -e "$scratch/cleaned" ] && echo yes || echo no)"
+
+environment stale-5 '-5 days'
+rm "$REMOVED"
+chmod 555 "$UV_CACHE_DIR"
+leftovers >/dev/null 2>&1
+check "environments that cannot be moved fail the run, and the images still go" "1 old:latest" "$? $(head -1 "$REMOVED")"
+chmod 755 "$UV_CACHE_DIR"
+STUCK=stuck leftovers >/dev/null 2>&1
+check "an image docker keeps fails the run" 1 $?
+
+# --- the notice
+cat >"$work/bin/df" <<'DF'
+#!/bin/sh
+printf 'Avail\n  %sG\n' "$FREE"
+DF
+chmod +x "$work/bin/df"
+if command -v zsh >/dev/null; then
+    notice() { FREE=$1 zsh -f "$here/worker-disk-low.zsh" 2>&1; }
+    check "a disk with room says nothing" "" "$(notice 20)"
+    check "a nearly full one says how much is left" yes "$([[ $(notice 19) == *"19 GB free"* ]] && echo yes || echo no)"
+else
+    skipped "the low-disk notice" "zsh is not on PATH"
+fi
+finish
