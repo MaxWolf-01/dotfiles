@@ -44,8 +44,10 @@ LEVELS = {
 
 
 def web_url(url: str) -> bool:
+    """Whether the address names a web host: a browser reads https:/x as a path on the host that serves the page."""
     try:
-        return urlsplit(html.unescape(url)).scheme in ("http", "https")
+        parts = urlsplit(url)
+        return parts.scheme in ("http", "https") and bool(parts.netloc)
     except ValueError:  # such as http://[
         return False
 
@@ -54,7 +56,7 @@ class WebLinksOnly(Treeprocessor):
     def run(self, root) -> None:
         for element in root.iter():
             for attribute in ("href", "src"):
-                if not web_url(element.get(attribute, "https:")):
+                if attribute in element.attrib and not web_url(element.attrib[attribute]):
                     del element.attrib[attribute]
 
 
