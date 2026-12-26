@@ -58,9 +58,10 @@ docker_images() {
         # Docker's older image store records no time for a pull, which reads as year 1.
         [[ $tagged < $before && $tagged != 0001-* ]] || continue
         [ -z "$(docker ps --all --quiet --filter "ancestor=$id")" ] || continue
+        # A digest goes with the image's last tag, and docker fails on one it no longer knows.
+        refs=$(tr ' ' '\n' <<<"$refs" | grep -v @ | xargs) || true
         # shellcheck disable=SC2086 # one word per tag
-        # A digest among the names goes with the image's last tag, and docker then fails on it as unknown.
-        if [ -n "$dry" ] || docker image rm ${refs:-$id} >/dev/null || ! docker image inspect "$id" >/dev/null 2>&1; then
+        if [ -n "$dry" ] || docker image rm ${refs:-$id} >/dev/null; then
             removed "image ${refs:-$id}"
         else
             problem "docker kept the image ${refs:-$id}"
