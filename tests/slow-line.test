@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+# tier: fast
+"""slow-line's two judgments, with no network: the cap it finds on a line made of arithmetic, and which processes go last.
+
+The made-up line is a first-in-first-out queue in front of a fixed speed, which is what a router is; nothing in it comes
+from the code under test. tests/slow-line-line.test drives the whole command over the kernel's own queues.
+"""
+
+import sys
+from collections import deque
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from check import bin_module, check, finish  # noqa: E402
+
+tool = bin_module("slow-line")
+
+
+class Line:
+    """A line of `speed` kbit/s behind a queue of `room` kbit, `far` ms from the server. `others` is what the rest of the
+    house uploads, and `wants` what this machine would send with no cap."""
+
+    def __init__(self, speed, room=4000, far=40, others=0, wants=None):
+        self.speed, self.room, self.far, self.others = speed, room, far, others
+        self.wants, self.queue, self.now, self.total, self.pings = wants or 1.5 * speed, 0.0, 0.0, 0.0, deque()
+
+    def run(self, finder, seconds):
+        """Lets the finder hold the line for so long, and answers with the pings and caps of the last 10 s."""
+        seen = []
+        for _ in range(int(seconds / tool.TICK)):
+            sent = min(self.wants, finder.cap or self.wants) * tool.TICK
+            self.pings.append((self.now, self.now + self.far / 1000 + self.queue / self.speed))
+            self.queue = min(self.room, max(0.0, self.queue + sent + (self.others - self.speed) * tool.TICK))
+            self.now, self.total = self.now + tool.TICK, self.total + sent
+            heard = []
+            while self.pings and self.pings[0][1] <= self.now:
+                heard.append(tool.Answer(*self.pings.popleft()))
+            self.last = heard[-1].ms if heard else getattr(self, "last", None)
+            finder.see(tool.Look(self.now, self.total, self.last, tuple(heard)))
+            seen.append((self.last, finder.cap))
+        return seen[-int(10 / tool.TICK):]
+
+
+def near(speed, seen):
+    caps = [cap or 0 for _, cap in seen]
+    return 0.75 * speed <= sum(caps) / len(caps) <= 1.05 * speed
+
+
+for speed in (200, 400, 1000, 3000, 20000):
+    line, finder = Line(speed, room=4 * speed), tool.Finder()
+    line.queue = line.room
+    line.run(finder, 25)
+    seen = line.run(finder, 30)
+    check(f"a full line of {speed} kbit/s is capped near its speed within 45 s", True, near(speed, seen))
+    check(f"...and its queue is gone", True, sorted(p for p, _ in seen)[len(seen) // 2] < 90)
+
+line, finder = Line(1000), tool.Finder()
+line.run(finder, 40)
+pings = [p for _ in range(20) for p, _ in line.run(finder, 10)]
+check("over the next 200 s, one ping in twenty at most is 50 ms over the idle one", True, sorted(pings)[int(len(pings) * 0.95)] < 90)
+
+line.speed = line.wants = 400
+line.wants = 2000
+line.run(finder, 25)
+check("a line that slows to 400 is followed within 35 s", True, near(400, line.run(finder, 10)))
+line.speed, line.wants = 2000, 3000
+line.run(finder, 110)
+check("one that speeds up to 2000 is followed within 2 min", True, near(2000, line.run(finder, 10)))
+
+line, finder = Line(1000, wants=300), tool.Finder()
+line.run(finder, 60)
+check("a line that never fills is not capped", None, finder.cap)
+
+line, finder = Line(1000, others=1300, wants=150), tool.Finder()
+line.run(finder, 40)
+check("a queue the rest of the house makes does not cap this machine for good", None, finder.cap)
+
+finder = tool.Finder(cap=800, line=900, idle=40)
+check("on a network known from before, the cap stands from the first look", 800, finder.see(tool.Look(0, 0, 45)))
+check("no answer changes nothing", 800, finder.see(tool.Look(1, 0, None)))
+
+
+P = tool.Process
+table = {
+    1: P(("systemd",), 0, "/init.scope"),
+    10: P(("/home/max/.local/bin/claude", "--resume", "x"), 1, "/app.slice/tmux.scope"),
+    11: P(("/home/max/.local/bin/claude", "-p", "--model", "m"), 10, "/app.slice/tmux.scope"),
+    20: P(("/nix/store/x-rsync/bin/rsync", "-az"), 1, "/app.slice/tmux.scope"),
+    21: P(("ssh", "pc"), 20, "/app.slice/tmux.scope"),
+    22: P(("ssh", "pc"), 10, "/app.slice/tmux.scope"),
+    30: P(("sshd-session: max [priv]",), 1, "/system.slice/ssh.service"),
+    31: P(("sshd-session: max@notty",), 30, "/user.slice/session-3.scope"),
+    32: P(("rsync", "--server", "--sender"), 31, "/user.slice/session-3.scope"),
+    40: P(("sshd-session: max [priv]",), 1, "/system.slice/ssh.service"),
+    41: P(("sshd-session: max@pts/1",), 40, "/user.slice/session-4.scope"),
+    50: P(("python3", "collect"), 1, "/app.slice/mail-mirror.service"),
+    51: P(("python3", "hub"), 1, "/app.slice/container-hub.service"),
+    60: P(("curl", "x"), 1, "/user@1000.service/netbulk.slice/run-1.scope"),
+}
+for pid, what, last in [
+    (10, "a Claude session someone types in", False), (11, "claude -p", True), (20, "rsync", True), (21, "the ssh rsync runs", True),
+    (22, "any other ssh", False), (30, "the login another machine's rsync reads through, its root half", True), (31, "...and its own half", True),
+    (41, "a login someone types in", False), (50, "what a timer started", True), (51, "a service no timer starts", False),
+    (60, "what was put in netbulk.slice", True), (99, "a process that has ended", False),
+]:
+    check(f"goes last: {what}", last, tool.goes_last(pid, table, {"mail-mirror.service"}))
+
+finish()
