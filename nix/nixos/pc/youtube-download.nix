@@ -60,6 +60,8 @@ in
       NoNewPrivileges = true;
       ProtectSystem = "strict";
       ProtectHome = "tmpfs";
+      # max is tailscaled's operator, and its socket is outside the home.
+      InaccessiblePaths = [ "-/run/tailscale" ];
       BindReadOnlyPaths = [
         "${dotfiles}/backup/youtube_archive.sh"
         "${dotfiles}/bin/run-log"
