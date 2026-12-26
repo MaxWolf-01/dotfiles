@@ -64,11 +64,14 @@ PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 TICK = 0.25  # seconds between two looks
 QUEUED = 35  # ms over the idle ping that count as a queue in the router, beside the packet a ping waits for
 PACKET = 12.1  # kbit, the largest packet
-FLOOR = 100  # kbit/s, the lowest cap
+FLOOR = 150  # kbit/s, the lowest cap: under it nothing works, whatever the ping
 UNDER = 0.9  # of what the line carries, the cap
-DRAIN_MOST = 25  # seconds
-QUIET = 60  # seconds a queue this machine does not make is left alone
-FIRST_TRY, LAST_TRY = 10, 160  # seconds a cap stands before more is tried, doubled each time the line proved no faster
+DRAIN_MOST = 60  # seconds, while the queue does get shorter
+QUIET = 30  # seconds a queue this machine does not make is left alone
+FIRST_TRY, LAST_TRY = 10, 80  # seconds a cap stands before more is tried, doubled each time the line proved no faster
+HARM = 12  # seconds of bad pings under a cap, after which the cap goes, whatever they come from
+REAL = 120  # ms a queue has to reach before the line's speed is read from it: less is a busy radio as often as a queue
+MOVING = 150  # ms a second a queue changes by, at least, when it is this machine that fills or drains it; less may be others
 
 
 @dataclass(frozen=True)
@@ -99,7 +102,11 @@ class Finder:
 
     How it reads the line's speed: a router's queue is first in, first out, and while it is not empty the line sends at
     its full speed. So between the answers to two pings that both queued, the line sent just what this machine had sent
-    between those two pings."""
+    between those two pings.
+
+    A slow ping proves nothing by itself: radios stall, downloads and other people fill the line too. So the cap goes down
+    only by a speed read from a real queue that fell when this machine sent less; without one the old cap comes back.
+    A cap too high costs seconds of queue and one too low costs everything, so whatever is unsure goes up."""
 
     cap: float | None = None
     idle: float | None = None
@@ -113,9 +120,13 @@ class Finder:
     guess: float | None = None
     before: float | None = None  # the cap it started from
     quiet_until: float = 0
+    others: float = 0  # ms of queue found not to be this machine's, counted as theirs until quiet_until
     next_try: float = 0
     patience: float = FIRST_TRY
-    step: float = 0.02
+    step: float = 0.03
+    stood: float | None = None  # the last cap that was used whole and made no queue
+    fine_at: float | None = None  # when the ping was last good
+    best: float = 0  # the most the line was found to carry lately
 
     def __post_init__(self):
         if self.cap:
@@ -149,36 +160,48 @@ class Finder:
             after = look
         return after.total if after else 0.0
 
-    def carried(self, since: float) -> float | None:
-        """What the line carried, read from pings sent after `since`, where they allow it: from the first that queued to
-        the last before the queue was empty, since an empty queue lets the line rest."""
+    def carried(self, since: float, empty: float | None = None) -> tuple[float, float] | None:
+        """What the line carried, and by how many ms a second the queue got longer meanwhile, read from pings sent after
+        `since`, where they allow it: from the first that queued to the last before the queue was empty, since an empty
+        queue lets the line rest. `empty` is the ping in ms that an empty queue gives now, the idle one unless said."""
         queued = []
         for answer in self.answers:
             if answer.sent < since:
                 continue
-            if answer.ms > (self.idle or 0) + self.queued_ms():
+            if answer.ms > (self.idle or 0 if empty is None else empty) + self.queued_ms():
                 queued.append(answer)
             elif queued:
                 break
-        if not queued or queued[-1].heard - queued[0].heard < 0.8:
+        if not queued or queued[-1].heard - queued[0].heard < 0.8 or max(a.ms for a in queued) < (self.idle or 0) + REAL:
             return None
+        took = queued[-1].heard - queued[0].heard
         kbit = self.total_at(queued[-1].sent) - self.total_at(queued[0].sent)
-        return max(1.0, kbit / (queued[-1].heard - queued[0].heard))
+        return max(1.0, kbit / took), (queued[-1].ms - queued[0].ms) / took
 
     def see(self, look: Look) -> float | None:
         self.looks.append(look)
         self.answers.extend(look.answers)
+        if self.fine_at is None:
+            self.fine_at = look.at
+        if self.cap and self.phase != "draining" and look.at - self.fine_at > HARM:
+            self.let_go(look)
         if look.ping is None:
             return self.cap
         fresh = self.idle is None
         self.learn_idle(look)
+        self.best *= 0.5 ** (TICK / 600)  # half forgotten in ten minutes
         queue = self.standing()
+        if queue < 300 or not self.cap:
+            self.fine_at = look.at
         if self.phase == "draining":
             self.draining(look, queue)
-        elif look.at >= self.quiet_until and self.busy() and (queue > self.queued_ms() or (fresh and look.ping > 300)):
+            return self.cap
+        quiet = look.at < self.quiet_until
+        own = queue - (self.others if quiet else 0)
+        if self.busy() and (own > self.queued_ms() + (4 * REAL if quiet else 0) or (fresh and look.ping > 300)):
             self.start_drain(look)
         elif self.phase == "holding":
-            self.try_more(look, queue)
+            self.try_more(look, own)
         return self.cap
 
     def busy(self) -> bool:
@@ -191,14 +214,14 @@ class Finder:
             if self.idle is None or look.ping < self.idle - 5:
                 self.idle_fell = look.at
             self.idle = look.ping
-        elif self.phase != "draining" and self.sent() < FLOOR / 2:
+        elif self.phase == "open" and self.sent() < FLOOR / 4:
             self.idle += (look.ping - self.idle) * TICK / 30
 
     def start_drain(self, look: Look) -> None:
-        sent = self.sent()
         self.before, self.phase, self.began = self.cap, "draining", look.at
-        self.guess = min(self.carried(look.at - 6) or sent, sent)
-        self.slow_to(self.guess / 2, look)
+        speed, longer = self.carried(look.at - 6) or (self.sent(), 0)
+        self.guess = speed if longer > MOVING else None  # one that stood still may be others'
+        self.slow_to(speed / 2, look)
 
     def slow_to(self, cap: float, look: Look) -> None:
         self.cap, self.since = max(FLOOR, cap), look.at
@@ -206,39 +229,91 @@ class Finder:
     def draining(self, look: Look, queue: float) -> None:
         after = [a for a in self.answers if a.sent >= self.since]  # those before it tell of the queue as it was
         if after and queue < self.queued_ms() / 2 and look.at - self.idle_fell > 1.5:
+            if look.at - self.began < 3:
+                self.guess = self.guess or self.hump()
             return self.hold(look)
-        read = self.carried(self.since)
-        if read:
-            self.guess = read
-            if self.cap > 0.7 * read and self.cap > FLOOR and queue > 5 * QUEUED:
-                return self.slow_to(read / 2, look)
-        if after and after[-1].heard - after[0].heard > 4 and after[-1].ms > 0.9 * after[0].ms:
-            return self.leave_alone(look)  # half of it is held back, and the queue is as long: others fill it
-        if look.at - self.began > DRAIN_MOST:
-            return self.hold(look) if after else self.leave_alone(look)  # no answer at all is an outage, not a queue
+        # Others can keep the pings slow after this machine's queue is gone. The line then rests, and what is sent is the
+        # cap and not the line's speed: so only a queue that moved tells the speed, and any other asks for a lower cap, to
+        # see it move.
+        if after:
+            speed, longer = self.carried(self.since, min(a.ms for a in after)) or (None, 0)
+            if speed and (longer < -MOVING or longer > 0):
+                self.guess = speed if longer < 0 else None  # it still grew: what was read before was not this machine's
+            speed, _ = self.carried(self.since) or (None, 0)
+            if speed and self.cap > 0.7 * speed and self.cap > FLOOR and queue > 5 * QUEUED:
+                return self.slow_to(speed / 2, look)
+        # Half of it is held back, so a queue of this machine's gets shorter by the second. One that does not is made by
+        # others, or by nothing a cap can help; one that did and stopped has left only theirs.
+        if self.flat(after, look.at):
+            if after[0].ms - min(a.ms for a in after) < 2 * REAL:
+                return self.leave_alone(look)
+            theirs = queue > self.queued_ms()
+            self.hold(look)
+            if theirs:
+                self.quiet_until, self.others = look.at + QUIET, queue
+            return None
+        if look.at - self.began > DRAIN_MOST or (not after and look.at - self.since > 20):
+            return self.leave_alone(look)
         return None
 
+    def hump(self) -> float | None:
+        """The line's speed from a queue that rose and fell too fast to be read on either side alone."""
+        pings = [a.ms for a in self.answers if a.sent >= self.began - 6 and a.ms > (self.idle or 0) + self.queued_ms()]
+        read = self.carried(self.began - 6)
+        return read[0] if read and max(pings) - min(pings) > 2 * REAL else None
+
+    def flat(self, after: list[Answer], now: float) -> bool:
+        """Whether the pings got no better over the last four seconds, by the best of each half of them."""
+        early = [a.ms for a in after if now - 4 <= a.heard < now - 2]
+        late = [a.ms for a in after if a.heard >= now - 2]
+        return bool(early and late) and after[0].heard <= now - 3 and min(early) - min(late) < MOVING * 2
+
     def hold(self, look: Look) -> None:
+        self.phase, self.step = "holding", 0.03
+        if self.guess is None:  # it was gone before it could be read: a stall of the radio, or a queue just begun
+            self.cap, self.phase = self.before, "holding" if self.before else "open"
+            self.next_try = look.at + 3
+            if self.before and self.stood and self.before > self.stood:  # it had tried for more than the line has
+                self.cap, self.line, self.patience = self.stood, self.stood / UNDER, min(LAST_TRY, 2 * self.patience)
+                self.next_try = look.at + self.patience
+            return
         line = max(FLOOR, self.guess)
         same = self.line and abs(line - self.line) < 0.2 * self.line
         self.patience = min(LAST_TRY, 2 * self.patience) if same else FIRST_TRY
-        self.line, self.cap, self.phase, self.step = line, max(FLOOR, UNDER * line), "holding", 0.02
-        self.next_try = look.at + self.patience
+        self.best = line if same else max(line, self.best)  # read twice alike, it is what the line carries now
+        self.line, self.cap, self.stood = line, max(FLOOR, UNDER * line), None
+        # Far under what it carried a moment ago, the line is a radio's on its way back up: ask soon.
+        self.next_try = look.at + (3 if line < 0.6 * self.best else self.patience)
+
+    def let_go(self, look: Look) -> None:
+        """No cap at all, for a while: it did not keep the ping low, so it may be what makes it slow."""
+        self.cap, self.phase, self.fine_at = None, "open", look.at
+        self.quiet_until, self.others = look.at + 5, self.standing()
 
     def leave_alone(self, look: Look) -> None:
         self.cap, self.phase = self.before, "holding" if self.before else "open"
-        self.quiet_until = self.next_try = look.at + QUIET
+        self.quiet_until, self.others = look.at + QUIET, self.standing()
+        self.next_try = look.at + 3
 
     def try_more(self, look: Look, queue: float) -> None:
         """More, while the cap is really used and no queue forms: a little at first and rarely, and in growing steps once
         the cap has passed what the line was found to carry, since the line is a faster one then."""
-        if look.at < self.next_try or queue > self.queued_ms() / 2 or self.sent() < 0.8 * self.cap:
+        if look.at < self.next_try or queue > self.queued_ms() / 2:
+            return
+        if self.sent(1) < 0.8 * self.cap:  # nobody asks for more: what was found gets old, so let go of it a little
+            if self.cap < UNDER * self.best:
+                self.cap, self.next_try = min(UNDER * self.best, 1.1 * self.cap), look.at + 3
+            return
+        self.stood = self.cap
+        if self.cap < 0.6 * self.best:
+            self.cap, self.next_try = 1.3 * self.cap, look.at + 2
+            self.line = max(self.line or 0, self.cap)
             return
         self.cap *= 1 + self.step
         if self.line and self.cap > 1.05 * self.line:
-            self.line, self.patience = self.cap, FIRST_TRY
-            self.step = min(0.15, 1.5 * self.step)
-        self.next_try = look.at + 3
+            self.line, self.patience, self.best = self.cap, FIRST_TRY, max(self.best, self.cap)
+        self.step = min(0.25, 1.6 * self.step)
+        self.next_try = look.at + 2.5
 
 
 # --- What goes first and last --------------------------------------------------------------------------------------------------
@@ -435,6 +510,8 @@ class Pinger:
     def __init__(self, device: str):
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
         self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode())
+        # CAKE's class 4, served before all others: a ping held up by the cap itself would call for a lower cap still.
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_PRIORITY, 0xCA0004)
         self.socket.setblocking(False)
         self.id, self.number, self.sent, self.last, self.heard = os.getpid() & 0xFFFF, 0, {}, None, 0.0
         self.answers: list[Answer] = []
@@ -487,15 +564,15 @@ class Pinger:
 
 def known() -> dict:
     try:
-        return json.loads(read(STATE / "networks.json"))
+        return json.loads(read(STATE / "lines.json"))
     except ValueError:
         return {}
 
 
 def remember(net: Network, finder: Finder) -> None:
-    if finder.line and finder.phase == "holding":
-        found = known() | {net.key: {"cap": round(finder.cap), "line": round(finder.line), "idle": round(finder.idle, 1)}}
-        write(STATE / "networks.json", found)
+    if finder.line:
+        found = known() | {net.key: {"line": round(max(finder.line, finder.best))}}
+        write(STATE / "lines.json", found)
 
 
 def write(path: Path, value) -> None:
@@ -527,7 +604,8 @@ class Service:
             self.rate = None if self.fixed_on else self.rate
         self.fixed_on = net
         last = known().get(net.key, {})
-        self.finder = Finder(cap=last.get("cap"), line=last.get("line"), idle=last.get("idle"))
+        line = last.get("line")
+        self.finder = Finder(cap=line and max(2 * FLOOR, UNDER * line), line=line, best=line or 0)
         self.pinger = Pinger(net.device)
         self.apply()
         print(f"on {net.name} ({net.device}), starting at {self.say_cap()}", flush=True)
