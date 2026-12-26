@@ -3,7 +3,7 @@
 
 A full upload makes everything wait in the router's queue: names stop resolving, pages and Claude sessions hang. While
 slow-line is on it keeps the upload just under what the line carries, so the queue forms on this machine, where every
-connection gets its turn and background work goes last.
+connection gets its turn: what you are waiting for goes first and background work last.
 
 Usage: slow-line on [--rate KBIT]   start; asks sudo once, unless it runs already
        slow-line off                stop, and leave nothing behind
@@ -16,11 +16,14 @@ on      finds the cap by itself and follows the line: when the ping rises while 
         router) starts from what was found there last. It stays on across networks until `off` or a reboot.
         --rate KBIT holds one cap instead, on this network; `on` without it goes back to finding it.
 top     up and down are KB/s. `waiting` is KB a program has handed over and the line has not taken yet: a Claude session
-        with a high number is stalled on its upload. `lane` says "low" for what goes last. --once prints one sample.
+        with a high number is stalled on its upload. `lane` says "first" or "last". --once prints one sample.
 
-Goes last, by itself: `claude -p` runs, rsync, restic and rclone with the ssh they run in, what a systemd timer started,
-and all that runs in the user slice netbulk.slice (`systemd-run --user --scope --slice=netbulk.slice COMMAND`). It uses
-the whole line whenever nothing else wants it.
+Goes first: the Claude, agy, codex and pi sessions someone types in, and ssh to and from this machine. It is served
+ahead up to half of the line, and shares the rest, so pages still load beside it.
+Goes last: rsync, restic and rclone with the ssh they run in, what a systemd timer started, and all that runs in the user
+slice netbulk.slice (`systemd-run --user --scope --slice=netbulk.slice COMMAND`). It uses the whole line whenever nothing
+else wants it.
+Everything else shares the line evenly, unattended agents (`claude -p`) among it.
 
 With a Tailscale exit node on, the same holds for the programs inside the tunnel. Downloads are not capped.
 
@@ -122,14 +125,15 @@ class Finder:
         """The upload of the last seconds, in kbit/s."""
         if len(self.looks) < 2:
             return 0.0
-        first = self.looks[max(0, len(self.looks) - 1 - int(seconds / TICK))]
         last = self.looks[-1]
+        first = next((look for look in reversed(self.looks) if look.at <= last.at - seconds + 0.01), self.looks[0])
         return (last.total - first.total) / max(TICK, last.at - first.at)
 
     def standing(self) -> float:
         """The queue in ms: how far even the best of the last second's pings was over the idle one. A single packet ahead
         of a ping delays that ping, and only a queue delays them all."""
-        pings = [look.ping for look in list(self.looks)[-int(1 / TICK):] if look.ping is not None]
+        since = self.looks[-1].at - 1 + 0.01
+        pings = [look.ping for look in reversed(self.looks) if look.at >= since and look.ping is not None] if self.looks else []
         return min(pings) - self.idle if pings and self.idle is not None else 0.0
 
     def queued_ms(self) -> float:
@@ -237,9 +241,11 @@ class Finder:
         self.next_try = look.at + 3
 
 
-# --- What goes last --------------------------------------------------------------------------------------------------
+# --- What goes first and last --------------------------------------------------------------------------------------------------
 
 COPIERS = {"rsync", "restic", "rclone"}
+AGENTS = {"claude", "agy", "codex", "pi"}
+UNATTENDED = {"-p", "--print", "exec", "--agent"}  # the arguments an agent runs under with nobody typing into it
 UNIT_DIRS = ["/etc/systemd/system", "/usr/lib/systemd/system", "/etc/systemd/user", "/usr/lib/systemd/user"]
 
 
@@ -248,6 +254,7 @@ class Process:
     args: tuple[str, ...]
     parent: int
     cgroup: str
+    children: tuple[int, ...] = ()
 
     @property
     def name(self) -> str:
@@ -255,22 +262,22 @@ class Process:
         return os.path.basename(re.split(r" -|: ", self.args[0])[0]) if self.args else ""
 
 
-def goes_last(pid: int, table: dict[int, Process], timed: set[str]) -> bool:
-    """Whether a process is background work. `table` is every process, `timed` the units a timer starts."""
+def lane(pid: int, table: dict[int, Process], timed: set[str]) -> str:
+    """Whether a process goes "first", "last", or shares evenly (""). `table` is the processes by id, `timed` the units a timer
+    starts."""
     process = table.get(pid)
     if not process:
-        return False
-    if process.name in COPIERS or (process.name == "claude" and "-p" in process.args):
-        return True
+        return ""
     unit = process.cgroup.rsplit("/", 1)[-1]
-    if "/netbulk.slice" in process.cgroup or unit in timed:
-        return True
-    if process.name == "ssh":  # what rsync runs
-        return (parent := table.get(process.parent)) is not None and parent.name in COPIERS
-    if process.name.startswith("sshd"):  # another machine's rsync, which reads from here
-        near = {pid} | {p for p, it in table.items() if it.parent == pid}
-        return any(it.name in COPIERS for it in table.values() if it.parent in near)
-    return False
+    if process.name in COPIERS or "/netbulk.slice" in process.cgroup or unit in timed:
+        return "last"
+    if process.name == "ssh":  # its own, or what a copier or git runs
+        parent = table.get(process.parent)
+        return "last" if parent and parent.name in COPIERS else "" if parent and parent.name.startswith("git") else "first"
+    if process.name.startswith("sshd"):  # a login here, or another machine's copier reading from here
+        near = [below for child in process.children for below in (child, *(table[child].children if child in table else ()))]
+        return "last" if any(it.name in COPIERS for it in map(table.get, near) if it) else "first"
+    return "first" if process.name in AGENTS and not UNATTENDED & set(process.args) else ""
 
 
 def read(path) -> str:
@@ -280,16 +287,26 @@ def read(path) -> str:
         return ""
 
 
-def processes() -> dict[int, Process]:
-    table = {}
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        stat = read(f"/proc/{entry}/stat").rpartition(")")[2].split()
-        if stat:
-            args = tuple(read(f"/proc/{entry}/cmdline").rstrip("\0").split("\0"))
-            table[int(entry)] = Process(args if args != ("",) else (), int(stat[1]), read(f"/proc/{entry}/cgroup").strip())
-    return table
+class Processes(dict):
+    """The processes by id, each read when it is first asked for: a hundred hold connections, of over a thousand."""
+
+    def __missing__(self, pid: int) -> Process:
+        stat = read(f"/proc/{pid}/stat").rpartition(")")[2].split()
+        if not stat:
+            raise KeyError(pid)
+        args = tuple(read(f"/proc/{pid}/cmdline").rstrip("\0").split("\0"))
+        self[pid] = Process(args if args != ("",) else (), int(stat[1]), read(f"/proc/{pid}/cgroup").strip(),
+                            tuple(map(int, read(f"/proc/{pid}/task/{pid}/children").split())))
+        return self[pid]
+
+    def get(self, pid, default=None):
+        try:
+            return self[pid]
+        except KeyError:
+            return default
+
+    def __contains__(self, pid) -> bool:
+        return self.get(pid) is not None
 
 
 def timed_units(home: str, uid: int) -> set[str]:
@@ -332,21 +349,20 @@ def connections() -> list[Connection]:
 
 # --- The kernel's side: CAKE holds the cap, nftables marks what goes last --------------------------------------------
 
-# A packet whose priority is <CAKE's handle>:1 goes to CAKE's first class, which diffserv3 serves last (tc-cake(8), PRIORITY
-# QUEUE PARAMETERS). The packet itself is not changed.
-RULES = """
-table inet slow_line {
-    set last4 { type ipv4_addr . inet_service . inet_service; }
-    set last6 { type ipv6_addr . inet_service . inet_service; }
+# A packet whose priority is <CAKE's handle>:N goes to CAKE's class N (tc-cake(8), PRIORITY QUEUE PARAMETERS). The packet
+# itself is not changed. Of diffserv4's classes, 1 is served last, 2 is everything unnamed, and 3 is served ahead up to
+# half of the cap.
+CLASS = {"last": 1, "first": 3}
+RULES = "table inet slow_line {" + "".join(f"""
+    set {name}4 {{ type ipv4_addr . inet_service . inet_service; }}
+    set {name}6 {{ type ipv6_addr . inet_service . inet_service; }}""" for name in CLASS) + """
     chain output {
-        type filter hook output priority mangle; policy accept;
-        ip daddr . tcp sport . tcp dport @last4 meta priority set ca:1
-        ip6 daddr . tcp sport . tcp dport @last6 meta priority set ca:1
+        type filter hook output priority mangle; policy accept;""" + "".join(f"""
+        ip daddr . tcp sport . tcp dport @{name}4 meta priority set ca:{number}
+        ip6 daddr . tcp sport . tcp dport @{name}6 meta priority set ca:{number}""" for name, number in CLASS.items()) + """
     }
 }
 """
-
-
 WRAPPED = 74  # bytes the tunnel adds to every packet: Ethernet 14, IPv4 20, UDP 8, WireGuard 32
 
 
@@ -354,7 +370,7 @@ def set_cap(device: str, kbit: float | None) -> None:
     """CAKE as the device's queue, at a cap or at none, under the handle RULES names. ack-filter drops an acknowledgement
     that a later one in the queue makes needless: a fast download's own fill a good part of a slow upload."""
     rate = ["bandwidth", f"{round(kbit)}kbit"] if kbit else ["unlimited"]
-    run("tc", "qdisc", "replace", "dev", device, "root", "handle", "ca:", "cake", *rate, "diffserv3", "ack-filter",
+    run("tc", "qdisc", "replace", "dev", device, "root", "handle", "ca:", "cake", *rate, "diffserv4", "ack-filter",
         "overhead", str(WRAPPED if device == TUNNEL else 0), check=True)
 
 
@@ -362,16 +378,24 @@ def clear(device: str) -> None:
     run("tc", "qdisc", "del", "dev", device, "root")
 
 
-def mark(last: list[Connection]) -> None:
-    """These connections go last from now on, and no others."""
-    keys = {"last4": set(), "last6": set()}
-    for c in last:
-        port, (there, to) = c.here.rsplit(":", 1)[1], c.there.rsplit(":", 1)
-        address = there.strip("[]").split("%")[0].removeprefix("::ffff:")
-        keys["last6" if ":" in address else "last4"].add(f"{address} . {port} . {to}")
-    lines = [f"flush set inet slow_line {name}" for name in keys]
-    lines += [f"add element inet slow_line {name} {{ {', '.join(sorted(every))} }}" for name, every in keys.items() if every]
+def mark(lanes: dict[str, list[Connection]]) -> None:
+    """These connections go first and last from now on, and no others."""
+    lines = []
+    for name, members in lanes.items():
+        keys = {f"{name}4": set(), f"{name}6": set()}
+        for c in members:
+            port, (there, to) = c.here.rsplit(":", 1)[1], c.there.rsplit(":", 1)
+            address = there.strip("[]").split("%")[0].removeprefix("::ffff:")
+            keys[f"{name}{6 if ':' in address else 4}"].add(f"{address} . {port} . {to}")
+        lines += [f"flush set inet slow_line {key}" for key in keys]
+        lines += [f"add element inet slow_line {key} {{ {', '.join(sorted(every))} }}" for key, every in keys.items() if every]
     run("nft", "-f", "-", text="\n".join(lines))
+
+
+def lane_of(connection: Connection, table: dict[int, Process], timed: set[str]) -> str:
+    """The lane of the processes that hold it: last where any of them is, since a copier's helper holds it too."""
+    found = {lane(pid, table, timed) for pid in connection.pids}
+    return "last" if "last" in found else "first" if "first" in found else ""
 
 
 @dataclass(frozen=True)
@@ -585,18 +609,20 @@ class Service:
         phase = None
         while not self.over:
             now = time.monotonic()
-            if now - looked >= 2:  # iw and ip tell no one that waits, short of two netlink listeners
+            if now - looked >= 4:  # iw and ip tell no one that waits, short of two netlink listeners
                 looked, net = now, network()
                 if not (net.still(self.net) if net else self.net is None):
                     self.join(net)
-            # Reading every process costs a tenth of a second of CPU, so only while the order matters: the cap is being used.
-            if now - marked >= 3 and (cap := self.rate or self.finder.cap) and self.finder.sent() > 0.3 * cap:
-                marked, table = now, processes()
+            # Only while the order matters: the cap is being used.
+            if now - marked >= 4 and (cap := self.rate or self.finder.cap) and self.finder.sent() > 0.3 * cap:
+                marked, table = now, Processes()
                 timed = timed_units(self.home, self.uid)
-                mark([c for c in connections() if any(goes_last(pid, table, timed) for pid in c.pids)])
+                found = connections()
+                mark({name: [c for c in found if lane_of(c, table, timed) == name] for name in CLASS})
             if self.net:
                 self.pinger.send()
-            until = time.monotonic() + TICK
+            # A line nobody uploads on is looked at once a second.
+            until = time.monotonic() + (TICK if self.rate or self.finder.sent(1) > FLOOR / 2 or self.finder.phase == "draining" else 1)
             while not self.over and (left := until - time.monotonic()) > 0:
                 ready, _, _ = select.select([self.control, *([self.pinger.socket] if self.net else [])], [], [], left)
                 if self.control in ready:
@@ -763,19 +789,18 @@ def label(pid: int | None, table: dict[int, Process]) -> str:
 def sample(seconds: float) -> list[str]:
     before, start = {(c.here, c.there): c for c in connections()}, time.monotonic()
     time.sleep(seconds)
-    after, took, table = connections(), time.monotonic() - start, processes()
+    after, took, table = connections(), time.monotonic() - start, Processes()
     timed, rows = timed_units(os.path.expanduser("~"), os.getuid()), {}
     for c in after:
         old, pid = before.get((c.here, c.there)), c.pids[0] if c.pids else None
-        low = any(goes_last(p, table, timed) for p in c.pids)
-        row = rows.setdefault((label(pid, table), low), [0.0, 0.0, 0.0])
+        row = rows.setdefault((label(pid, table), lane_of(c, table, timed)), [0.0, 0.0, 0.0])
         row[0] += max(0, c.acked - (old.acked if old else 0)) / took / 1000
         row[1] += max(0, c.received - (old.received if old else 0)) / took / 1000
         row[2] += c.waiting / 1000
     busy = sorted(((v, k) for k, v in rows.items() if v[0] >= 0.1 or v[1] >= 0.1 or v[2] >= 1),
                   key=lambda item: -(item[0][0] + item[0][2] / 100))
-    lines = [head(current()), "", paint("2", f"{'up':>7} {'down':>7} {'waiting':>8}  lane  who")]
-    return lines + [f"{up:7.1f} {down:7.1f} {waiting:8.0f}  {'low ' if low else '    '}  {who}" for (up, down, waiting), (who, low) in busy]
+    lines = [head(current()), "", paint("2", f"{'up':>7} {'down':>7} {'waiting':>8}  lane   who")]
+    return lines + [f"{up:7.1f} {down:7.1f} {waiting:8.0f}  {where:5}  {who}" for (up, down, waiting), (who, where) in busy]
 
 
 def top(once: bool) -> None:
