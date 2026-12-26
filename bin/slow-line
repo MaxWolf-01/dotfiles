@@ -14,7 +14,7 @@ on      finds the cap by itself and follows the line: when the ping rises while 
         router's queue drain, reads the line's speed from how fast it drains, and caps the upload under that; while the
         ping stays low it tries a little more. A line that never fills is never capped. Each network (wifi by name and
         router) starts from what was found there last. It stays on across networks until `off` or a reboot.
-        --rate KBIT holds one cap instead; `on` without it goes back to finding it.
+        --rate KBIT holds one cap instead, on this network; `on` without it goes back to finding it.
 top     up and down are KB/s. `waiting` is KB a program has handed over and the line has not taken yet: a Claude session
         with a high number is stalled on its upload. `lane` says "low" for what goes last. --once prints one sample.
 
@@ -37,6 +37,7 @@ import os
 import pwd
 import re
 import select
+import shutil
 import signal
 import socket
 import struct
@@ -44,7 +45,7 @@ import subprocess
 import sys
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 UNIT = "slow-line"
@@ -58,7 +59,8 @@ PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 # --- Finding the cap: values in, a cap out ---------------------------------------------------------------------------
 
 TICK = 0.25  # seconds between two looks
-QUEUED = 35  # ms over the idle ping that count as a queue in the router
+QUEUED = 35  # ms over the idle ping that count as a queue in the router, beside the packet a ping waits for
+PACKET = 12.1  # kbit, the largest packet
 FLOOR = 100  # kbit/s, the lowest cap
 UNDER = 0.9  # of what the line carries, the cap
 DRAIN_MOST = 25  # seconds
@@ -130,6 +132,10 @@ class Finder:
         pings = [look.ping for look in list(self.looks)[-int(1 / TICK):] if look.ping is not None]
         return min(pings) - self.idle if pings and self.idle is not None else 0.0
 
+    def queued_ms(self) -> float:
+        """How far over the idle ping a queue begins. At 100 kbit/s one packet alone holds a ping up for 120 ms."""
+        return QUEUED + (1000 * PACKET / self.cap if self.cap else 0)
+
     def total_at(self, at: float) -> float:
         """The kbit sent by a moment, between two looks on the line through both."""
         after = None
@@ -140,9 +146,17 @@ class Finder:
         return after.total if after else 0.0
 
     def carried(self, since: float) -> float | None:
-        """What the line carried, read from pings sent after `since`, where they allow it."""
-        queued = [a for a in self.answers if a.sent >= since and a.ms > (self.idle or 0) + 15]
-        if not queued or queued[-1].heard - queued[0].heard < 1:
+        """What the line carried, read from pings sent after `since`, where they allow it: from the first that queued to
+        the last before the queue was empty, since an empty queue lets the line rest."""
+        queued = []
+        for answer in self.answers:
+            if answer.sent < since:
+                continue
+            if answer.ms > (self.idle or 0) + self.queued_ms():
+                queued.append(answer)
+            elif queued:
+                break
+        if not queued or queued[-1].heard - queued[0].heard < 0.8:
             return None
         kbit = self.total_at(queued[-1].sent) - self.total_at(queued[0].sent)
         return max(1.0, kbit / (queued[-1].heard - queued[0].heard))
@@ -157,7 +171,7 @@ class Finder:
         queue = self.standing()
         if self.phase == "draining":
             self.draining(look, queue)
-        elif look.at >= self.quiet_until and self.busy() and (queue > QUEUED or (fresh and look.ping > 300)):
+        elif look.at >= self.quiet_until and self.busy() and (queue > self.queued_ms() or (fresh and look.ping > 300)):
             self.start_drain(look)
         elif self.phase == "holding":
             self.try_more(look, queue)
@@ -183,21 +197,21 @@ class Finder:
         self.slow_to(self.guess / 2, look)
 
     def slow_to(self, cap: float, look: Look) -> None:
-        self.cap, self.since = max(FLOOR / 2, cap), look.at
+        self.cap, self.since = max(FLOOR, cap), look.at
 
     def draining(self, look: Look, queue: float) -> None:
         after = [a for a in self.answers if a.sent >= self.since]  # those before it tell of the queue as it was
-        if after and queue < QUEUED / 2 and look.at - self.idle_fell > 1.5:
+        if after and queue < self.queued_ms() / 2 and look.at - self.idle_fell > 1.5:
             return self.hold(look)
         read = self.carried(self.since)
         if read:
             self.guess = read
-            if self.cap > 0.7 * read and self.cap > FLOOR / 2:
+            if self.cap > 0.7 * read and self.cap > FLOOR and queue > 5 * QUEUED:
                 return self.slow_to(read / 2, look)
         if after and after[-1].heard - after[0].heard > 4 and after[-1].ms > 0.9 * after[0].ms:
             return self.leave_alone(look)  # half of it is held back, and the queue is as long: others fill it
         if look.at - self.began > DRAIN_MOST:
-            return self.hold(look)
+            return self.hold(look) if after else self.leave_alone(look)  # no answer at all is an outage, not a queue
         return None
 
     def hold(self, look: Look) -> None:
@@ -214,12 +228,12 @@ class Finder:
     def try_more(self, look: Look, queue: float) -> None:
         """More, while the cap is really used and no queue forms: a little at first and rarely, and in growing steps once
         the cap has passed what the line was found to carry, since the line is a faster one then."""
-        if look.at < self.next_try or queue > QUEUED / 2 or self.sent() < 0.8 * self.cap:
+        if look.at < self.next_try or queue > self.queued_ms() / 2 or self.sent() < 0.8 * self.cap:
             return
         self.cap *= 1 + self.step
         if self.line and self.cap > 1.05 * self.line:
             self.line, self.patience = self.cap, FIRST_TRY
-            self.step = min(0.25, 1.5 * self.step)
+            self.step = min(0.15, 1.5 * self.step)
         self.next_try = look.at + 3
 
 
@@ -319,8 +333,8 @@ def connections() -> list[Connection]:
 # QUEUE PARAMETERS). The packet itself is not changed.
 RULES = """
 table inet slow_line {
-    set last4 { type ipv4_addr . inet_service . inet_service; flags timeout; }
-    set last6 { type ipv6_addr . inet_service . inet_service; flags timeout; }
+    set last4 { type ipv4_addr . inet_service . inet_service; }
+    set last6 { type ipv6_addr . inet_service . inet_service; }
     chain output {
         type filter hook output priority mangle; policy accept;
         ip daddr . tcp sport . tcp dport @last4 meta priority set ca:1
@@ -341,29 +355,31 @@ def clear(device: str) -> None:
 
 
 def mark(last: list[Connection]) -> None:
-    """The connections that go last from now on, each for 15 s unless it is named again."""
-    lines = []
-    for family, name in ((False, "last4"), (True, "last6")):
-        keys = []
-        for c in last:
-            (here, port), (there, to) = c.here.rsplit(":", 1), c.there.rsplit(":", 1)
-            address = there.strip("[]").split("%")[0].removeprefix("::ffff:")
-            if (":" in address) == family:
-                keys.append(f"{address} . {port} . {to}")
-        if keys:
-            # An element's timeout is renewed only by adding it anew.
-            every = ", ".join(sorted(set(keys)))
-            lines += [f"add element inet slow_line {name} {{ {every} }}", f"delete element inet slow_line {name} {{ {every} }}",
-                      f"add element inet slow_line {name} {{ {', '.join(k + ' timeout 15s' for k in sorted(set(keys)))} }}"]
-    if lines:
-        run("nft", "-f", "-", text="\n".join(lines))
+    """These connections go last from now on, and no others."""
+    keys = {"last4": set(), "last6": set()}
+    for c in last:
+        port, (there, to) = c.here.rsplit(":", 1)[1], c.there.rsplit(":", 1)
+        address = there.strip("[]").split("%")[0].removeprefix("::ffff:")
+        keys["last6" if ":" in address else "last4"].add(f"{address} . {port} . {to}")
+    lines = [f"flush set inet slow_line {name}" for name in keys]
+    lines += [f"add element inet slow_line {name} {{ {', '.join(sorted(every))} }}" for name, every in keys.items() if every]
+    run("nft", "-f", "-", text="\n".join(lines))
 
 
 @dataclass(frozen=True)
 class Network:
     device: str
-    key: str  # one network, on this machine and in the state file
     name: str  # what a person calls it
+    gateway: str
+    router: str  # the gateway's hardware address, "" until the machine has spoken to it
+
+    @property
+    def key(self) -> str:
+        return f"{self.name} {self.router or self.gateway}"
+
+    def still(self, before: "Network | None") -> bool:
+        """Whether this is the network seen before, whose router may be unknown for a moment."""
+        return before is not None and replace(self, router=self.router or before.router) == before
 
 
 def network() -> Network | None:
@@ -372,17 +388,17 @@ def network() -> Network | None:
     if not route:
         return None
     gateway, device = route.groups()
-    mac = re.search(r"lladdr (\S+)", run("ip", "neigh", "show", gateway, "dev", device))
-    ssid = re.search(r"^\s*SSID: (.+)$", run("iw", "dev", device, "link"), re.M)
-    name = ssid[1] if ssid else device
-    return Network(device, f"{name} {mac[1] if mac and not ssid else gateway}", name)
+    router = re.search(r"lladdr (\S+)", run("ip", "neigh", "show", gateway, "dev", device))
+    wifi = os.path.exists(f"/sys/class/net/{device}/wireless") and shutil.which("iw")
+    ssid = wifi and re.search(r"^\s*SSID: (.+)$", run("iw", "dev", device, "link"), re.M)
+    return Network(device, ssid[1] if ssid else device, gateway, router[1] if router else "")
 
 
 class Pinger:
     """One ping per look, past any tunnel. The answer is the last ping's time, or how long the oldest unanswered one has
     waited where that is longer, so a queue of seconds shows before its first ping comes back."""
 
-    LOST = 6  # seconds
+    LOST = 30  # seconds: more than any router queues
 
     def __init__(self, device: str):
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
@@ -421,9 +437,9 @@ class Pinger:
         now = time.monotonic()
         self.sent = {n: t for n, t in self.sent.items() if now - t < self.LOST}
         waited = (now - min(self.sent.values())) * 1000 if self.sent else 0
-        if now - self.heard > self.LOST:
-            return None
-        return max(self.last or 0, waited if waited > 2 * (self.last or 0) + 50 else 0)
+        if self.last is None or now - self.heard > self.LOST:
+            return waited or None
+        return max(self.last, waited if waited > 2 * self.last + 50 else 0)
 
     def news(self) -> tuple[Answer, ...]:
         """The answers heard since this was last asked."""
@@ -460,6 +476,8 @@ class Service:
     def __init__(self, uid: int, rate: float | None):
         self.uid, self.home, self.rate = uid, pwd.getpwuid(uid).pw_dir, rate
         self.net, self.finder, self.pinger, self.caps = None, Finder(), None, {}
+        self.counted = 0
+        self.fixed_on: Network | None = None  # a cap of --rate is one network's
         self.over = False
         self.control = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         (RUN / "control").unlink(missing_ok=True)
@@ -473,6 +491,9 @@ class Service:
         self.net = net
         if not net:
             return
+        if self.rate and not net.still(self.fixed_on):
+            self.rate = None if self.fixed_on else self.rate
+        self.fixed_on = net
         last = known().get(net.key, {})
         self.finder = Finder(cap=last.get("cap"), line=last.get("line"), idle=last.get("idle"))
         self.pinger = Pinger(net.device)
@@ -519,11 +540,16 @@ class Service:
                 words = client.recv(100).decode(errors="replace").split()
                 if uid not in (0, self.uid):
                     client.sendall(b"refused: not the user who started it")
+                elif self.over:
+                    client.sendall(b"refused: it is ending")
                 elif words == ["off"]:
                     self.over = True
                     client.sendall(b"ok")
                 elif len(words) == 2 and words[0] == "rate" and words[1].isdigit():
-                    self.rate = float(words[1]) or None
+                    self.rate, self.fixed_on = float(words[1]) or None, self.net
+                    if self.net:
+                        self.apply()
+                    write(RUN / "status.json", self.status())
                     client.sendall(b"ok")
                 else:
                     client.sendall(b"refused: unknown command")
@@ -531,7 +557,9 @@ class Service:
                 pass
 
     def sent_bytes(self) -> int:
-        return int(read(f"/sys/class/net/{self.net.device}/statistics/tx_bytes") or 0)
+        """What the device has sent; one that is gone has sent no more than it had."""
+        self.counted = int(read(f"/sys/class/net/{self.net.device}/statistics/tx_bytes") or self.counted)
+        return self.counted
 
     def status(self) -> dict:
         f = self.finder
@@ -550,7 +578,7 @@ class Service:
             now = time.monotonic()
             if now - looked >= 2:  # iw and ip tell no one that waits, short of two netlink listeners
                 looked, net = now, network()
-                if net != self.net:
+                if not (net.still(self.net) if net else self.net is None):
                     self.join(net)
             # Reading every process costs a tenth of a second of CPU, so only while the order matters: the cap is being used.
             if now - marked >= 3 and (cap := self.rate or self.finder.cap) and self.finder.sent() > 0.3 * cap:
@@ -560,12 +588,14 @@ class Service:
             if self.net:
                 self.pinger.send()
             until = time.monotonic() + TICK
-            while (left := until - time.monotonic()) > 0:
+            while not self.over and (left := until - time.monotonic()) > 0:
                 ready, _, _ = select.select([self.control, *([self.pinger.socket] if self.net else [])], [], [], left)
                 if self.control in ready:
                     self.obey()
                 elif ready:
                     self.pinger.hear()
+            if self.over:
+                break
             if self.net:
                 self.look()
                 self.apply()
@@ -636,6 +666,16 @@ def current() -> dict | None:
         return None
 
 
+def within(seconds: float, holds) -> bool:
+    """Whether something of the service's comes true in time."""
+    deadline = time.monotonic() + seconds
+    while not holds():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
 def turn_on(rate: int | None) -> None:
     answer = ask(f"rate {rate or 0}")
     if answer not in (None, "ok"):
@@ -649,11 +689,8 @@ def turn_on(rate: int | None) -> None:
             "/usr/bin/python3", "-I", os.path.realpath(__file__), "serve", str(user.pw_uid), str(rate or 0)])
         if started.returncode:
             fail("not started: sudo or systemd-run said no, above")
-        deadline = time.monotonic() + 10
-        while not current():
-            if time.monotonic() > deadline:
-                fail(f"started, and it says nothing; see journalctl -u {UNIT}")
-            time.sleep(0.1)
+        if not within(10, current):
+            fail(f"started, and it says nothing; see journalctl -u {UNIT}")
     show_status(False)
 
 
@@ -663,6 +700,8 @@ def turn_off() -> None:
         print("slow-line is off already")
     elif answer != "ok":
         fail(answer)
+    elif not within(10, lambda: not (RUN / "control").exists()):
+        fail(f"told to end, and it has not; see journalctl -u {UNIT}")
     else:
         print("slow-line is off")
 

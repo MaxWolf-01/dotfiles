@@ -6,12 +6,13 @@ server 40 ms behind it, all in network namespaces, so nothing of the real networ
 What max relies on: with uploads filling the line, the ping stays near its idle value; the cap follows a line that
 changes speed; background uploads give way to the others and still finish the line's spare time; `off` leaves nothing.
 
-Its scenarios run side by side, each on a line of its own. `slow-line-line.test watch SCENARIO` runs one and prints the
+Its scenarios run side by side, each on a line of its own. `line.test watch SCENARIO` runs one and prints the
 cap and the ping each second.
 """
 
 import json
 import os
+import shutil
 import signal
 import statistics
 import subprocess
@@ -22,13 +23,13 @@ from pathlib import Path
 
 sys.stdout.reconfigure(line_buffering=True)
 HERE = Path(__file__).resolve().parent
-TOOL = HERE.parent / "bin" / "slow-line"
+TOOL = HERE.parents[1] / "bin" / "slow-line"
 
-SCENARIOS = ["slower", "faster", "background"]
+SCENARIOS = ["slower", "faster", "background", "deep"]
 
 if "inside" not in sys.argv:
     probe = subprocess.run(["unshare", "-rnm", "true"], capture_output=True, text=True)
-    missing = [t for t in ("tc", "nft", "ip", "ss", "ping") if subprocess.run(["bash", "-c", f"PATH=/usr/sbin:/usr/bin:$PATH command -v {t}"], capture_output=True).returncode]
+    missing = [t for t in ("tc", "nft", "ip", "ss", "ping") if not shutil.which(t, path="/usr/sbin:/usr/bin:" + os.environ["PATH"])]
     if probe.returncode or missing or not os.path.exists("/usr/bin/python3"):
         print("skip: needs user namespaces, /usr/bin/python3, and " + ", ".join(missing or ["nothing else"]))
         sys.exit(77)
@@ -42,8 +43,8 @@ if "inside" not in sys.argv:
         failed = failed or process.returncode != 0
     sys.exit(failed)
 
-sys.path.insert(0, str(HERE))
-from check import check, finish  # noqa: E402
+sys.path.insert(0, str(HERE.parent))
+from check import check, fail, finish, until  # noqa: E402
 
 os.environ["PATH"] = "/usr/sbin:/usr/bin:" + os.environ["PATH"]
 WATCH = "watch" in sys.argv
@@ -96,7 +97,7 @@ while True: c.sendall(bytes(65536))
 """
 (scratch / "send.py").write_text(SEND)
 subprocess.Popen(["nsenter", "-t", str(server), "-n", "/usr/bin/python3", "-c", SINK])
-time.sleep(0.5)
+until(lambda: "9000" in at(server, "ss -tlnH"), "the server listens")
 
 
 def upload(background=False):
@@ -123,39 +124,63 @@ def acked(process):
     return sum(int(l.split("bytes_acked:")[1].split()[0]) for l in out.splitlines() if f"pid={process.pid}," in l and "bytes_acked:" in l)
 
 
-def settle(seconds):
-    for _ in range(seconds):
-        time.sleep(1)
+def settled(what, low, high, seconds):
+    """Waits until the cap stands between two values and the ping is low."""
+
+    seen = []
+
+    def look():
+        s = status()
+        if not seen or seen[-1] != s:
+            seen.append(s)
         if WATCH:
-            s = status()
             print("   ", {k: s.get(k) for k in ("phase", "cap_kbit", "line_kbit", "sent_kbit", "ping_ms", "idle_ping_ms")}, flush=True)
+            time.sleep(1)
+        return s.get("phase") == "holding" and low <= s["cap_kbit"] <= high and (s["ping_ms"] or 9999) < 150
+
+    try:
+        until(look, what, within=seconds)
+    except RuntimeError as gave_up:
+        fail(str(gave_up), "\n".join(" ".join(str(s.get(k)) for k in ("phase", "cap_kbit", "line_kbit", "sent_kbit", "ping_ms", "idle_ping_ms")) for s in seen))
 
 
-def served(what, line_kbit, seconds=8):
+def served(what, line_kbit, seconds=8, share=0.9):
+    """The ping and the cap over some seconds; `share` of the pings have to be near the idle one."""
     times = pings(seconds)
     s = status()
     print(f"    {what}: ping median {statistics.median(times):.0f} ms, 90th percentile {sorted(times)[int(len(times) * 0.9)]:.0f} ms, cap {s.get('cap_kbit')} of {line_kbit}")
-    check(f"{what}: the ping stays within 50 ms of its idle 40", True, sorted(times)[int(len(times) * 0.9)] < 90)
+    check(f"{what}: the ping stays within 50 ms of its idle 40", True, sorted(times)[int(len(times) * share)] < (90 if line_kbit > 300 else 130))  # one packet is 40 ms of a 300 kbit/s line
     check(f"{what}: the cap is 70 to 100 % of the line", True, 0.7 * line_kbit <= (s.get("cap_kbit") or 0) <= line_kbit)
 
 
 scenario = sys.argv[-1]
+if scenario == "deep":
+    line(300)  # 13 s of queue
+sh("ip link add tailscale0 type dummy; ip link set tailscale0 up")
 uploads = [upload() for _ in range(3)]
-time.sleep(4)
+time.sleep(4 if scenario != "deep" else 12)
 check("without it, the uploads fill the router's queue", True, statistics.median(pings(2) or [9999]) > 500)
 service = subprocess.Popen(["/usr/bin/python3", "-I", str(TOOL), "serve", "0", "0"], stdout=None if WATCH else subprocess.DEVNULL)
-settle(22)
+if scenario == "deep":
+    settled("a cap for a line of 300 kbit/s behind 13 s of queue", 210, 300, 90)
+else:
+    settled("a cap for a line of 1000 kbit/s", 700, 1000, 45)
 background = []
+
 
 if scenario == "slower":
     served("switched on while the line is full", 1000)
+    inside = sh("tc qdisc show dev tailscale0")
+    check("the tunnel has a cap of its own", True, "cake" in inside and "unlimited" not in inside)
     line(400)
-    settle(20)
+    settled("the cap of the slower line", 280, 400, 45)
     served("the line slowed to 400 kbit/s", 400)
 elif scenario == "faster":
     line(2000)
-    settle(60)
-    served("the line went up to 2000 kbit/s", 2000)
+    settled("the cap of the faster line", 1400, 2000, 100)
+    served("the line went up to 2000 kbit/s", 2000, share=0.7)  # it still tries for more, and finds the end now and then
+elif scenario == "deep":
+    served("switched on behind 13 s of queue", 300)
 elif scenario == "background":
     background = [upload(background=True) for _ in range(5)]
     time.sleep(6)
@@ -176,7 +201,7 @@ elif scenario == "background":
 
 service.send_signal(signal.SIGTERM)
 check("it ends when told", 0, service.wait(5))
-left = sh("tc qdisc show dev up0; nft list tables")
+left = sh("tc qdisc show; nft list tables")
 check("and leaves no cap and no rule", False, "cake" in left or "slow_line" in left)
 check("the network's cap is remembered", True, "cap" in (scratch / "state" / "networks.json").read_text())
 for p in [*uploads, *background, service]:
