@@ -493,7 +493,9 @@ let
         Environment = [
           "PATH=${syncPath}"
           "SSH_AUTH_SOCK=${sshAuthSock}"
-        ];
+        ]
+        # `clawd quota` asks agy, whose login on pc is a file: pc-timers.nix says at the drain why it takes this to read it.
+        ++ lib.optional onPc "\"SSH_CONNECTION=127.0.0.1 0 127.0.0.1 22\"";
         ExecStart = "${secrets}/scripts/jarvis-sync --record";
       };
     };
@@ -659,7 +661,7 @@ in
       # The machine that carries its own files there.
       push = if onPc then laptop else null;
       # Lifelog's package there, as the laptop's checkout last held it, which pc's own does not
-      # follow: lifelog-carry puts it there, for Jarvis's copy and the two pages.
+      # follow: lifelog-carry puts it there, for Jarvis's copy, the two pages and pc's hub.
       package = if onPc then "${pcHome}/.cache/lifelog-pushed/lifelog" else null;
       # The units that run where the store is.
       units = lib.attrNames jobs.services ++ [ "protonmail-bridge" ];
@@ -669,6 +671,10 @@ in
   config = lib.mkMerge [
     { xdg.configFile."lifelog-home.json".text = builtins.toJSON config.lifelog; }
 
+    (lib.mkIf here {
+      containerHub.lifelog = if onPc then config.lifelog.package else "${secrets}/lifelog";
+    })
+
     (lib.mkIf (here && !onPc) { systemd.user = jobs; })
 
     (lib.mkIf (here && onPc) {
@@ -676,6 +682,9 @@ in
         services = lib.mkMerge [
           (lib.mapAttrs inLifelogHome jobs.services)
           { browsing-dash = daemon; protonmail-bridge = lib.mkMerge [ daemon bridge ]; }
+          # The hub runs outside the lifelog home, in max's own. Its package is on the dataset, so while
+          # that is locked the hub says it lists nothing, rather than that nothing is due.
+          { container-hub.Service.Environment = [ "LIFELOG_HOST=${on}" "LIFELOG_ROOT=${lifelogHome}" ]; }
         ];
         timers = jobs.timers;
         # What an unlock starts, beside the backups that waited for it. keep-old
