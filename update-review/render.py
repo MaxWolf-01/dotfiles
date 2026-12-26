@@ -8,14 +8,20 @@
 Usage: render.py VERDICT_JSON DATE > report.html
 
 The house tokens (tokens.css beside this file) are inlined, so the page stands alone; the fonts stay a link.
+
+The verdict is written by a model that read the web, and the container hub serves the page on the origin that types
+into max's sessions. So nothing in the verdict may become markup of its own: raw HTML in it shows as text, and a link
+or image with any scheme but http(s) loses its address.
 """
 
 import html
 import json
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import markdown
+from markdown.treeprocessors import Treeprocessor
 
 HERE = Path(__file__).parent
 
@@ -37,8 +43,24 @@ LEVELS = {
 }
 
 
+def web_url(url: str) -> bool:
+    return urlsplit(html.unescape(url)).scheme in ("http", "https")
+
+
+class WebLinksOnly(Treeprocessor):
+    def run(self, root) -> None:
+        for element in root.iter():
+            for attribute in ("href", "src"):
+                if not web_url(element.get(attribute, "https:")):
+                    del element.attrib[attribute]
+
+
 def md(text: str, inline: bool = False) -> str:
-    out = markdown.markdown(text or "", extensions=["tables", "sane_lists"])
+    renderer = markdown.Markdown(extensions=["tables", "sane_lists"])
+    renderer.preprocessors.deregister("html_block")
+    renderer.inlinePatterns.deregister("html")
+    renderer.treeprocessors.register(WebLinksOnly(renderer), "web_links_only", 0)  # last, once the links exist
+    out = renderer.convert(text or "")
     return out.removeprefix("<p>").removesuffix("</p>") if inline and out.count("<p>") == 1 else out
 
 
@@ -70,7 +92,7 @@ def version(change: dict) -> str:
 
 def change_row(change: dict) -> str:
     kind = change["kind"] if change["kind"] in KINDS else "routine"
-    source = (f'<a class="source" href="{esc(change["source"])}">source</a>' if change.get("source") else "")
+    source = (f'<a class="source" href="{esc(change["source"])}">source</a>' if web_url(change.get("source") or "") else "")
     hosts = "".join(f'<span class="host">{esc(h)}</span>' for h in change.get("hosts", []))
     return f"""
 <tr class="k-{kind}">
