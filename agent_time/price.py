@@ -41,7 +41,6 @@ CLAUDE = "https://platform.claude.com/docs/en/about-claude/pricing", "2026-12-27
 GEMINI = "https://ai.google.dev/gemini-api/docs/pricing", "2026-12-27"
 PRICES = {price.model: price for price in (
     Price("claude-fable-5-2", 8, 0.20, 10, 16, 40, *CLAUDE),
-    Price("claude-fable-5-1", 10, 0.25, 12.50, 20, 50, *CLAUDE),
     Price("claude-opus-5-6", 4, 0.20, 5, 8, 20, *CLAUDE),
     Price("claude-opus-5-5", 4, 0.20, 5, 8, 20, *CLAUDE),
     Price("claude-sonnet-5-6", 2, 0.10, 2.50, 4, 10, *CLAUDE),
