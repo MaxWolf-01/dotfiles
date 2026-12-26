@@ -22,6 +22,7 @@
     ./container-hub.nix
     ./ratings.nix
     ./host-unlock.nix
+    ./jarvis-vm.nix
     ../host-recorder.nix
     ./hardware-alerts.nix
     ./cold-backup.nix
@@ -47,8 +48,9 @@
     requestEncryptionCredentials = false;
   };
   # No cgroup counts the ARC; the cap bounds how much of what the workers'
-  # ceiling (memoryMax, above) leaves the rest of pc it can take.
-  boot.kernelParams = [ "zfs.zfs_arc_max=${toString (3 * 1024 * 1024 * 1024)}" ];
+  # ceiling (memoryMax, above; GPU jobs count under it) leaves the rest of pc it can take. Of pc's 15.5G
+  # that is 5.5G, and Jarvis's VM takes up to 3.5G of it, unswappable.
+  boot.kernelParams = [ "zfs.zfs_arc_max=${toString (1024 * 1024 * 1024)}" ];
 
   # Network
   networking.hostName = "pc";
@@ -139,7 +141,8 @@
   # User
   users.users.max = {
     isNormalUser = true;
-    extraGroups = [ "wheel" "docker" ];
+    # Not docker, whose members are root without a touch: `sudo docker` takes one.
+    extraGroups = [ "wheel" ];
     shell = pkgs.zsh;
     linger = true;
     openssh.authorizedKeys.keys = [

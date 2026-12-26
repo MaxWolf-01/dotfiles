@@ -4,6 +4,7 @@ Examples are checked with check() and settles(), properties registered with prop
 and finish() ends the file. What the runner makes of the exit code and the skip lines: the Makefile's header.
 """
 
+import importlib
 import importlib.util
 import os
 import shutil
@@ -16,6 +17,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from types import ModuleType
 from typing import NoReturn
 
 SKIPPED = 77
@@ -75,6 +77,30 @@ def needs(*tools: str) -> None:
     for tool in tools:
         if not shutil.which(tool):
             skip(f"{tool} is not on PATH")
+
+
+def mx_adapters() -> Path:
+    """mx's adapters, in the agents checkout: $MX_ADAPTERS, else the worktree a dispatched run holds beside this one,
+    else where every machine keeps it. Skips the file where there is none."""
+    here = Path(__file__).resolve().parents[1]
+    named = os.environ.get("MX_ADAPTERS")
+    places = [Path(named)] if named else [here.parent / here.name.replace("dotfiles-", "agents-", 1) / "mx/adapters",
+                                          Path.home() / "repos/github/MaxWolf-01/agents/mx/adapters"]
+    return next((p for p in places if (p / "front_end.py").is_file()), None) or skip("no agents checkout with mx/adapters/front_end.py")
+
+
+def hub_fakes() -> ModuleType:
+    """The agents repo's tests/container-hub/fakes.py: a hub on a HOME of its own, and what sessions leave on disk. It
+    imports the `check` of its own repo."""
+    tests = mx_adapters().parents[1] / "tests"
+    if not (tests / "container-hub/fakes.py").is_file():
+        skip("no tests/container-hub/fakes.py in the agents checkout")
+    own, path = sys.modules.pop("check"), sys.path[:]
+    sys.path[:0] = [str(tests), str(tests / "container-hub")]
+    try:
+        return importlib.import_module("fakes")
+    finally:
+        sys.modules["check"], sys.path[:] = own, path
 
 
 def skipped(what: str, why: str) -> None:

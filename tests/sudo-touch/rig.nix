@@ -42,7 +42,7 @@ let
     buildInputs = [ pkgs.linux-pam ];
   };
 in
-pkgs.runCommand "sudo-touch-rig" { } ''
+pkgs.runCommand "sudo-touch-rig" { passthru = { inherit skDummy; }; } ''
   mkdir -p $out/lib $out/bin
   ln -s ${skDummy}/lib/sk-dummy.so $out/lib/sk-dummy.so
   ln -s ${pamWrapper}/lib/libpam_wrapper.so $out/lib/libpam_wrapper.so

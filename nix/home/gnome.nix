@@ -20,8 +20,10 @@
   xdg.dataFile."gnome-shell/extensions/vpn-dot@maxwolf-01".source = ../../desktop/vpn-dot;
   # The update dot: a reviewed flake lock bump waiting (bin/update-review).
   xdg.dataFile."gnome-shell/extensions/update-dot@maxwolf-01".source = ../../desktop/update-dot;
-  # The quota spender on pc (bin/quota-spender), followed over ssh.
+  # The quota spender on pc (the agents repo's bin/quota-spender), followed over ssh.
   xdg.dataFile."gnome-shell/extensions/spender-dot@maxwolf-01".source = ../../desktop/spender-dot;
+  # The laptop mode switch (bin/mode).
+  xdg.dataFile."gnome-shell/extensions/mode-switch@maxwolf-01".source = ../../desktop/mode-switch;
 
   dconf.settings = {
     "org/gnome/shell/keybindings" = {
@@ -51,6 +53,8 @@
         "vpn-dot@maxwolf-01"
         "update-dot@maxwolf-01"
         "spender-dot@maxwolf-01"
+        # Last: each of these goes to the left end of the bar's right side, so the switch stays apart from the dots.
+        "mode-switch@maxwolf-01"
       ];
       # The order is what switch-to-application-N counts; Ghostty stays first.
       favorite-apps = [
@@ -111,6 +115,8 @@
       sleep-inactive-battery-timeout = 1800;
       idle-dim = false;
       power-button-action = "interactive";
+      # On, it switches the firmware profile at low battery, which `mode` reads as the fan key choosing silent.
+      power-saver-profile-on-low-battery = false;
     };
 
     # gsd-housekeeping notifies about a filesystem only once it is under both
@@ -176,10 +182,10 @@
       binding = "<Primary><Super>n";
     };
 
-    # Custom: what a waiting notification's button does (bin/notify)
+    # Custom: what a waiting notification's button does (notify, one of mx's commands). By its path: GNOME's own PATH has no mx on it.
     "org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom2" = {
       name = "Go to what waits on me";
-      command = "notify go";
+      command = "${config.home.homeDirectory}/repos/github/MaxWolf-01/agents/mx/bin/notify go";
       binding = "<Super>g";
     };
 
@@ -217,7 +223,7 @@
       span-window-right = [ "<Control><Super>Right" ];
       span-window-up = [ "<Control><Super>Up" ];
       # Directional focus is off: Ctrl+Alt+hjkl and their Shift forms belong to the
-      # hub tab in the browser (bin/container-hub.html).
+      # hub tab in the browser (container-hub.html).
       focus-window-down = [];
       focus-window-left = [];
       focus-window-right = [];

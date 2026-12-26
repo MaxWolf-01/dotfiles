@@ -1,0 +1,216 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: full-path (nix)
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""Who relays and pulls the session copies of whom, from the list of hosts that run max's sessions (the machines of
+nix/home/machines.nix that run them): Home Manager's container-hub module evaluated for each of three hosts, pc and
+zephylux trusted alike and a VPS trusted less, then three live hubs started with the peers it gave each, every one on a
+scratch HOME with one session of its own. The real hosts' configs are evaluated too. Run it directly; no framework.
+What one relay does, and one pull, the agents repo's tests check.
+"""
+
+import http.client
+import itertools
+import json
+import shlex
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from check import check, fail, finish, hub_fakes, needs, settles  # noqa: E402
+
+fakes = hub_fakes()
+
+needs("nix")
+REPO = Path(__file__).resolve().parents[1]
+SCRATCH = Path(tempfile.mkdtemp(prefix="hosts.", dir=fakes.RUN))
+HOSTS = {"pc": {"ssh": "pc", "trust": 2}, "zephylux": {"ssh": "max@zephylux", "trust": 2}, "vps": {"ssh": "vps.example", "trust": 1}}
+SESSIONS = {"pc": "aaaaaaaa-0000-4000-8000-000000000001", "zephylux": "bbbbbbbb-0000-4000-8000-000000000002",
+            "vps": "cccccccc-0000-4000-8000-000000000003"}
+
+# Each host's container-hub units, by name, to the command each runs, and the command its session-copies unit runs,
+# null where it has none: the module given HOSTS, and the real hosts' configs given the real list.
+EXPR = """
+let
+  f = builtins.getFlake "git+file://%(repo)s";
+  pkgs = f.inputs.nixpkgs.legacyPackages.${builtins.currentSystem};
+  units = services: {
+    hub = builtins.mapAttrs (_: unit: unit.Service.ExecStart)
+      (pkgs.lib.filterAttrs (name: _: pkgs.lib.hasPrefix "container-hub" name) services);
+    copies = if services ? session-copies then services.session-copies.Service.ExecStart else null;
+  };
+  hm = host: extra: (f.inputs.home-manager.lib.homeManagerConfiguration {
+    inherit pkgs;
+    modules = [ (f.outPath + "/nix/home/container-hub.nix") {
+      home = { username = "max"; homeDirectory = "/home/max"; stateVersion = "26.05"; };
+      containerHub = { inherit host; hosts = builtins.fromJSON %(hosts)s; url = "https://${host}.example"; } // extra;
+    } ];
+  }).config;
+  module = host: (hm host { }).systemd.user.services;
+  # the file the hub reads its profiles from (its --profiles)
+  profiles = config: builtins.fromJSON config.xdg.configFile."container-hub/profiles.json".text;
+  declared = builtins.fromJSON %(declared)s;
+in {
+  three = builtins.mapAttrs (host: _: units (module host)) (builtins.fromJSON %(hosts)s);
+  real = {
+    pc = units f.nixosConfigurations.pc.config.home-manager.users.max.systemd.user.services;
+    zephylux = units f.homeConfigurations.zephyrus.config.systemd.user.services;
+  };
+  profiles = {
+    declared = profiles (hm "pc" declared);
+    refused = !(builtins.tryEval (profiles (hm "pc" (declared // { defaultProfile = "old-co"; })))).success;
+    pc = profiles f.nixosConfigurations.pc.config.home-manager.users.max;
+    zephylux = profiles f.homeConfigurations.zephyrus.config;
+  };
+}
+"""
+
+
+def argv(command) -> list[str]:
+    return shlex.split(command if isinstance(command, str) else " ".join(command))
+
+
+def pulled(command) -> dict[str, str] | None:
+    """The hosts a host pulls session copies of (its --sources), each to the ssh destination it pulls; None where it
+    has no session-copies unit."""
+    if command is None:
+        return None
+    args = argv(command)
+    if "--sources" not in args:
+        return {}
+    named = args[args.index("--sources") + 1:]
+    named = named[:next((i for i, a in enumerate(named) if a.startswith("--")), len(named))]
+    return dict(source.split("=", 1) for source in named)
+
+
+def relayed(units: dict) -> dict[str, str]:
+    """The hosts a host's hub relays (its --peer names), each to the ssh destination its forward reaches."""
+    hub = argv(units["container-hub"])
+    given = list(itertools.takewhile(lambda a: not a.startswith("--"), hub[hub.index("--peer") + 1:])) if "--peer" in hub else []
+    names = [peer.split("=", 1)[0] for peer in given]
+    return {name: argv(units[f"container-hub-peer-{name}"])[-1] for name in names}
+
+
+def get(hub: fakes.Hub, path: str):
+    conn = fakes.Unix(hub.socket)
+    conn.request("GET", path)
+    r = conn.getresponse()
+    raw = r.read()
+    conn.close()
+    return r.status, json.loads(raw) if r.status == 200 else raw
+
+
+def events(hub: fakes.Hub, path: str) -> list[dict]:
+    """The events a stream on a hub's socket sends from now on, as they arrive."""
+    heard = []
+
+    def listen() -> None:
+        try:
+            conn = fakes.Unix(hub.socket)
+            conn.timeout = 60
+            conn.request("GET", path)
+            for line in conn.getresponse():
+                if line.startswith(b"data:"):
+                    heard.append(json.loads(line[5:]))
+        except (OSError, http.client.HTTPException):
+            pass
+
+    threading.Thread(target=listen, daemon=True).start()
+    return heard
+
+
+# profiles as a host declares them: the module's option with a default, one owning two paths, and one retired
+DECLARED = {"defaultProfile": "personal", "profiles": {
+    "personal": {"dir": "~/.claude", "colour": "blue"},
+    "acme": {"dir": "~/.claude-acme", "paths": ["~/work/acme", "~/clients/acme"], "colour": "violet", "shared": True},
+    "old-co": {"dir": "~/.claude-old-co", "paths": ["~/work/old-co"], "colour": "cyan", "hidden": True}}}
+evaluated = subprocess.run(["nix", "eval", "--json", "--impure", "--expr",
+                            EXPR % {"repo": REPO, "hosts": json.dumps(json.dumps(HOSTS)), "declared": json.dumps(json.dumps(DECLARED))}],
+                           capture_output=True, text=True)
+if evaluated.returncode != 0:
+    fail("the container-hub module evaluates for every host", evaluated.stderr.strip()[-2000:])
+    finish()
+evaluated = json.loads(evaluated.stdout)
+peers = {host: relayed(units["hub"]) for host, units in evaluated["three"].items()}
+copies = {host: pulled(units["copies"]) for host, units in evaluated["three"].items()}
+
+# --- the module: who relays whom
+
+check("pc and zephylux, trusted alike, relay each other and the VPS trusted less, each over its entry's ssh login",
+      {"pc": {"zephylux": "max@zephylux", "vps": "vps.example"}, "zephylux": {"pc": "pc", "vps": "vps.example"}},
+      {host: peers[host] for host in ("pc", "zephylux")})
+check("the VPS relays neither, and holds no login to either", ({}, ["container-hub"]),
+      (peers["vps"], list(evaluated["three"]["vps"]["hub"])))
+real = {host: relayed(units["hub"]) for host, units in evaluated["real"].items()}
+check("the real list: pc's hub and the laptop's relay each other", (True, True), ("zephylux" in real["pc"], "pc" in real["zephylux"]))
+
+# --- the module: who pulls whose session copies
+
+check("pc and zephylux each pull the other's sessions and the VPS's, each over its entry's ssh login, into a copy"
+      " under the host's name", {"pc": {"zephylux": "max@zephylux", "vps": "vps.example"},
+                                 "zephylux": {"pc": "pc", "vps": "vps.example"}},
+      {host: copies[host] for host in ("pc", "zephylux")})
+check("the VPS pulls neither, and has no session-copies unit", None, copies["vps"])
+real_copies = {host: units["copies"] for host, units in evaluated["real"].items()}
+check("the real list: pc pulls the laptop's sessions, and the laptop pulls pc's and the worker hosts' users",
+      ({"zephylux": "zephylux"}, False, {"pc": "pc"}, True),
+      (pulled(real_copies["pc"]), "--worker-hosts" in argv(real_copies["pc"]),
+       pulled(real_copies["zephylux"]), "--worker-hosts" in argv(real_copies["zephylux"])))
+
+# --- the module: the profiles each host's hub offers
+
+check("profiles declared for a host reach the file its hub reads, each with its directory, the paths it owns, its colour, "
+      "whether its plan is shared and whether it is hidden, the default named",
+      {"default": "personal", "profiles": {
+          "personal": {"dir": "~/.claude", "paths": [], "colour": "blue", "shared": False, "hidden": False},
+          "acme": {"dir": "~/.claude-acme", "paths": ["~/work/acme", "~/clients/acme"], "colour": "violet", "shared": True, "hidden": False},
+          "old-co": {"dir": "~/.claude-old-co", "paths": ["~/work/old-co"], "colour": "cyan", "shared": False, "hidden": True}}},
+      evaluated["profiles"]["declared"])
+check("a hidden profile declared the default fails the switch", True, evaluated["profiles"]["refused"])
+check("the real hosts: personal the default, helferline owning ~/work/helferline and shared, on pc and the laptop alike",
+      [("personal", {"personal": ([], False), "helferline": (["~/work/helferline"], True)})] * 2,
+      [(p["default"], {name: (x["paths"], x["shared"]) for name, x in p["profiles"].items() if not x["hidden"]})
+       for p in (evaluated["profiles"]["pc"], evaluated["profiles"]["zephylux"])])
+
+# --- three hubs, each relaying what the module gave it
+
+hubs = {host: fakes.Hub(SCRATCH, host, "--url", f"http://{host}.invalid") for host in HOSTS}
+for host, hub in hubs.items():
+    hub.argv += ["--peer", *(f"{peer}={hubs[peer].socket}" for peer in peers[host])] if peers[host] else []
+processes = [hub.running(SESSIONS[host]) for host, hub in hubs.items()]
+
+try:
+    for hub in hubs.values():
+        hub.start()
+
+    def rail(host: str) -> dict[str, list[str]]:
+        """The sessions the hub tab of `host` shows, by the host each runs on: its own, and each peer's, relayed."""
+        own = get(hubs[host], "/api/hub")[1]
+        shown = {own["host"]: [u["unit"] for u in own["units"]]}
+        for peer in own["peers"]:
+            index = get(hubs[host], f"/h/{peer}/api/hub")[1]
+            shown[index["host"]] = [u["unit"] for u in index["units"]]
+        return shown
+
+    every = {host: [session] for host, session in SESSIONS.items()}
+    check("pc's hub tab shows every host's sessions", every, rail("pc"))
+    check("...and so does zephylux's, the same rail", every, rail("zephylux"))
+    check("the VPS's hub tab shows its own alone", {"vps": [SESSIONS["vps"]]}, rail("vps"))
+    check("...and relays neither of the others", [404, 404], [get(hubs["vps"], f"/h/{host}/api/hub")[0] for host in ("pc", "zephylux")])
+
+    streams = [events(hubs[host], f"/h/{peer}/events") for host in HOSTS for peer in peers[host]]
+    settles("every hub's relayed event streams reach the host each relays", [{"type": "reached"}] * len(streams),
+            lambda: [heard[0] if heard else None for heard in streams])
+finally:
+    for process in processes:
+        process.kill()
+    for hub in hubs.values():
+        if hub.proc and hub.proc.poll() is None:
+            hub.stop()
+
+finish()

@@ -3,6 +3,7 @@
 let
   home = config.home.homeDirectory;
   dotfiles = "${home}/.dotfiles";
+  agents = "${home}/repos/github/MaxWolf-01/agents";
   secrets = "${dotfiles}/secrets";
 
   backupPath = lib.makeBinPath (with pkgs; [
@@ -15,10 +16,11 @@ let
 
   # uv runs lifelog for the collectors' last runs jarvis-sync ships, and the
   # `clawd quota` report it ships; jq because bin/run-log builds its line with it;
-  # sops and gnugrep for with-secrets, which that report reads its org keys through;
+  # antigravity-cli for agy's plan in that report;
+  # sops and gnugrep for with-secrets, which it reads its org keys through;
   # util-linux for the flock it copies the lifelog folder under, google-health-collect's lock.
   syncPath = lib.makeBinPath (with pkgs; [
-    bash coreutils rsync openssh uv jq curl sops gnugrep util-linux
+    bash coreutils rsync openssh uv jq curl sops gnugrep util-linux antigravity-cli
   ]);
 
   mirrorPath = lib.makeBinPath (with pkgs; [
@@ -48,8 +50,15 @@ let
   # The retros' units: claude for the retro's stages, uv for its scripts, jq for both run logs.
   retroPath = "${home}/.nix-profile/bin:${home}/.claude/local:${home}/.local/bin:/usr/local/bin:/usr/bin:/bin";
 
+  # Whether the retros' stages run on a free worker host of the personal account, reached with the ssh
+  # agent's key, instead of on this laptop (`retro --help`, --place).
+  placeRetros = false;
+  retroEnv = [ "PATH=${retroPath}${lib.optionalString placeRetros ":${agents}/mx/bin"}" ownLogin ] # `hosts`
+    ++ lib.optional placeRetros "SSH_AUTH_SOCK=${sshAuthSock}";
+  placed = lib.optionalString placeRetros " --place personal";
+
   # The repos ./repo-retros lists, read when this module is built, so a change to the list reaches
-  # the timeout on the next switch; bin/workflow-retro reads the list itself at each run.
+  # the timeout on the next switch; workflow-retro reads the list itself at each run.
   repoRetros = builtins.filter (line: line != "")
     (map (line: lib.trim (builtins.head (lib.splitString "#" line)))
       (lib.splitString "\n" (builtins.readFile ./repo-retros)));
@@ -269,69 +278,6 @@ in
     };
   };
 
-  # --- Jarvis VPS workspace → rsync.net (via SSHFS) ---
-
-  systemd.user.services.jarvis-rsyncnet = {
-    Unit = {
-      Description = "Restic backup to rsync.net (jarvis workspace via SSHFS)";
-      X-SwitchMethod = "keep-old";
-      After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
-      Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
-    };
-    Service = {
-      Type = "oneshot";
-      TimeoutStartSec = "2h";
-      Environment = [
-        "PATH=${backupPath}:${lib.makeBinPath [ pkgs.sshfs ]}:/usr/bin"
-        "SSH_AUTH_SOCK=${sshAuthSock}"
-      ];
-      ExecStart = "${inhibitSleep "jarvis-rsyncnet"} ${dotfiles}/backup/sshfs_backup.sh ${secrets}/backup/restic/jarvis/rsyncnet.conf";
-    };
-  };
-
-  systemd.user.timers.jarvis-rsyncnet = {
-    Unit.Description = "Daily backup to rsync.net (jarvis workspace)";
-    Timer = {
-      OnCalendar = "daily";
-      Persistent = true;
-      RandomizedDelaySec = "20m";
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
-  # --- Jarvis VPS workspace → PC (via SSHFS) ---
-  # A copy on tank/max/restic, which the cold disks carry. It mounts jarvis at
-  # a path of its own (base_path in jarvis/pc.conf), so it can run beside
-  # jarvis-rsyncnet.
-
-  systemd.user.services.jarvis-pc = {
-    Unit = {
-      Description = "Restic backup to PC (jarvis workspace via SSHFS)";
-      X-SwitchMethod = "keep-old";
-      After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
-      Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
-    };
-    Service = {
-      Type = "oneshot";
-      TimeoutStartSec = "2h";
-      Environment = [
-        "PATH=${backupPath}:${lib.makeBinPath [ pkgs.sshfs ]}:/usr/bin"
-        "SSH_AUTH_SOCK=${sshAuthSock}"
-      ];
-      ExecStart = "${inhibitSleep "jarvis-pc"} ${dotfiles}/backup/sshfs_backup.sh ${secrets}/backup/restic/jarvis/pc.conf";
-    };
-  };
-
-  systemd.user.timers.jarvis-pc = {
-    Unit.Description = "Daily backup to PC (jarvis workspace)";
-    Timer = {
-      OnCalendar = "daily";
-      Persistent = true;
-      RandomizedDelaySec = "40m";
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
   # --- yapit prod → rsync.net (dumps staged on the VPS, then via SSHFS) ---
 
   systemd.user.services.yapit-rsyncnet = {
@@ -385,8 +331,6 @@ in
         "working-rsyncnet.service"
         "working-pc.service"
         "working-xmg19.service"
-        "jarvis-rsyncnet.service"
-        "jarvis-pc.service"
         "yapit-rsyncnet.service"
       ];
     };
@@ -583,7 +527,7 @@ in
   # mx's retros, run from the agents repo's checkout and checked every night: the workflow retro,
   # of the agents repo and every Claude Code session, then the repo retro of each repo on
   # ./repo-retros, one after another, each only when `retro --help`'s --after-merges says it is due.
-  # bin/workflow-retro says what each records. Persistent: a laptop asleep at 02:00 checks on
+  # `workflow-retro --help`, in mx's services/, says what each records. Persistent: a laptop asleep at 02:00 checks on
   # waking. The repo retros wait for the workflow retro to end.
   # Both are oneshots, which have no start timeout by default, so a wedged run would leave the unit
   # activating and every later night a silent no-op. On TERM the retro gives its stage a minute to
@@ -600,8 +544,8 @@ in
       Type = "oneshot";
       TimeoutStartSec = "12h"; # a real run takes an hour or two
       TimeoutStopSec = "3min";
-      Environment = [ "PATH=${retroPath}" ownLogin ];
-      ExecStart = "${dotfiles}/bin/workflow-retro ${home}/repos/github/MaxWolf-01/agents";
+      Environment = retroEnv;
+      ExecStart = "${agents}/mx/services/workflow-retro --run-log ${dotfiles}/bin/run-log ${agents}${placed}";
     };
   };
 
@@ -617,7 +561,7 @@ in
   # The weekly flake lock bump: bin/update-review builds every host with it and
   # has Claude rate it; the update dot shows the rating, and max applies it.
   # nix from the system profile, the claude wrapper from ~/.nix-profile (ownLogin),
-  # and the ssh agent for fetching master from GitHub.
+  # model-runs from mx/bin, which the review runs through, and the ssh agent for fetching master from GitHub.
   systemd.user.services.update-review = {
     Unit = {
       Description = "Bump the flake lock, build every host, and review it";
@@ -629,7 +573,7 @@ in
       TimeoutStartSec = "6h"; # every host's system builds twice, NVIDIA modules included
       Nice = 10;
       Environment = [
-        "PATH=${home}/.nix-profile/bin:${home}/.local/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/usr/bin:/bin"
+        "PATH=${home}/.nix-profile/bin:${home}/repos/github/MaxWolf-01/agents/mx/bin:${home}/.local/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/usr/bin:/bin"
         "SSH_AUTH_SOCK=${sshAuthSock}"
         ownLogin
       ];
@@ -654,10 +598,10 @@ in
     };
     Service = {
       Type = "oneshot";
-      TimeoutStartSec = "${toString (2 * builtins.length repoRetros)}h"; # up to two hours a repo
+      TimeoutStartSec = "${toString ((if placeRetros then 4 else 2) * builtins.length repoRetros)}h"; # up to two hours a repo, and two more waiting for a worker host
       TimeoutStopSec = "3min";
-      Environment = [ "PATH=${retroPath}" ownLogin ];
-      ExecStart = "${dotfiles}/bin/workflow-retro --repos ${home}/repos/github/MaxWolf-01/agents";
+      Environment = retroEnv;
+      ExecStart = "${agents}/mx/services/workflow-retro --run-log ${dotfiles}/bin/run-log --repos ${dotfiles}/nix/home/repo-retros ${agents}${placed}";
     };
   };
 
@@ -1288,7 +1232,7 @@ in
 
   systemd.user.services.jarvis-sync = {
     Unit = {
-      Description = "Sync selected dirs to jarvis VPS (read-only mirror)";
+      Description = "Sync selected dirs to Jarvis (read-only mirror)";
       After = [ "network-online.target" ];
       Wants = [ "network-online.target" ];
     };
@@ -1312,9 +1256,9 @@ in
   };
 
   # --- Jarvis → hypervisor ---
-  # The VPS cannot open a connection to the laptop, so Jarvis leaves the
+  # Jarvis's machine cannot open a connection to the laptop, so he leaves the
   # hypervisor's messages in an outbox there, and this pulls them into the
-  # hypervisor's inbox. While the laptop sleeps, they wait on the VPS.
+  # hypervisor's inbox. While the laptop sleeps, they wait there.
 
   systemd.user.services.hv-fetch = {
     Unit = {
@@ -1341,7 +1285,7 @@ in
   # The offset makes pc alert first and this host stay quiet, so a healthy setup
   # notifies once. /usr/bin for journalctl: this host's own, not a nix build, so
   # it reads a journal written by the same systemd that wrote it. uv runs
-  # bin/hosts, which says which host runs each backup.
+  # mx's `hosts`, which says which host runs each backup.
 
   systemd.user.services.overdue-check = {
     Unit = {

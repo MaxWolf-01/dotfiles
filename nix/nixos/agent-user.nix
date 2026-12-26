@@ -116,6 +116,12 @@ in
   # these triggering conditions, of which one has to hold.
   virtualisation.docker.rootless.enable = true;
   systemd.user.services.docker.unitConfig.ConditionUser = lib.mkForce (map (name: "|${name}") names);
+  # Docker's own default lets the build cache grow to three quarters of the disk. It holds the cache to this after
+  # each build, dropping what was used longest ago and nothing a build has open.
+  virtualisation.docker.rootless.daemon.settings.builder.gc = {
+    enabled = true;
+    policy = [ { all = true; maxUsedSpace = "20GB"; } ];
+  };
   # Its containers inherit this, as ssh-started processes inherit the same
   # value from nix/home/worker.nix.
   systemd.user.services.docker.serviceConfig.OOMScoreAdjust = 500;

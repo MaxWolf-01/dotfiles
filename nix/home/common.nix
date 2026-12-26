@@ -1,4 +1,7 @@
 { config, pkgs, lib, rime, system, ... }:
+let
+  jarvisAddress = "100.66.144.19";
+in
 {
   imports = [
     ./machines.nix
@@ -68,6 +71,39 @@
   # Ensure common dirs exist
   home.activation.createDirs = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
     mkdir -p ~/tmp ~/logs
+  '';
+
+  # agy's terminal sandbox mounts the system directories, the workspace and the paths its
+  # read_file rules allow, nothing else. A nix-built agy re-executes itself inside it through
+  # its /nix/store loader, and every nix-installed command resolves through the profiles, so
+  # without these rules no sandboxed command starts (google-antigravity/antigravity-cli#1753).
+  # agy runs every tool call without asking (`toolPermission`, max's ruling of 2026-12-22 in the agents tracker,
+  # a-permission-classifier-for-agy-measured D3). agy rewrites this file itself, so the step merges both in.
+  home.activation.agySettings = let
+    jq = "${pkgs.jq}/bin/jq";
+    mounts = builtins.toJSON [
+      "read_file(/nix/store)"
+      "read_file(/run/current-system)"
+      "read_file(${config.home.homeDirectory}/.nix-profile)"
+    ];
+  in lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+    settings="$HOME/.gemini/antigravity-cli/settings.json"
+    if ! ${jq} -e --argjson mounts '${mounts}' '$mounts - (.permissions.allow // []) == [] and .toolPermission == "always-proceed"' "$settings" > /dev/null 2>&1; then
+      if [[ -v DRY_RUN ]]; then
+        echo "would add agy's sandbox rules and tool permission to $settings"
+      else
+        mkdir -p "$(dirname "$settings")"
+        [[ -s $settings ]] || echo '{}' > "$settings"
+        tmp=$(mktemp "$settings.hm-XXXXXX")
+        if ${jq} --argjson mounts '${mounts}' \
+          '(.permissions.allow // []) as $allow | .permissions.allow = $allow + ($mounts - $allow) | .toolPermission = "always-proceed"' "$settings" > "$tmp"; then
+          mv "$tmp" "$settings"
+        else
+          rm -f "$tmp"
+          echo "agy: $settings is not JSON jq can read, so agy's sandboxed commands may not start" >&2
+        fi
+      fi
+    fi
   '';
 
   # Home Manager loads its session variables once per login, and every process
@@ -358,8 +394,27 @@
         Port = 8022;
       };
       jarvis = {
-        HostName = "100.124.185.86";
+        HostName = jarvisAddress;
         User = "root";
+      };
+      # Logins of jobs nobody is there for, each by a key of its own that can do
+      # nothing but the job: the push of the documents (nix/nixos/jarvis/sync.nix),
+      # and pc's reading of Jarvis's backup repository (backup/jarvis_repo_copy.sh).
+      jarvis-sync = {
+        HostName = jarvisAddress;
+        User = "jarvis-sync";
+        IdentityFile = "~/.ssh/jarvis-sync";
+        IdentityAgent = "none";
+        BatchMode = "yes";
+        StrictHostKeyChecking = "accept-new";
+      };
+      jarvis-repo = {
+        HostName = "zh5684.rsync.net";
+        User = "zh5684";
+        IdentityFile = "~/.ssh/jarvis-repo";
+        IdentityAgent = "none";
+        BatchMode = "yes";
+        StrictHostKeyChecking = "accept-new";
       };
       yapit-prod = {
         HostName = "100.64.187.19";
@@ -435,6 +490,7 @@
     antigravity-cli # agy
     ast-grep
     bubblewrap # what a test run is contained in
+    bun
     cargo
     csvlens
     curl
@@ -471,7 +527,7 @@
     tree
     uv
     vim
-    # util-linux's waitpid alone, for bin/notify: Ubuntu's util-linux leaves it
+    # util-linux's waitpid alone, for mx's `notify`: Ubuntu's util-linux leaves it
     # out, and the whole package would put a mount without setuid ahead of the
     # system's.
     (runCommand "waitpid" { } "mkdir -p $out/bin && ln -s ${util-linux}/bin/waitpid $out/bin/")

@@ -10,7 +10,7 @@ You review one bump of the dotfiles flake lock before it reaches any of max's ma
 - `diff-<host>.txt`: `nvd diff` of one host's system (or of the laptop's Home Manager) before and after: the packages whose version changed, were added or removed, and the closure size.
 - `build-<host>.log`: present only for a host whose new config failed to build; the build's error is at its end. `build-<host>-old.log` beside it means the old lock failed too.
 
-The hosts: zephylux, the laptop max works on (GNOME, an NVIDIA dGPU, Home Manager); pc, the backup hub (ZFS, NVIDIA, Docker, SFTPGo with a public surface); xmg19, a worker host (NVIDIA, Docker); jarvis and yapit-prod, Hetzner servers running Docker, once they run NixOS.
+The hosts: zephylux, the laptop max works on (GNOME, an NVIDIA dGPU, Home Manager); pc, the backup hub (ZFS, NVIDIA, Docker, SFTPGo with a public surface), which also runs jarvis in a VM (KVM, QEMU and passt are the wall around it, so an escape from any of them reaches pc); xmg19, a worker host (NVIDIA, Docker); jarvis, that VM, and yapit-prod, a Hetzner server, both running Docker, once they run NixOS.
 
 ## What to look at
 

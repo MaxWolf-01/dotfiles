@@ -63,7 +63,12 @@ is deliberately left out of every call. mutter makes a person confirm any
 display configuration a D-Bus client saves, so saving one would raise the
 keep-these-settings dialog on every replug. Nothing is written to monitors.xml.
 
-Reads and writes display state through gdctl(1). The picker runs fzf(1).
+`input` hands an LG monitor to another device plugged into it, and takes it
+back. While it shows the other device it is off the desktop, so the windows on
+it move to the other monitors.
+
+Reads and writes display state through gdctl(1). The picker runs fzf(1), and
+`input` runs ddcutil(1).
 
 Examples:
 
@@ -78,6 +83,8 @@ Examples:
     display-layout primary laptop
     display-layout scale hp 1.25
     display-layout edit
+    display-layout input
+    display-layout input hdmi-2
     display-layout apply --dry-run
     display-layout watch
 """
@@ -98,7 +105,7 @@ import textwrap
 import time
 import tty
 from collections.abc import Callable, Collection, Iterable
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Literal, NoReturn, Protocol, assert_never
 
@@ -2307,6 +2314,129 @@ def ask_name(terminal: Terminal, default: str | None) -> str | None:
             return name
         except LayoutError as exc:
             print(exc)
+
+
+# --- input: a monitor shared with a device that is not this machine
+
+LG_INPUTS = {"laptop": "0xd0", "hdmi-1": "0x90", "hdmi-2": "0x91"}
+"""LG's own codes for its inputs, the laptop being on DisplayPort 1.
+
+They are values of the manufacturer's feature F4, sent from source address
+0x50. The LG ULTRAWIDE here takes the standard input feature, 60, without
+switching, and reports DisplayPort 1 in it whatever it shows.
+"""
+
+
+@dataclass
+class InputArgs:
+    source: Annotated[Literal["laptop", "hdmi-1", "hdmi-2"] | None, tyro.conf.Positional,
+                      tyro.conf.arg(metavar="{laptop,hdmi-1,hdmi-2}")] = None
+    """What the monitor shows. Without it: laptop when the monitor is off the desktop, else the HDMI input used last."""
+    monitor: str | None = None
+    """The LG to switch, by its alias, or by its connector where it has none. Needed only when several are connected."""
+
+
+@app.command(name="input")
+def input_(args: InputArgs) -> None:
+    """Switch an LG monitor between this laptop and a device on its HDMI input.
+
+    Going to HDMI takes the monitor off the desktop. Coming back puts it where
+    it was, or above the others when other monitors are on by then. A monitor
+    does not say which of its inputs have a signal, so the first switch goes to
+    hdmi-1 unless told otherwise.
+    """
+    store = load_store()
+    state = read_state()
+    if mirror := mirrored(state):
+        raise LayoutError(f"{' and '.join(mirror)} mirror each other; input switches a monitor shown on its own")
+    names = known_names(store.aliases, list(state.monitors.values()))
+    lg = the_lg(state, names, args.monitor)
+    name = names[lg.connector]
+    now = live(state, names)
+    binding = {n: c for c, n in names.items()}
+    on_desktop = name in {s.name for s in now}
+    record = read_away(name)
+    source = args.source or ("laptop" if not on_desktop else record.source if record else "hdmi-1")
+
+    if source == "laptop":
+        if not on_desktop:
+            run(["gdctl", "set", *layout_args(with_back(now, name, lg.mode, record), binding)])
+        switch_input(lg, source)
+    else:
+        left = without(now, name) if on_desktop else now
+        switch_input(lg, source)
+        write_away(name, Away(source, now if on_desktop else record.arrangement if record else ()))
+        if on_desktop:
+            run(["gdctl", "set", *layout_args(left, binding)])
+    print(f"{name} shows {source}\n\n{picture(on_screen(store), store)}")
+
+
+def the_lg(state: State, names: dict[str, str], wanted: str | None) -> Monitor:
+    lgs = {names[c]: m for c, m in state.monitors.items() if m.vendor == "GSM"}
+    if wanted is not None and wanted not in lgs:
+        raise LayoutError(f"{wanted} is not a connected LG monitor; connected: {', '.join(lgs) or 'none'}")
+    if not lgs:
+        raise LayoutError("no LG monitor is connected, and input knows only LG's codes")
+    if wanted is None and len(lgs) > 1:
+        raise LayoutError(f"several LG monitors are connected; name one with --monitor: {', '.join(lgs)}")
+    return lgs[wanted] if wanted is not None else next(iter(lgs.values()))
+
+
+def switch_input(monitor: Monitor, source: str) -> None:
+    ddcutil = shutil.which("ddcutil")
+    if ddcutil is None:
+        raise CommandError("input runs ddcutil, which is not on PATH")
+    try:
+        run([ddcutil, "--sn", monitor.serial, "--i2c-source-addr=0x50", "--noverify", "setvcp", "F4", LG_INPUTS[source]])
+    except CommandError as exc:
+        raise CommandError(f"{exc}\nIf that is about permissions, ./setup monitor_inputs grants them") from None
+
+
+def without(arrangement: Arrangement, name: str) -> Arrangement:
+    """The arrangement with one monitor off, the others closed up and one of them primary."""
+    rest = [s for s in arrangement if s.name != name]
+    if not rest:
+        raise LayoutError(f"{name} is the only monitor on; the desktop needs another one")
+    boxes = close_up({}, {s.name: bounds(s) for s in rest})
+    primary = next((s.name for s in rest if s.primary), None) or next(
+        (s.name for s in rest if s.name == "laptop"), rest[0].name)
+    return at_origin(tuple(
+        replace(s, x=boxes[s.name][0], y=boxes[s.name][1], primary=s.name == primary) for s in rest))
+
+
+@dataclass(frozen=True)
+class Away:
+    """A monitor showing another device."""
+
+    source: str
+    arrangement: Arrangement
+    """What was on screen before it left. Empty when it was off already."""
+
+
+def with_back(now: Arrangement, name: str, mode: str, away: Away | None) -> Arrangement:
+    """The arrangement with a monitor on again: as before it left if the same others are on, else above them."""
+    if away and {s.name for s in away.arrangement} == {name, *(s.name for s in now)}:
+        return away.arrangement
+    top = Screen(name, mode, 0, min(s.y for s in now) - resolution(mode, name)[1])
+    return snap((*now, top), name)
+
+
+def away_file(name: str) -> Path:
+    return recent_file().parent / f"away-{name}.json"
+
+
+def read_away(name: str) -> Away | None:
+    path = away_file(name)
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text())
+    return Away(data["source"], tuple(Screen(**s) for s in data["arrangement"]))
+
+
+def write_away(name: str, away: Away) -> None:
+    path = away_file(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(asdict(away)))
 
 
 @dataclass

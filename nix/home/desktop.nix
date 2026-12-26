@@ -3,7 +3,7 @@ let
   dotfiles = "${config.home.homeDirectory}/.dotfiles";
 in
 {
-  imports = [ ./firefox.nix ./ghostty.nix ./newsboat.nix ];
+  imports = [ ./firefox.nix ./ghostty.nix ./newsboat.nix ./tabs.nix ];
 
   home.file.".icons".source = ../../desktop/icons;
 
@@ -44,6 +44,7 @@ in
 
   home.packages = with pkgs; [
     bitwarden-cli # bw
+    ddcutil # display-layout input
     # PS5 Remote Play; its state, registration keys included, is backed up, not declared.
     # Sony's PSN push server sends no intermediate certificate, so chiaki-ng
     # fetches it and verifies the chain against the CA bundle libcurl names.
@@ -71,7 +72,6 @@ in
     slack
     slackdump # bin/slack-archive keeps a searchable copy of a workspace with it
     sshfs
-    chromium
     zathura
     texliveFull
     pandoc

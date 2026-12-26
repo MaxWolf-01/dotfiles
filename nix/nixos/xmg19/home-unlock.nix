@@ -1,7 +1,7 @@
 # /home lives on its own LUKS volume (disk-config.nix) that no boot opens: the
 # TPM unlocks the system disk for anyone holding the laptop, so the worktrees,
 # Claude logins and dotdirs sit behind a key that only zephylux holds, in
-# secrets/creds/raw/xmg19-home-luks. `hosts unlock xmg19` (bin/hosts) pipes it into
+# secrets/creds/raw/xmg19-home-luks. `hosts unlock xmg19` (mx's) pipes it into
 # host-unlock-receive below. Until then xmg19 runs without a /home: sshd,
 # tailscale and the backups landing in /srv work, and a login lands in a home
 # that is not there.
@@ -102,5 +102,8 @@ in
       fi
     '';
   };
-  systemd.tmpfiles.rules = [ "d /root/.tmp 0700 root root -" ];
+  # `nix develop -c` replaces itself with the command it runs, so nothing is left to remove the nix-shell.* directory
+  # it made, nor what the command left in it. The ages leave out a directory's access time, as ../tmp.conf does.
+  systemd.tmpfiles.rules = [ "d /root/.tmp 0700 root root -" ]
+    ++ map (user: "e ${config.users.users.${user}.home}/.tmp - - - abcmBM:3d") homeUsers;
 }

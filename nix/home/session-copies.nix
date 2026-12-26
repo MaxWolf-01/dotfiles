@@ -1,7 +1,7 @@
 # session-copies: every 2 minutes, pull max's sessions from each host this
 # one's hub relays (containerHub.peers, by the rule ./machines.nix
 # states), into ~/.local/share/session-copies/<host>/<user>/. What a pull
-# copies: bin/session-copies --help.
+# copies: `session-copies --help`, in mx's services/ (the agents checkout).
 #
 # The copies are what the hub reads of a host that does not answer, and what
 # it forks from. On the laptop they also land in its working backup, which is
@@ -18,8 +18,8 @@
 let
   cfg = config.sessionCopies;
   peers = config.containerHub.peers;
-  dotfiles = "${config.home.homeDirectory}/.dotfiles";
-  # bin/session-copies is a uv script driving rsync over ssh, and asks bin/hosts,
+  home = config.home.homeDirectory;
+  # session-copies is a uv script driving rsync over ssh, and asks mx's `hosts`,
   # another, for the worker users; jq for bin/run-log.
   path = lib.makeBinPath (with pkgs; [ bash coreutils uv rsync openssh jq ]);
   sources = lib.attrNames peers ++ lib.optional cfg.workerHosts "the worker hosts";
@@ -39,10 +39,10 @@ in
       Service = {
         Type = "oneshot";
         Environment = [ "PATH=${path}" "SSH_AUTH_SOCK=%t/ssh-agent" ];
-        ExecStart = lib.escapeShellArgs ([ "${dotfiles}/bin/session-copies" ]
+        ExecStart = lib.escapeShellArgs ([ "${home}/repos/github/MaxWolf-01/agents/mx/services/session-copies" ]
           ++ lib.optionals (peers != { }) ([ "--sources" ] ++ lib.mapAttrsToList (name: host: "${name}=${host.ssh}") peers)
           ++ lib.optional cfg.workerHosts "--worker-hosts"
-          ++ [ "--record" ]);
+          ++ [ "--run-log" "${home}/.dotfiles/bin/run-log" ]);
         # The first run copies every transcript a source has; later ones send
         # what changed. oneshot has no start timeout of its own, and a hung run
         # would make every later firing a silent no-op.

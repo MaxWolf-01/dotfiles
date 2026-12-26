@@ -3,6 +3,7 @@
 let
   home = config.home.homeDirectory;
   dotfiles = "${home}/.dotfiles";
+  agents = "${home}/repos/github/MaxWolf-01/agents";
   secrets = "${dotfiles}/secrets";
 
   backupPath = lib.makeBinPath (with pkgs; [
@@ -26,7 +27,7 @@ let
 
   # systemd for journalctl: the watchdog asks it when units without a run log
   # last finished cleanly, here and (over ssh) on the laptop; uv runs
-  # bin/hosts, which says which host runs each backup.
+  # mx's `hosts`, which says which host runs each backup.
   watchdogPath = "${backupPath}:${lib.makeBinPath [ pkgs.systemd pkgs.uv ]}";
 
   # picture-index-ship: util-linux's mountpoint tells a locked phone dataset,
@@ -35,11 +36,6 @@ let
   pictureShipPath = lib.makeBinPath (with pkgs; [
     bash coreutils util-linux uv rsync openssh jq
   ]);
-
-  # The quota spender: uv runs it, bash and sops read each drained account's
-  # setup-token through claude-accounts.sh, git reads the drain's trailers, and
-  # ssh tells the hypervisor on the laptop.
-  spenderPath = lib.makeBinPath (with pkgs; [ bash coreutils uv git sops openssh ]);
 
   # ssh-agent socket (managed by services.ssh-agent in common.nix)
   sshAuthSock = "/run/user/1000/ssh-agent";
@@ -446,14 +442,15 @@ in
   };
 
   # --- mx plugin update ---
-  # Claude Code updates its plugins only when an interactive session starts,
+  # agy never updates a plugin, and Claude Code only when an interactive session starts,
   # and max may open none on pc for weeks while the hub reads the plugin's files.
-  # ~/.nix-profile/bin first, so claude is the wrapper in front of the real one
-  # in ~/.local/bin; git is what the marketplace update fetches with.
+  # The profile's bin first, for agy and so that claude is the wrapper in front of
+  # the real one in ~/.local/bin; git is what both plugins are fetched with, and uv
+  # runs the install.
 
   systemd.user.services.mx-plugin-update = {
     Unit = {
-      Description = "Update the mx plugin in max's Claude profiles";
+      Description = "Update the mx plugin in max's base harnesses";
       After = [ "network-online.target" ];
       Wants = [ "network-online.target" ];
     };
@@ -461,10 +458,10 @@ in
       Type = "oneshot";
       TimeoutStartSec = "15m";
       Environment = [
-        "PATH=${home}/.nix-profile/bin:${home}/.local/bin:${lib.makeBinPath (with pkgs; [ bash coreutils gnugrep gnused jq git ])}"
+        "PATH=${config.home.profileDirectory}/bin:${home}/.local/bin:${lib.makeBinPath (with pkgs; [ bash coreutils gnugrep gnused jq git uv ])}"
         "CLAUDE_ACCOUNT_SWITCH=ignore"
       ];
-      ExecStart = "${dotfiles}/bin/mx-plugin-update";
+      ExecStart = "${agents}/bin/mx-plugin-update";
     };
   };
 
@@ -474,6 +471,35 @@ in
       OnCalendar = "daily";
       Persistent = true;
       RandomizedDelaySec = "1h";
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
+  # --- Jarvis's backup repository, rsync.net → PC ---
+  # He pushes it there himself, some hours earlier (nix/nixos/jarvis/backup.nix). The copy is on
+  # tank/max/restic, which the cold disks carry.
+
+  systemd.user.services.jarvis-repo-copy = {
+    Unit = {
+      Description = "Copy Jarvis's backup repository from rsync.net";
+      X-SwitchMethod = "keep-old";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      TimeoutStartSec = "6h";
+      Environment = [ "PATH=${lib.makeBinPath (with pkgs; [ bash coreutils findutils gnugrep gnused gawk jq openssh rsync util-linux diffutils ])}" ];
+      ExecStart = "${dotfiles}/backup/jarvis_repo_copy.sh";
+    };
+  };
+
+  systemd.user.timers.jarvis-repo-copy = {
+    Unit.Description = "Daily copy of Jarvis's backup repository";
+    Timer = {
+      OnCalendar = "*-*-* 06:00:00";
+      Persistent = true;
+      RandomizedDelaySec = "30m";
     };
     Install.WantedBy = [ "timers.target" ];
   };
@@ -514,29 +540,35 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
-  # --- Quota spender ---
-  # Opens a usage drain on each account it watches while that account's week is
-  # behind the pace line before its reset, and tells the hypervisor, which runs on
-  # the laptop, what it may spend: `quota-spender --help`. Runs continuously, waking on a pause, the
-  # line's boundaries and its usage polls. hv needs node, which a non-interactive
-  # ssh finds only in the Nix profile; hv reads the message on stdin.
+  # --- The drain ---
+  # Runs background jobs out of what each subscription's week has left, inside the limits max sets:
+  # `drain --help`. It runs continuously and waits on its log, its items and its meter. It tells the
+  # hypervisor, which runs on the laptop, what changed; hv needs node, which a non-interactive ssh finds
+  # only in the Nix profile, and reads the message on stdin.
 
-  systemd.user.services.quota-spender = {
+  systemd.user.services.drain = {
     Unit = {
-      Description = "Open a usage drain for the weekly Claude quota that would lapse at the reset";
+      Description = "The drain: background work out of each subscription's week";
       After = [ "network-online.target" "ssh-agent.service" ];
       Wants = [ "network-online.target" ];
     };
     Service = {
       Environment = [
-        "PATH=${spenderPath}"
+        # The profile's bin comes before ~/.local/bin, so that claude is the wrapper in front of the real one.
+        # ~/drain-run/now is the `now` of the job videos while that is a prototype.
+        "PATH=${agents}/mx/bin:${home}/drain-run/now:${config.home.profileDirectory}/bin:${home}/.local/bin:/run/wrappers/bin:/run/current-system/sw/bin"
         "PYTHONUNBUFFERED=1"
         "SSH_AUTH_SOCK=${sshAuthSock}"
-        # Quoted whole: systemd splits an unquoted value at its spaces, and the remote PATH= in it then overrode this
-        # unit's own PATH.
-        "\"QUOTA_SPENDER_TELL=ssh -o BatchMode=yes -o ConnectTimeout=20 zephylux PATH=$HOME/.nix-profile/bin:$PATH repos/github/MaxWolf-01/agents/hypervisor/hv tell --ping\""
+        "CLAUDE_ACCOUNT_SWITCH=ignore"
+        # agy looks for its login in a file, where it is on pc, only when it takes itself to be run over ssh.
+        "\"SSH_CONNECTION=127.0.0.1 0 127.0.0.1 22\""
+        # Quoted whole: systemd splits an unquoted value at its spaces, and the remote PATH= in it would then override
+        # this unit's own PATH.
+        "\"DRAIN_TELL=ssh -o BatchMode=yes -o ConnectTimeout=20 zephylux PATH=$HOME/.nix-profile/bin:$PATH repos/github/MaxWolf-01/agents/hypervisor/hv tell --ping\""
       ];
-      ExecStart = "${dotfiles}/bin/quota-spender run";
+      ExecStart = "${agents}/bin/drain run";
+      # An item outlives the loop, and the next loop goes on with it.
+      KillMode = "process";
       Restart = "on-failure";
       RestartSec = "30s";
     };

@@ -9,7 +9,6 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
-import sys
 import tempfile
 import urllib.error
 import urllib.request
@@ -17,6 +16,8 @@ from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
+
+from scribe.terminal import Steps
 
 REMOTE_HOST = "pc"
 """Leaves through the home connection, which YouTube does not refuse as it does some VPN addresses."""
@@ -26,8 +27,8 @@ class Failed(Exception):
     """A download that failed for a reason worth showing verbatim."""
 
 
-def say(text: str) -> None:
-    print(text, file=sys.stderr, flush=True)
+OUT = Steps()
+say = OUT.say
 
 
 # ---------------------------------------------------------------- videos
