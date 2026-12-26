@@ -46,7 +46,7 @@ let
     name = "worker-leftovers";
     # dispatch-ctl's needs too, which it runs. uv is not among them: only its cache is touched.
     runtimeInputs = with pkgs; [
-      bash coreutils findutils gawk git gnugrep gnused jq procps systemd tmux util-linux
+      bash coreutils findutils gawk git gnugrep gnused procps systemd tmux util-linux
       osConfig.virtualisation.docker.rootless.package
     ];
     text = builtins.readFile ./worker-leftovers.sh;
@@ -110,8 +110,11 @@ in
 
   systemd.user.services.worker-leftovers = {
     Unit.Description = "Clear what dispatched work left behind";
+    Unit.After = [ "docker.service" ];
     Service = {
       Type = "oneshot";
+      # oneshot has no start timeout of its own, and a hung run would make every later firing a silent no-op.
+      TimeoutStartSec = "2h";
       ExecStart = lib.getExe leftovers;
       Environment = "DOCKER_HOST=${config.home.sessionVariables.DOCKER_HOST}";
       # A run's work goes first.

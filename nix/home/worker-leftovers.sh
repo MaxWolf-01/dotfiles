@@ -31,16 +31,21 @@ uv_environments() {
     local envs=$cache/environments-v2 trash=$cache/worker-leftovers-trash
     [ -d "$envs" ] || return 0
     # Python reads pyvenv.cfg at every start, and relatime records a read at most 24 hours late.
-    old=$(find "$envs" -mindepth 2 -maxdepth 2 -name pyvenv.cfg -atime +2 -printf '%h\n' | sed 's|.*/||' | sort)
+    old=$(find "$envs" -ignore_readdir_race -mindepth 2 -maxdepth 2 -name pyvenv.cfg -atime +2 -printf '%h\n' | sed 's|.*/||' | sort) ||
+        { problem "$envs could not be read whole, so its environments stay"; return; }
     # After the find, so a program started meanwhile is seen.
     open=$(cat /proc/[0-9]*/{cmdline,environ,maps} 2>/dev/null | grep -aoE 'environments-v2/[^/[:space:][:cntrl:]]+' | sed 's|.*/||' | sort -u || true)
     old=$(comm -23 <(echo "$old") <(echo "$open"))
+    if [ -n "$old" ] && [ -z "$dry" ]; then
+        # Renamed first: deleting takes minutes, in which uv would find an environment half gone.
+        if ! { mkdir -p "$trash" && (cd "$envs" && xargs -d '\n' mv -t "$trash" -- <<<"$old"); }; then
+            problem "not every uv environment could be moved to $trash"
+            return
+        fi
+    fi
     [ -z "$old" ] || removed "$(wc -l <<<"$old") uv environments"
-    [ -z "$dry" ] || return 0
-    # Renamed first: deleting takes minutes, in which uv would find an environment half gone.
-    mkdir -p "$trash"
-    [ -z "$old" ] || (cd "$envs" && xargs -d '\n' mv -t "$trash" -- <<<"$old") || problem "not every uv environment could be moved out of $envs"
-    rm -rf "$trash" || problem "$trash is not empty"
+    # Without an old one too: a run cut off while deleting left the rest here.
+    [ -n "$dry" ] || rm -rf "$trash" || problem "$trash could not be deleted"
 }
 
 docker_images() {
@@ -50,7 +55,8 @@ docker_images() {
     [ -n "$images" ] || return 0
     # An image built from cache alone keeps its old creation time; only the tag's time is new.
     while IFS=$'\t' read -r tagged id refs; do
-        [[ $tagged < $before ]] || continue
+        # Docker's older image store records no time for a pull, which reads as year 1.
+        [[ $tagged < $before && $tagged != 0001-* ]] || continue
         [ -z "$(docker ps --all --quiet --filter "ancestor=$id")" ] || continue
         # shellcheck disable=SC2086 # one word per tag
         if [ -n "$dry" ] || docker image rm ${refs:-$id} >/dev/null; then
@@ -74,8 +80,8 @@ checkouts() {
     for scratch in "${DISPATCH_STATE:-$HOME/.local/state/dispatch}"/*/; do
         scratch=${scratch%/}
         [ -s "$scratch/manifest" ] || continue
-        # One staged before its cleanup refused over uncommitted work.
-        grep -q '^foreign()' "$scratch/dispatch-ctl" || { echo "kept the checkouts of $scratch: its dispatch-ctl deletes uncommitted work"; continue; }
+        # One staged before its --help says that its cleanup refuses over uncommitted work.
+        grep -q '^#.*an uncommitted change' "$scratch/dispatch-ctl" || { echo "kept the checkouts of $scratch: its dispatch-ctl may delete uncommitted work"; continue; }
         cfg() { sed -n "s/^$1=//p" "$scratch/config"; }
         repo=$(cfg repo) worktrees=$(cfg worktrees)
         while read -r name state run _; do
