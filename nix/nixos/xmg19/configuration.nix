@@ -174,7 +174,8 @@
   # User
   users.users.max = {
     isNormalUser = true;
-    extraGroups = [ "wheel" "docker" "networkmanager" ];
+    # Not docker, whose members are root without a touch: `sudo docker` takes one.
+    extraGroups = [ "wheel" "networkmanager" ];
     shell = pkgs.zsh;
     linger = true;
     initialPassword = "max"; # change with passwd after first login
@@ -190,7 +191,8 @@
   nixpkgs.config.allowUnfree = true;
   nix.settings = {
     experimental-features = [ "nix-command" "flakes" ];
-    trusted-users = [ "max" ];
+    # No trusted-users: the daemon runs what a trusted user tells it to as root,
+    # without the touch sudo asks for.
     auto-optimise-store = true;
   };
 

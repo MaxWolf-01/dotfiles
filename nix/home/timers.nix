@@ -1487,8 +1487,8 @@ Don't hibernate or suspend until then. The kernel logged: $line"
 
   # --- Tailnet Lock: keep Mullvad exit nodes signed ---
   # A user timer suffices here: zephylux grants max the tailscale operator role,
-  # which carries the write access `lock sign` needs. pc has no operator, so its
-  # equivalent is a root service in nix/nixos/pc/tailnet-lock.nix.
+  # which carries the write access `lock sign` needs. pc's equivalent is a system
+  # service running as max, in nix/nixos/pc/tailnet-lock.nix.
 
   systemd.user.services.tailnet-lock-sign = {
     Unit = {

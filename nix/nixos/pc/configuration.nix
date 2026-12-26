@@ -160,7 +160,8 @@
   nixpkgs.config.allowUnfree = true;
   nix.settings = {
     experimental-features = [ "nix-command" "flakes" ];
-    trusted-users = [ "max" ];
+    # No trusted-users: the daemon runs what a trusted user tells it to as root,
+    # without the touch sudo asks for.
     auto-optimise-store = true;
   };
 
