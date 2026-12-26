@@ -46,7 +46,7 @@ PRICES = {price.model: price for price in (
     Price("claude-opus-5-5", 4, 0.20, 5, 8, 20, *CLAUDE),
     Price("claude-sonnet-5-6", 2, 0.10, 2.50, 4, 10, *CLAUDE),
     Price("claude-sonnet-5-5", 2, 0.10, 2.50, 4, 10, *CLAUDE),
-    Price("claude-haiku-5-5", 0.10, 0.01, 0.125, 0.20, 0.50, *CLAUDE, "A prompt over 100,000 tokens costs five times this and is counted at this."),
+    Price("claude-haiku-5-5", 0.10, 0.01, 0.125, 0.20, 0.50, *CLAUDE, "A prompt over 100,000 tokens costs five times as much, and is counted here as if it did not."),
     Price("gemini-4-neon", 3, 0.15, 0, 0, 15, *GEMINI),
     Price("gemini-4-carbon", 4, 0.20, 0, 0, 20, *GEMINI),
 )}
