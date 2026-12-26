@@ -438,6 +438,7 @@ class SunViewer:
                 target_time = now - timedelta(minutes=2)  # Always fetch recent images (2 min accounts for API delay)
                 
                 if not (data := self.client.get_closest_image(target_time)):
+                    time.sleep(self.poll_interval)
                     continue
                 
                 image_id = data['id']
