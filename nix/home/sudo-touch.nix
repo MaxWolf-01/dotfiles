@@ -80,7 +80,12 @@ in
   systemd.user.services.ssh-sk-agent = {
     Unit.Description = "SSH agent holding only the YubiKeys' sk keys, forwarded to ${lib.concatStringsSep " and " (lib.attrNames forwarded)}";
     Service = {
-      ExecStartPre = "${pkgs.coreutils}/bin/rm -f %t/ssh-sk-agent";
+      ExecStartPre = [
+        "${pkgs.coreutils}/bin/rm -f %t/ssh-sk-agent"
+        # Has a job wait for max as the askpass says, not from the start of an ssh -t that forwards this agent
+        # (`job --help`, Asks).
+        "${pkgs.coreutils}/bin/touch %t/ssh-sk-agent.tells-job"
+      ];
       ExecStart = "${pkgs.openssh}/bin/ssh-agent -D -a %t/ssh-sk-agent";
       ExecStartPost = "${load}";
       Environment = [

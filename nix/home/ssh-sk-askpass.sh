@@ -11,13 +11,21 @@
 # One sudo asks many times: once per YubiKey in the agent, and again after each
 # missed touch (sudo-touch.nix). Those asks share one notification, which goes
 # $grace seconds after the last of them ends, or after the key's second wait
-# when a touch was missed (below). With no YubiKey plugged in it shows nothing,
-# since every ask fails at once.
+# when a touch was missed (below). With no YubiKey plugged in every ask fails at
+# once and sudo goes on to the password: a job is told that (`job touch absent`),
+# and an ssh no job started shows nothing.
 #
 # Which host asked: the agent's only clients are the ssh processes forwarding it,
 # so the client on the other end of each connection to the agent's socket is
 # followed to its TCP peer, and that address looked up in $SSH_SK_HOSTS
 # ("address name" lines). A host it cannot place is named as unknown.
+
+# ssh-agent sends SIGTERM once the key has answered: within two milliseconds
+# where none is plugged in, and at any point of what follows. It waits for this
+# script to exit before it answers the host. Kept in `ended` until the file below
+# says which job waits, by which the end takes the mark down.
+ended=
+trap 'ended=1' TERM INT HUP
 
 set -uo pipefail
 
@@ -36,8 +44,6 @@ fido_present() {
     done
     return 1
 }
-fido_present || exit 0
-
 # The pids of the ssh processes connected to the agent: the agent's end of each
 # connection names the client's end by inode, and only the client's end carries
 # a process (ssh-agent is not dumpable, so ss cannot see its descriptors).
@@ -75,17 +81,34 @@ pane_of() { # <pid>
     done
 }
 
+mkdir -p "$state"
+now() { echo $((${EPOCHREALTIME/[.,]/} / 1000)); }
+
 hosts=$(hosts_asking | sort -u | paste -sd, - | sed 's/,/ or /g')
 hosts="${hosts:-an unknown host}"
+
+# The asks of one sudo are a round trip apart, and one told is enough. After a
+# wrong password sudo asks again, no sooner than PAM's delay of 1 s or more.
+if ! fido_present; then
+    [ "${SSH_ASKPASS_PROMPT:-}" = none ] || exit 0
+    pids=$(clients | sort -u | paste -sd' ' -)
+    told='' at=0
+    read -r at told 2>/dev/null <"$state/absent"
+    if [ "$told" != "$pids" ] || [ $(($(now) - at)) -ge 1000 ]; then
+        for pid in $pids; do
+            job touch absent "$pid" "$hosts" >/dev/null 2>&1 && break
+        done
+    fi
+    echo "$(now) $pids" >"$state/absent"
+    exit 0
+fi
+
 key="ssh-sk-${hosts//[^A-Za-z0-9._-]/_}"
 # The asks of one burst share a notification. This file holds, of the burst:
 # its latest ask, the ssh-agent it came from, the job that waits (or -), the
 # milliseconds the key last waited for a touch, and whether it gave up (1) or
 # was touched (0). The lock keeps an ask starting and one ending apart.
 owner="$state/$key"
-mkdir -p "$state"
-
-now() { echo $((${EPOCHREALTIME/[.,]/} / 1000)); }
 
 # Takes the notification down $grace seconds from now, or with `retry`, from
 # the end of the signature ssh-agent tries next, unless another ask has come by
@@ -176,10 +199,6 @@ end() {
     exit 0
 }
 began=$(now)
-# ssh-agent's SIGTERM can come at any point. One during the raise is kept until
-# the file says which job waits, by which the end takes the mark down.
-ended=
-trap 'ended=1' TERM INT HUP
 
 # The first ask of a burst raises the notification, which outlives it, as long
 # as ssh-agent lives, until withdraw_later takes it down. Later asks leave it

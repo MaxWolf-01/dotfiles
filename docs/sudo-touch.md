@@ -16,7 +16,9 @@ timeout for a missing PIN and tries once more with an empty one. With no key
 plugged in, every ask fails at once. A sudo on pc and xmg19 raises one
 notification on the laptop for all its asks, and so does one in a `job` on
 zephylux (`job --help`, Asks); in a plain shell on zephylux each ask prints the
-cue in the terminal. A machine set up
+cue in the terminal. With no key plugged in, a sudo on pc and xmg19 that a `job`
+started shows as waiting for the password; `tests/sudo-touch-vm.nix` runs both
+through. A machine set up
 before the ten asks keeps one on zephylux until `./setup sudo_touch` runs
 there again; pc and xmg19 take them with their next `nswitch`.
 
