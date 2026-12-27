@@ -5,6 +5,9 @@ directly; no framework.
 
 What max relies on: sudo on pc takes a touch, and where none comes it takes his password on the terminal deploy runs
 in; with neither, pc stays as it was. His password is in no argument list, no output and no file.
+
+And what pc's units run from its checkouts is as new as its system: both move before the switch, and one that cannot
+move without losing something stays, with pc on the system it ran.
 """
 
 import os
@@ -22,7 +25,7 @@ PASSWORD = "correct-horse-9f3"
 PROMPT = b"[sudo] password for max: "
 
 FAKES = {
-    "hostname": "echo laptop",
+    "hostname": "echo ${HOST_REACHED:-laptop}",
     # As sshd does, it gives the command on the host a controlling terminal only with -t; a touch reaches the host only
     # through the YubiKeys' agent, which ssh forwards where SSH_SK_FORWARD names it.
     "ssh": """
@@ -33,14 +36,23 @@ FAKES = {
             -o) shift ;;
             pc) shift; break ;;
         esac; shift; done
+        echo login >>"$SCRATCH/events"
+        export HOST_REACHED=pc HOME="$SCRATCH/pc"
         [ "${SSH_SK_FORWARD:-}" = "$XDG_RUNTIME_DIR/ssh-sk-agent" ] || TOUCH=
         case "$*" in
             nixos-rebuild*) exec "${tty[@]}" "$@" ;;
             *booted-system*) exit 1 ;;
+            "test -e /etc/NIXOS") exit ;;
+            *) exec bash -c "$*" ;;
         esac""",
     "nixos-rebuild": """
         echo "building the system configuration..."
-        sudo nix-env --set && sudo switch-to-configuration switch""",
+        echo "switch begins" >>"$SCRATCH/events"
+        ls "$HOME/.dotfiles/bin" >"$SCRATCH/scripts-at-switch" 2>/dev/null
+        sudo nix-env --set && sudo switch-to-configuration switch
+        status=$?
+        echo "switch ends" >>"$SCRATCH/events"
+        exit $status""",
     # A password is remembered for the terminal it was typed on, as sudo's timestamp is.
     "sudo": """
         if [ -z "${TOUCH:-}" ] && [ ! -e "$SCRATCH/granted" ]; then
@@ -62,7 +74,7 @@ class Host:
     def __init__(self, scratch: Path, touch: bool):
         self.scratch = scratch
         home, fakes, adapters = scratch / "home", scratch / "fakes", scratch / "mx/adapters"
-        for d in (home, fakes, adapters, scratch / "mx/bin"):
+        for d in (home, fakes, adapters, scratch / "mx/bin", scratch / "pc"):
             d.mkdir(parents=True)
         (adapters / "front_end.py").touch()
         for path, body in [*((fakes / name, body) for name, body in FAKES.items()), (scratch / "mx/bin/hosts", "")]:
@@ -75,14 +87,32 @@ class Host:
             "PASSWORD_SUM": digest,
             "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_COUNT": "0", "TOUCH": "1" if touch else "",
         }
-        dotfiles = home / ".dotfiles"
-        for args in (["init", "-q", "--bare", "-b", "master", str(scratch / "origin")],
-                     ["init", "-q", "-b", "master", str(dotfiles)],
-                     ["-C", str(dotfiles), "-c", "user.name=max", "-c", "user.email=max@laptop", "commit", "-q",
-                      "--allow-empty", "-m", "base"],
-                     ["-C", str(dotfiles), "remote", "add", "origin", str(scratch / "origin")],
-                     ["-C", str(dotfiles), "push", "-q", "-u", "origin", "master"]):
-            subprocess.run(["git", *args], env=self.env, check=True)
+        self.dotfiles = self.repo("dotfiles", home / ".dotfiles")
+
+    def git(self, repo: Path, *args: str) -> str:
+        return subprocess.run(["git", "-C", str(repo), "-c", "user.name=max", "-c", "user.email=max@laptop", *args],
+                              env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, repo: Path, file: str, text: str) -> str:
+        (repo / file).parent.mkdir(exist_ok=True)
+        (repo / file).write_text(text)
+        self.git(repo, "add", "-f", file)
+        self.git(repo, "commit", "-q", "-m", f"{file}: {text}")
+        return self.git(repo, "rev-parse", "HEAD")
+
+    def repo(self, name: str, checkout: Path) -> Path:
+        """A checkout on the laptop, pushed to an origin of its own."""
+        checkout.mkdir()
+        self.git(self.scratch, "init", "-q", "--bare", "-b", "master", f"origin-{name}")
+        self.git(checkout, "init", "-q", "-b", "master")
+        self.git(checkout, "remote", "add", "origin", str(self.scratch / f"origin-{name}"))
+        self.commit(checkout, "config", "old")
+        self.git(checkout, "push", "-q", "-u", "origin", "master")
+        return checkout
+
+    def events(self) -> list[str]:
+        log = self.scratch / "events"
+        return log.read_text().splitlines() if log.exists() else []
 
     def changed(self) -> list[str]:
         """What ran as root on pc."""
@@ -110,6 +140,25 @@ class Host:
         run = subprocess.run([BIN / "deploy", "pc"], env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True, start_new_session=True)
         return run.returncode, run.stdout
+
+
+class HostWithCheckouts(Host):
+    """pc has both checkouts, each one commit behind the laptop's, which are pushed."""
+
+    def __init__(self, scratch: Path):
+        super().__init__(scratch, touch=True)
+        self.secrets = self.repo("secrets", self.dotfiles / "secrets")
+        self.pc = {"dotfiles": scratch / "pc/.dotfiles", "secrets": scratch / "pc/.dotfiles/secrets"}
+        for name, checkout in self.pc.items():
+            self.git(scratch, "clone", "-q", str(scratch / f"origin-{name}"), str(checkout))
+        self.pushed = {}
+        for name, laptops in (("dotfiles", self.dotfiles), ("secrets", self.secrets)):
+            self.commit(laptops, "config", "new")
+            self.pushed[name] = self.commit(laptops, "bin/new-script", "new")
+            self.git(laptops, "push", "-q")
+
+    def heads(self) -> dict[str, str]:
+        return {name: self.git(checkout, "rev-parse", "HEAD") for name, checkout in self.pc.items()}
 
 
 SWITCHED = ["nix-env --set", "switch-to-configuration switch"]
@@ -140,5 +189,67 @@ with tempfile.TemporaryDirectory() as scratch:
     status, shown = host.deploy_without_a_terminal()
     check("with no touch and no terminal to ask on, it fails the same way instead of waiting", (1, True, []),
           (status, "FAILED on pc" in shown, host.changed()))
+
+with tempfile.TemporaryDirectory() as scratch:
+    host = HostWithCheckouts(Path(scratch))
+    (host.pc["dotfiles"] / "notes").write_text("max's")
+    status, shown = host.deploy_without_a_terminal()
+    check("pc's checkouts are at the commits GitHub has once it is switched", (0, host.pushed, SWITCHED),
+          (status, host.heads(), host.changed()))
+    check("...and a new script was there when the switch began", "new-script\n",
+          (Path(scratch) / "scripts-at-switch").read_text())
+    check("...and a file in nothing's way is kept", "max's", (host.pc["dotfiles"] / "notes").read_text())
+    events = host.events()
+    check("...and no login came between the switch's start, which asks for the touch, and its end", ["switch ends"],
+          events[events.index("switch begins") + 1:][:1])
+
+
+def own_commit(host: HostWithCheckouts, checkout: Path) -> None:
+    host.commit(checkout, "made-on-pc", "pc's")
+
+
+def changed_file(host: HostWithCheckouts, checkout: Path) -> None:
+    (checkout / "config").write_text("pc's")
+
+
+def ignored_file(host: HostWithCheckouts, checkout: Path) -> None:
+    (checkout / ".git/info/exclude").write_text("bin\n")
+    (checkout / "bin").mkdir()
+    (checkout / "bin/new-script").write_text("pc's")
+
+
+def another_branch(host: HostWithCheckouts, checkout: Path) -> None:
+    host.git(checkout, "switch", "-q", "-c", "an-experiment")
+
+
+for name in ("dotfiles", "secrets"):
+    for obstacle, file, named in ((own_commit, "made-on-pc", "made-on-pc"), (changed_file, "config", "config"),
+                                  (ignored_file, "bin/new-script", "bin/new-script"),
+                                  (another_branch, "config", "an-experiment")):
+        with tempfile.TemporaryDirectory() as scratch:
+            host = HostWithCheckouts(Path(scratch))
+            checkout = host.pc[name]
+            obstacle(host, checkout)
+            before = host.heads()[name], (checkout / file).read_text()
+            status, shown = host.deploy_without_a_terminal()
+            what = f"{obstacle.__name__.replace('_', ' ')} in pc's {name}"
+            check(f"{what}: nothing is lost and pc is not switched", (1, before, []),
+                  (status, (host.heads()[name], (checkout / file).read_text()), host.changed()))
+            check(f"...and the message names the checkout and what is in the way", (True, True),
+                  (f"{checkout} on pc stays" in shown, named in shown.partition("stays at")[2]))
+
+with tempfile.TemporaryDirectory() as scratch:
+    host = HostWithCheckouts(Path(scratch))
+    host.commit(host.secrets, "unpushed-key", "new")
+    status, shown = host.deploy_without_a_terminal()
+    check("secrets not pushed from the laptop: it is told so, and no host is reached", (1, True, []),
+          (status, f"{host.secrets} has commits origin's lacks" in shown and "unpushed-key" in shown, host.events()))
+
+with tempfile.TemporaryDirectory() as scratch:
+    host = Host(Path(scratch), touch=True)
+    (Path(scratch) / "pc").rmdir()
+    status, shown = host.deploy_without_a_terminal()
+    check("a host whose /home is still locked is not switched, and the message says how to unlock it", (1, True, []),
+          (status, "hosts unlock pc" in shown, host.changed()))
 
 finish()
