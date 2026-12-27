@@ -204,10 +204,10 @@ def fetch(url: str, jar: http.cookiejar.CookieJar) -> tuple[bytes, str]:
     return body, content_type
 
 
-def suffix_for(content_type: str, url: str) -> str:
+def suffix_for(content_type: str, url: str, body: bytes = b"") -> str:
     """The file extension a fetched body is saved under, which is what yapit routes an upload to its extractor by."""
     ct = content_type.lower()
-    if "pdf" in ct:
+    if "pdf" in ct or body.lstrip().startswith(b"%PDF-"):
         return ".pdf"
     if "html" in ct or "xml" in ct:
         return ".html"
@@ -218,6 +218,9 @@ def suffix_for(content_type: str, url: str) -> str:
     url_suffix = Path(urlparse(url).path).suffix.lower()
     if url_suffix in (".pdf", ".html", ".htm", ".md", ".txt"):
         return url_suffix
+    lead = body.lstrip()[:64].lower()
+    if lead.startswith((b"<!doctype", b"<html", b"<head", b"<body")):
+        return ".html"
     raise Failed(f"don't know what to do with content type {content_type!r}")
 
 

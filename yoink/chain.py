@@ -33,7 +33,9 @@ HOME_HOST = "xmg19"
 """Home-connection workbench where Chrome-like requests run over ssh."""
 DEFAULT_HOME_INTERVAL = 60.0
 """Minimum seconds between home requests to the same site."""
+FETCH_TIMEOUT = 60.0
 OLOSTEP_URL = "https://api.olostep.com/v1/scrapes"
+DEFUDDLE_PKG = "defuddle@0.19.13"
 MIN_VISIBLE_CHARS = 50
 """Minimum visible body characters before an HTML page counts as an empty shell."""
 SHORT_BOT_CHECK_LIMIT = 2000
@@ -101,7 +103,6 @@ class Page:
     body: bytes
     content_type: str
     url: str
-    status: int
     fetcher: str
 
 
@@ -116,6 +117,7 @@ class SaveResult:
     ok: bool
     doc: str = ""
     doc_path: Path | None = None
+    created: bool = True
     reason: str = ""
     fatal: bool = False
 
@@ -124,6 +126,26 @@ Fetcher = Callable[[str], Page | Refusal]
 
 
 # ---------------------------------------------------------------- chain orchestration
+
+
+def _run_chain[T](
+    url: str,
+    steps: Sequence[Callable[[str], tuple[T, str, int | None] | Refusal]],
+    *,
+    state_dir: Path,
+) -> T:
+    """Try each step in order until one succeeds, appending one JSON log line either way."""
+    started = time.monotonic()
+    refused: list[Refusal] = []
+    for step in steps:
+        result = step(url)
+        if not isinstance(result, Refusal):
+            value, winner, bytes_len = result
+            record_fetch(state_dir, url, winner, refused, started, bytes_len=bytes_len)
+            return value
+        refused.append(result)
+    record_fetch(state_dir, url, None, refused, started)
+    raise Failed(format_refusals(url, refused))
 
 
 def fetch_chain(
@@ -141,16 +163,15 @@ def fetch_chain(
         lambda u: fetch_home(u, state_dir=root, min_interval=min_interval, now=now, sleep=sleep),
         fetch_olostep,
     ]
-    started = time.monotonic()
-    refused: list[Refusal] = []
-    for fetcher in chain:
-        result = fetcher(url)
-        if isinstance(result, Page):
-            record_fetch(root, url, result.fetcher, refused, started, bytes_len=len(result.body))
-            return result
-        refused.append(result)
-    record_fetch(root, url, None, refused, started)
-    raise Failed(format_refusals(url, refused))
+
+    def wrap(fetcher: Fetcher) -> Callable[[str], tuple[Page, str, int | None] | Refusal]:
+        def run(u: str) -> tuple[Page, str, int | None] | Refusal:
+            got = fetcher(u)
+            return got if isinstance(got, Refusal) else (got, got.fetcher, len(got.body))
+
+        return run
+
+    return _run_chain(url, [wrap(f) for f in chain], state_dir=root)
 
 
 def save_through_chain(
@@ -164,31 +185,34 @@ def save_through_chain(
     olostep_fetch: Fetcher | None = None,
     now: Callable[[], float] = time.time,
     sleep: Callable[[float], None] = time.sleep,
-) -> tuple[str, str]:
-    """Fetch url through home -> yapit's server -> Olostep and save it into the library.
-
-    Returns (doc_path_str, winning_fetcher).
-    """
+) -> str:
+    """Fetch url through home -> yapit's server -> Olostep and save it into the library."""
     root = state_dir or default_state_dir()
     home = home_fetch or (lambda u: fetch_home(u, state_dir=root, min_interval=min_interval, now=now, sleep=sleep))
     olostep = olostep_fetch or fetch_olostep
     started = time.monotonic()
     refused: list[Refusal] = []
 
-    got = home(url)
-    if isinstance(got, Page):
-        doc = save_file(got.body, got.content_type, got.url)
+    def try_page(fetcher: Fetcher) -> tuple[bool, str]:
+        got = fetcher(url)
+        if isinstance(got, Refusal):
+            refused.append(got)
+            return False, ""
+        # Record the fetch before uploading to yapit so a save failure still leaves its log line.
         record_fetch(root, url, got.fetcher, refused, started, bytes_len=len(got.body))
-        return doc, got.fetcher
-    refused.append(got)
+        return True, save_file(got.body, got.content_type, got.url)
+
+    ok, doc = try_page(home)
+    if ok:
+        return doc
 
     saved = save_url(url)
     if saved.ok:
         bad = inspect_saved_doc(saved.doc_path)
         if bad is None:
             record_fetch(root, url, "yapit", refused, started)
-            return saved.doc, "yapit"
-        if saved.doc_path and saved.doc_path.is_dir():
+            return saved.doc
+        if saved.created and saved.doc_path and saved.doc_path.is_dir():
             shutil.rmtree(saved.doc_path)
         refused.append(Refusal("yapit", bad))
     else:
@@ -197,12 +221,9 @@ def save_through_chain(
             record_fetch(root, url, None, refused, started)
             raise Failed(saved.reason or "yapit failed")
 
-    got = olostep(url)
-    if isinstance(got, Page):
-        doc = save_file(got.body, got.content_type, got.url)
-        record_fetch(root, url, got.fetcher, refused, started, bytes_len=len(got.body))
-        return doc, got.fetcher
-    refused.append(got)
+    ok, doc = try_page(olostep)
+    if ok:
+        return doc
 
     record_fetch(root, url, None, refused, started)
     raise Failed(format_refusals(url, refused))
@@ -231,7 +252,7 @@ def fetch_login(
     except Failed as e:
         record_fetch(root, url, None, [Refusal("firefox", str(e))], started)
         raise
-    page = Page(body=body, content_type=content_type, url=url, status=200, fetcher="firefox")
+    page = Page(body=body, content_type=content_type, url=url, fetcher="firefox")
     record_fetch(root, url, "firefox", [], started, bytes_len=len(body))
     return page, rows
 
@@ -247,37 +268,40 @@ def format_refusals(url: str, refused: Sequence[Refusal]) -> str:
 def fetch_home(
     url: str,
     *,
-    host: str = HOME_HOST,
     state_dir: Path | None = None,
     min_interval: float = DEFAULT_HOME_INTERVAL,
     now: Callable[[], float] = time.time,
     sleep: Callable[[float], None] = time.sleep,
-    timeout: float = 60.0,
 ) -> Page | Refusal:
     """Fetch url from xmg19 over ssh with curl_cffi impersonating Chrome."""
     root = state_dir or default_state_dir()
     remote_cmd = shlex.join(["uv", "run", "--quiet", "--with", "curl_cffi", "python3", "-c", HOME_FETCH_SCRIPT, url])
-    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, remote_cmd]
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", HOME_HOST, remote_cmd]
     with home_slot(site_key(url), root, min_interval=min_interval, now=now, sleep=sleep) as mark_reached:
         try:
-            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=FETCH_TIMEOUT)
         except FileNotFoundError:
             return Refusal("home", "ssh is not on PATH")
         except subprocess.TimeoutExpired:
-            return Refusal("home", f"{host} timed out")
+            # ConnectTimeout=5 exits 255 if xmg19 is down, so hitting FETCH_TIMEOUT means the remote request may
+            # already have reached the target site.
+            mark_reached()
+            return Refusal("home", f"{HOME_HOST} timed out")
         if r.returncode != 0:
             err = r.stderr.decode("utf-8", "replace").strip()
             line = err.splitlines()[-1] if err else f"ssh exited {r.returncode}"
-            return Refusal("home", f"{host} unreachable: {line}")
+            if r.returncode == 255:
+                return Refusal("home", f"{HOME_HOST} unreachable: {line}")
+            return Refusal("home", f"{HOME_HOST} command failed (exit {r.returncode}): {line}")
         head, sep, body = r.stdout.partition(b"\n")
         if not sep:
-            return Refusal("home", f"malformed response from {host}")
+            return Refusal("home", f"malformed response from {HOME_HOST}")
         try:
             meta = json.loads(head.decode("utf-8", "replace"))
         except ValueError:
             meta = None
         if not isinstance(meta, dict):
-            return Refusal("home", f"invalid header from {host}")
+            return Refusal("home", f"invalid header from {HOME_HOST}")
         mark_reached()
         if err := meta.get("error"):
             return Refusal("home", str(err))
@@ -286,7 +310,7 @@ def fetch_home(
         final_url = str(meta.get("url") or url)
         if reason := inspect_response(status, content_type, body):
             return Refusal("home", reason)
-        return Page(body=body, content_type=content_type, url=final_url, status=status, fetcher="home")
+        return Page(body=body, content_type=content_type, url=final_url, fetcher="home")
 
 
 def olostep_key() -> tuple[str | None, str]:
@@ -318,7 +342,6 @@ def fetch_olostep(
     url: str,
     *,
     endpoint: str | None = None,
-    timeout: float = 60.0,
 ) -> Page | Refusal:
     """Fetch url through Olostep's scrape API (`POST /v1/scrapes` with `formats: ["html"]`)."""
     key, why = olostep_key()
@@ -337,7 +360,7 @@ def fetch_olostep(
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as e:
         return Refusal("olostep", f"olostep HTTP {e.code} {e.reason}")
@@ -360,7 +383,7 @@ def fetch_olostep(
     final_url = str(data.get("url") or url)
     if reason := inspect_response(status, content_type, body):
         return Refusal("olostep", reason)
-    return Page(body=body, content_type=content_type, url=final_url, status=status, fetcher="olostep")
+    return Page(body=body, content_type=content_type, url=final_url, fetcher="olostep")
 
 
 # ---------------------------------------------------------------- page validation
@@ -456,10 +479,6 @@ def inspect_response(status: int, content_type: str, body: bytes) -> str | None:
     if not is_html_response(content_type, body):
         return None
     text = decode_body(body, content_type)
-    lower = text.lower()
-    for needle, label in MARKUP_BOT_CHECKS:
-        if needle in lower:
-            return f"bot check: {label}"
     parser = _VisibleText()
     parser.feed(text)
     parser.close()
@@ -467,6 +486,10 @@ def inspect_response(status: int, content_type: str, body: bytes) -> str | None:
     title = parser.title().lower()
     noscript = parser.noscript().lower()
     if len(visible) < SHORT_BOT_CHECK_LIMIT:
+        lower = text.lower()
+        for needle, label in MARKUP_BOT_CHECKS:
+            if needle in lower:
+                return f"bot check: {label}"
         if label := TITLE_BOT_CHECKS.get(title):
             return f"bot check: {label}"
         combined = f"{title} {visible.lower()} {noscript}"
@@ -551,6 +574,7 @@ def home_slot(
             if last is not None:
                 remaining = (last + min_interval) - now()
                 if remaining > 0:
+                    download.say(f"waiting {remaining:.0f}s for {site} rate limit...")
                     sleep(remaining)
 
         def mark_reached() -> None:
@@ -561,10 +585,7 @@ def home_slot(
 
         yield mark_reached
     finally:
-        try:
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-        finally:
-            f.close()
+        f.close()
 
 
 # ---------------------------------------------------------------- fetch log
@@ -575,8 +596,8 @@ def default_state_dir() -> Path:
     return (Path(base) if base else Path.home() / ".local" / "state") / "yoink"
 
 
-def log_path(state_dir: Path | None = None) -> Path:
-    return (state_dir or default_state_dir()) / "fetches.jsonl"
+def log_path(state_dir: Path) -> Path:
+    return state_dir / "fetches.jsonl"
 
 
 def record_fetch(
@@ -603,11 +624,8 @@ def record_fetch(
     line = json.dumps(entry, ensure_ascii=False) + "\n"
     with path.open("a", encoding="utf-8") as f:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-        try:
-            f.write(line)
-            f.flush()
-        finally:
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        f.write(line)
+        f.flush()
 
 
 # ---------------------------------------------------------------- local Defuddle extraction
@@ -630,9 +648,9 @@ def defuddle_command(frontmatter: bool = True) -> list[str]:
     if shutil.which("defuddle"):
         return ["defuddle", *args]
     if shutil.which("bunx"):
-        return ["bunx", "--silent", "defuddle", *args]
+        return ["bunx", "--silent", DEFUDDLE_PKG, *args]
     if shutil.which("npx"):
-        return ["npx", "--yes", "--quiet", "defuddle", *args]
+        return ["npx", "--yes", "--quiet", DEFUDDLE_PKG, *args]
     raise Failed("defuddle is not on PATH, and neither bunx nor npx is available to run it")
 
 
@@ -642,7 +660,6 @@ def defuddle_markdown(
     *,
     content_type: str = "text/html",
     frontmatter: bool = True,
-    timeout: float = 60.0,
 ) -> str:
     """Extract clean markdown from a fetched page using Defuddle run locally."""
     mime = content_type.split(";", 1)[0].strip().lower()
@@ -653,7 +670,7 @@ def defuddle_markdown(
     prepared = inject_base_href(decode_body(body, content_type), url).encode("utf-8")
     command = defuddle_command(frontmatter=frontmatter)
     try:
-        r = subprocess.run(command, input=prepared, capture_output=True, timeout=timeout)
+        r = subprocess.run(command, input=prepared, capture_output=True, timeout=FETCH_TIMEOUT)
     except FileNotFoundError:
         raise Failed(f"defuddle extraction failed: {command[0]} is not on PATH") from None
     except subprocess.TimeoutExpired:
