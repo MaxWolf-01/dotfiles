@@ -7,6 +7,7 @@ in
     ./session-trailer.nix
     ./machines.nix
     ./terminal-colors.nix
+    ./timer-keep-old.nix
     ./tmux.nix
   ];
 

@@ -178,7 +178,6 @@ in
   systemd.user.services.working-rsyncnet = {
     Unit = {
       Description = "Restic backup to rsync.net (working data)";
-      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
       Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
@@ -203,7 +202,6 @@ in
   systemd.user.services.working-pc = {
     Unit = {
       Description = "Restic backup to PC (working data)";
-      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
       Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
@@ -228,7 +226,6 @@ in
   systemd.user.services.working-xmg19 = {
     Unit = {
       Description = "Restic backup to xmg19 (working data)";
-      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
       Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
@@ -266,7 +263,8 @@ in
   # 63 hours of the one before, inside the shortest bound, yapit's three days.
   # TimeoutStartSec is the backstop on a wait that never returns, past the
   # hold's 36 hours, which counts suspended time and so outlasts any awake
-  # stretch inside it. keep-old as on the backups, so a switch never waits on it.
+  # stretch inside it. keep-old explicitly because no timer starts this unit
+  # directly (timer-keep-old.nix covers timer-driven oneshots).
   systemd.user.services.backup-wait-idle = {
     Unit = {
       Description = "Wait until the laptop is idle, for the backups";
@@ -285,7 +283,6 @@ in
   systemd.user.services.yapit-rsyncnet = {
     Unit = {
       Description = "Restic backup to rsync.net (yapit prod via SSHFS)";
-      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
       Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
@@ -321,9 +318,9 @@ in
   # This target becomes active only once every backup it pulled in has ended,
   # as a target waits on what it wants, and StopWhenUnneeded stops it then (no
   # unit wants it), so a switch never finds it active. Each backup it lists
-  # carries X-SwitchMethod=keep-old, so a switch lets a running one finish
-  # rather than stop it, start it again and wait on it; a changed backup applies
-  # from its next run.
+  # gets X-SwitchMethod=keep-old from ./timer-keep-old.nix, so a switch lets a
+  # running one finish rather than stop it, start it again and wait on it; a
+  # changed backup applies from its next run.
 
   systemd.user.targets.backup-catchup = {
     Unit = {
@@ -1205,6 +1202,8 @@ in
   systemd.user.services.slack-archive-push = {
     Unit = {
       Description = "Copy the Slack archive to pc";
+      # Started via OnSuccess from slack-archive, not a timer of its own.
+      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" ];
       Wants = [ "network-online.target" ];
     };
