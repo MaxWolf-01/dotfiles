@@ -1,0 +1,671 @@
+"""Fetching a web page through yoink's chain: home (xmg19 over ssh), yapit's server, and Olostep.
+
+Each fetch validates what came back against HTTP refusals, bot checks and empty JS shells,
+enforces a per-site rate limit on home across concurrent runs, and appends one JSON line to
+`$XDG_STATE_HOME/yoink/fetches.jsonl`.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import html
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import urlparse
+
+from yoink import download, library
+from yoink.download import Failed
+
+HOME_HOST = "xmg19"
+"""Home-connection workbench where Chrome-like requests run over ssh."""
+DEFAULT_HOME_INTERVAL = 60.0
+"""Minimum seconds between home requests to the same site."""
+OLOSTEP_URL = "https://api.olostep.com/v1/scrapes"
+MIN_VISIBLE_CHARS = 50
+"""Minimum visible body characters before an HTML page counts as an empty shell."""
+SHORT_BOT_CHECK_LIMIT = 2000
+"""Visible text above this length is treated as a real page rather than a bot-check interstitial."""
+
+HOME_FETCH_SCRIPT = """
+import json, sys
+from curl_cffi import requests
+try:
+    r = requests.get(sys.argv[1], impersonate="chrome", timeout=30, allow_redirects=True)
+except Exception as e:
+    sys.stdout.write(json.dumps({"error": f"{type(e).__name__}: {e}"}) + "\\n")
+    sys.exit(0)
+meta = {"status": r.status_code, "content_type": r.headers.get("content-type", ""), "url": str(r.url)}
+sys.stdout.write(json.dumps(meta) + "\\n")
+sys.stdout.flush()
+sys.stdout.buffer.write(r.content)
+""".strip()
+
+MARKUP_BOT_CHECKS = (
+    ("/_incapsula_resource", "incapsula"),
+    ("geo.captcha-delivery.com", "datadome"),
+    ("/cdn-cgi/challenge-platform/", "cloudflare"),
+    ('id="challenge-form"', "cloudflare"),
+    ('id="px-captcha"', "perimeterx"),
+    ("awswaf.com/challenge", "aws waf"),
+    ("awswafcookiedomainlist", "aws waf"),
+)
+TITLE_BOT_CHECKS = {
+    "just a moment...": "cloudflare",
+    "attention required! | cloudflare": "cloudflare",
+    "access denied": "access denied",
+    "403 forbidden": "403 forbidden",
+    "pardon our interruption": "interruption",
+    "robot or human?": "bot check",
+    "human verification": "human verification",
+    "are you a robot?": "bot check",
+    "verify you are human": "human verification",
+}
+PHRASE_BOT_CHECKS = (
+    ("enable javascript and cookies to continue", "cloudflare"),
+    ("checking if the site connection is secure", "cloudflare"),
+    ("checking your browser before accessing", "cloudflare"),
+    ("verify you are human", "human verification"),
+    ("please verify you are a human", "human verification"),
+    ("prove your humanity", "human verification"),
+    ("whoa there, pardner", "reddit"),
+    ("you've been blocked by network security", "reddit"),
+    ("access to this page has been denied", "access denied"),
+    ("pardon our interruption", "interruption"),
+)
+JS_REQUIRED_PHRASES = (
+    "enable javascript",
+    "javascript is required",
+    "javascript to run",
+    "turn on javascript",
+)
+SKIP_TAGS = frozenset({"script", "style", "noscript", "template", "svg"})
+CHARSET_RE = re.compile(r"charset=([^\s;\"']+)", re.I)
+NEXT_DATA_RE = re.compile(r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>\s*\{.{200,}', re.I | re.S)
+
+
+@dataclass(frozen=True)
+class Page:
+    body: bytes
+    content_type: str
+    url: str
+    status: int
+    fetcher: str
+
+
+@dataclass(frozen=True)
+class Refusal:
+    fetcher: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class SaveResult:
+    ok: bool
+    doc: str = ""
+    doc_path: Path | None = None
+    reason: str = ""
+    fatal: bool = False
+
+
+Fetcher = Callable[[str], Page | Refusal]
+
+
+# ---------------------------------------------------------------- chain orchestration
+
+
+def fetch_chain(
+    url: str,
+    *,
+    state_dir: Path | None = None,
+    min_interval: float = DEFAULT_HOME_INTERVAL,
+    fetchers: Sequence[Fetcher] | None = None,
+    now: Callable[[], float] = time.time,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Page:
+    """Fetch raw bytes for url through the chain (home, then Olostep) without creating a yapit document."""
+    root = state_dir or default_state_dir()
+    chain = list(fetchers) if fetchers is not None else [
+        lambda u: fetch_home(u, state_dir=root, min_interval=min_interval, now=now, sleep=sleep),
+        fetch_olostep,
+    ]
+    started = time.monotonic()
+    refused: list[Refusal] = []
+    for fetcher in chain:
+        result = fetcher(url)
+        if isinstance(result, Page):
+            record_fetch(root, url, result.fetcher, refused, started, bytes_len=len(result.body))
+            return result
+        refused.append(result)
+    record_fetch(root, url, None, refused, started)
+    raise Failed(format_refusals(url, refused))
+
+
+def save_through_chain(
+    url: str,
+    *,
+    save_file: Callable[[bytes, str, str], str],
+    save_url: Callable[[str], SaveResult],
+    state_dir: Path | None = None,
+    min_interval: float = DEFAULT_HOME_INTERVAL,
+    home_fetch: Fetcher | None = None,
+    olostep_fetch: Fetcher | None = None,
+    now: Callable[[], float] = time.time,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[str, str]:
+    """Fetch url through home -> yapit's server -> Olostep and save it into the library.
+
+    Returns (doc_path_str, winning_fetcher).
+    """
+    root = state_dir or default_state_dir()
+    home = home_fetch or (lambda u: fetch_home(u, state_dir=root, min_interval=min_interval, now=now, sleep=sleep))
+    olostep = olostep_fetch or fetch_olostep
+    started = time.monotonic()
+    refused: list[Refusal] = []
+
+    got = home(url)
+    if isinstance(got, Page):
+        doc = save_file(got.body, got.content_type, got.url)
+        record_fetch(root, url, got.fetcher, refused, started, bytes_len=len(got.body))
+        return doc, got.fetcher
+    refused.append(got)
+
+    saved = save_url(url)
+    if saved.ok:
+        bad = inspect_saved_doc(saved.doc_path)
+        if bad is None:
+            record_fetch(root, url, "yapit", refused, started)
+            return saved.doc, "yapit"
+        if saved.doc_path and saved.doc_path.is_dir():
+            shutil.rmtree(saved.doc_path)
+        refused.append(Refusal("yapit", bad))
+    else:
+        refused.append(Refusal("yapit", saved.reason or "yapit failed"))
+        if saved.fatal:
+            record_fetch(root, url, None, refused, started)
+            raise Failed(saved.reason or "yapit failed")
+
+    got = olostep(url)
+    if isinstance(got, Page):
+        doc = save_file(got.body, got.content_type, got.url)
+        record_fetch(root, url, got.fetcher, refused, started, bytes_len=len(got.body))
+        return doc, got.fetcher
+    refused.append(got)
+
+    record_fetch(root, url, None, refused, started)
+    raise Failed(format_refusals(url, refused))
+
+
+def fetch_login(
+    url: str,
+    *,
+    profile: str | None = None,
+    state_dir: Path | None = None,
+) -> tuple[Page, list[tuple]]:
+    """Fetch url with the cookies max's Firefox holds for its site, logging the attempt."""
+    host = urlparse(url).hostname
+    if not host:
+        raise Failed(f"--login fetches a link, and {url} is none")
+    root = state_dir or default_state_dir()
+    started = time.monotonic()
+    prof = download.firefox_profile(profile)
+    rows = download.cookie_rows(prof)
+    jar = download.jar_for(rows, host)
+    if not len(jar):
+        download.say(f"warning: no cookies for {host} in {prof.name}; fetching logged out")
+    download.say(f"Fetching {url} with {len(jar)} cookies from {prof.name}...")
+    try:
+        body, content_type = download.fetch(url, jar)
+    except Failed as e:
+        record_fetch(root, url, None, [Refusal("firefox", str(e))], started)
+        raise
+    page = Page(body=body, content_type=content_type, url=url, status=200, fetcher="firefox")
+    record_fetch(root, url, "firefox", [], started, bytes_len=len(body))
+    return page, rows
+
+
+def format_refusals(url: str, refused: Sequence[Refusal]) -> str:
+    details = "; ".join(f"{r.fetcher}: {r.reason}" for r in refused)
+    return f"could not fetch {url} ({details})"
+
+
+# ---------------------------------------------------------------- fetchers
+
+
+def fetch_home(
+    url: str,
+    *,
+    host: str = HOME_HOST,
+    state_dir: Path | None = None,
+    min_interval: float = DEFAULT_HOME_INTERVAL,
+    now: Callable[[], float] = time.time,
+    sleep: Callable[[float], None] = time.sleep,
+    timeout: float = 60.0,
+) -> Page | Refusal:
+    """Fetch url from xmg19 over ssh with curl_cffi impersonating Chrome."""
+    root = state_dir or default_state_dir()
+    remote_cmd = shlex.join(["uv", "run", "--quiet", "--with", "curl_cffi", "python3", "-c", HOME_FETCH_SCRIPT, url])
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, remote_cmd]
+    with home_slot(site_key(url), root, min_interval=min_interval, now=now, sleep=sleep) as mark_reached:
+        try:
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+        except FileNotFoundError:
+            return Refusal("home", "ssh is not on PATH")
+        except subprocess.TimeoutExpired:
+            return Refusal("home", f"{host} timed out")
+        if r.returncode != 0:
+            err = r.stderr.decode("utf-8", "replace").strip()
+            line = err.splitlines()[-1] if err else f"ssh exited {r.returncode}"
+            return Refusal("home", f"{host} unreachable: {line}")
+        head, sep, body = r.stdout.partition(b"\n")
+        if not sep:
+            return Refusal("home", f"malformed response from {host}")
+        try:
+            meta = json.loads(head.decode("utf-8", "replace"))
+        except ValueError:
+            return Refusal("home", f"invalid header from {host}")
+        if not isinstance(meta, dict):
+            return Refusal("home", f"invalid header from {host}")
+        mark_reached()
+        if err := meta.get("error"):
+            return Refusal("home", str(err))
+        status = int(meta.get("status") or 0)
+        content_type = str(meta.get("content_type") or "")
+        final_url = str(meta.get("url") or url)
+        if reason := inspect_response(status, content_type, body):
+            return Refusal("home", reason)
+        return Page(body=body, content_type=content_type, url=final_url, status=status, fetcher="home")
+
+
+def olostep_key() -> tuple[str | None, str]:
+    """The Olostep API key from the environment or `with-secrets olostep`, else (None, reason)."""
+    if key := os.environ.get("OLOSTEP_API_KEY"):
+        return key.strip(), ""
+    if not shutil.which("with-secrets"):
+        return None, "OLOSTEP_API_KEY not set and with-secrets is not on PATH"
+    try:
+        r = subprocess.run(
+            ["with-secrets", "olostep", "printenv", "OLOSTEP_API_KEY"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "with-secrets olostep timed out"
+    if r.returncode != 0:
+        err = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else f"exited {r.returncode}"
+        return None, f"with-secrets olostep failed: {err}"
+    key = r.stdout.strip()
+    if not key:
+        return None, "with-secrets olostep returned no OLOSTEP_API_KEY"
+    return key, ""
+
+
+def fetch_olostep(
+    url: str,
+    *,
+    endpoint: str | None = None,
+    timeout: float = 60.0,
+) -> Page | Refusal:
+    """Fetch url through Olostep's scrape API (`POST /v1/scrapes` with `formats: ["html"]`)."""
+    key, why = olostep_key()
+    if not key:
+        return Refusal("olostep", why)
+    target = endpoint or os.environ.get("YOINK_OLOSTEP_URL") or OLOSTEP_URL
+    payload = json.dumps({"url_to_scrape": url, "formats": ["html"]}).encode("utf-8")
+    req = urllib.request.Request(
+        target,
+        data=payload,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        return Refusal("olostep", f"olostep HTTP {e.code} {e.reason}")
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        return Refusal("olostep", f"olostep network error: {e}")
+    try:
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        return Refusal("olostep", "invalid JSON from olostep")
+    result = data.get("result") if isinstance(data, dict) else None
+    if not isinstance(result, dict):
+        return Refusal("olostep", "empty response")
+    page_meta = result.get("page_metadata") or {}
+    status = int(page_meta.get("status_code") or 200) if isinstance(page_meta, dict) else 200
+    html_content = result.get("html_content")
+    if not isinstance(html_content, str) or not html_content.strip():
+        return Refusal("olostep", f"HTTP {status}" if status >= 400 else "empty response")
+    body = html_content.encode("utf-8")
+    content_type = "text/html; charset=utf-8"
+    final_url = str(data.get("url") or url)
+    if reason := inspect_response(status, content_type, body):
+        return Refusal("olostep", reason)
+    return Page(body=body, content_type=content_type, url=final_url, status=status, fetcher="olostep")
+
+
+# ---------------------------------------------------------------- page validation
+
+
+class _VisibleText(HTMLParser):
+    """Extracts title text, noscript text, and visible body text (outside script/style/noscript/template/svg)."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip = 0
+        self._in_title = False
+        self._in_noscript = False
+        self._in_body = False
+        self._saw_body = False
+        self.title_parts: list[str] = []
+        self.noscript_parts: list[str] = []
+        self.body_parts: list[str] = []
+        self.all_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t == "body":
+            self._in_body = True
+            self._saw_body = True
+        elif t == "title":
+            self._in_title = True
+        elif t == "noscript":
+            self._in_noscript = True
+            self._skip += 1
+        elif t in SKIP_TAGS:
+            self._skip += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "body":
+            self._in_body = False
+        elif t == "title":
+            self._in_title = False
+        elif t == "noscript":
+            self._in_noscript = False
+            self._skip = max(0, self._skip - 1)
+        elif t in SKIP_TAGS:
+            self._skip = max(0, self._skip - 1)
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self.title_parts.append(data)
+            return
+        if self._in_noscript:
+            self.noscript_parts.append(data)
+            return
+        if self._skip > 0:
+            return
+        self.all_parts.append(data)
+        if self._in_body:
+            self.body_parts.append(data)
+
+    def visible(self) -> str:
+        parts = self.body_parts if self._saw_body else self.all_parts
+        return " ".join("".join(parts).split())
+
+    def title(self) -> str:
+        return " ".join("".join(self.title_parts).split())
+
+    def noscript(self) -> str:
+        return " ".join("".join(self.noscript_parts).split())
+
+
+def decode_body(body: bytes, content_type: str) -> str:
+    match = CHARSET_RE.search(content_type)
+    encoding = match.group(1) if match else "utf-8"
+    try:
+        return body.decode(encoding, "replace")
+    except LookupError:
+        return body.decode("utf-8", "replace")
+
+
+def is_html_response(content_type: str, body: bytes) -> bool:
+    mime = content_type.split(";", 1)[0].strip().lower()
+    if mime:
+        return "html" in mime
+    lead = body.lstrip()[:64].lower()
+    return lead.startswith((b"<!doctype", b"<html", b"<head", b"<body", b"<meta", b"<script", b"<div"))
+
+
+def inspect_response(status: int, content_type: str, body: bytes) -> str | None:
+    """Return a refusal reason if the response is an HTTP error, bot check or empty shell, else None."""
+    if status >= 400:
+        return f"HTTP {status}"
+    if not body or not body.strip():
+        return "empty response"
+    if not is_html_response(content_type, body):
+        return None
+    text = decode_body(body, content_type)
+    lower = text.lower()
+    for needle, label in MARKUP_BOT_CHECKS:
+        if needle in lower:
+            return f"bot check: {label}"
+    parser = _VisibleText()
+    parser.feed(text)
+    parser.close()
+    visible = parser.visible()
+    title = parser.title().lower()
+    noscript = parser.noscript().lower()
+    if len(visible) < SHORT_BOT_CHECK_LIMIT:
+        if label := TITLE_BOT_CHECKS.get(title):
+            return f"bot check: {label}"
+        combined = f"{title} {visible.lower()} {noscript}"
+        for phrase, label in PHRASE_BOT_CHECKS:
+            if phrase in combined:
+                return f"bot check: {label}"
+    if not NEXT_DATA_RE.search(text):
+        if len(visible) < MIN_VISIBLE_CHARS:
+            return f"empty shell ({len(visible)} visible chars)"
+        if len(visible) < 150 and any(p in noscript for p in JS_REQUIRED_PHRASES):
+            return f"empty shell (javascript required, {len(visible)} visible chars)"
+    return None
+
+
+def inspect_markdown(markdown: str) -> str | None:
+    """Return a refusal reason if extracted markdown is a bot check or empty shell, else None."""
+    _, body = library.split_frontmatter(markdown)
+    text = " ".join(body.split())
+    if not text:
+        return "empty shell (0 chars)"
+    lower = text.lower()
+    if len(text) < SHORT_BOT_CHECK_LIMIT:
+        for phrase, label in PHRASE_BOT_CHECKS:
+            if phrase in lower:
+                return f"bot check: {label}"
+        if "just a moment..." in lower:
+            return "bot check: cloudflare"
+    if len(text) < MIN_VISIBLE_CHARS:
+        return f"empty shell ({len(text)} chars)"
+    return None
+
+
+def inspect_saved_doc(doc_path: Path | None) -> str | None:
+    if not doc_path:
+        return None
+    md = doc_path / f"{doc_path.name}.md"
+    if not md.is_file():
+        return None
+    return inspect_markdown(md.read_text(encoding="utf-8", errors="replace"))
+
+
+# ---------------------------------------------------------------- per-site rate limit
+
+
+def site_key(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    return host.removeprefix("www.")
+
+
+@contextlib.contextmanager
+def home_slot(
+    site: str,
+    state_dir: Path,
+    *,
+    min_interval: float = DEFAULT_HOME_INTERVAL,
+    now: Callable[[], float] = time.time,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Iterator[Callable[[], None]]:
+    """Serialize home requests to one site and wait until min_interval has elapsed since the last one.
+
+    Yields mark_reached(); callers invoke it once a request actually reached the site, so an
+    unreachable home host consumes no rate-limit slot.
+    """
+    if min_interval <= 0 or not site:
+        yield lambda: None
+        return
+    rate_dir = state_dir / "rate"
+    rate_dir.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^a-z0-9.-]", "_", site)
+    lock_file = rate_dir / f"{safe}.lock"
+    fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o644)
+    f = os.fdopen(fd, "r+")
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        f.seek(0)
+        raw = f.read().strip()
+        if raw:
+            try:
+                last = float(raw)
+            except ValueError:
+                last = None
+            if last is not None:
+                remaining = (last + min_interval) - now()
+                if remaining > 0:
+                    sleep(remaining)
+
+        def mark_reached() -> None:
+            f.seek(0)
+            f.truncate(0)
+            f.write(f"{now():.6f}\n")
+            f.flush()
+
+        yield mark_reached
+    finally:
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        finally:
+            f.close()
+
+
+# ---------------------------------------------------------------- fetch log
+
+
+def default_state_dir() -> Path:
+    base = os.environ.get("XDG_STATE_HOME")
+    return (Path(base) if base else Path.home() / ".local" / "state") / "yoink"
+
+
+def log_path(state_dir: Path | None = None) -> Path:
+    return (state_dir or default_state_dir()) / "fetches.jsonl"
+
+
+def record_fetch(
+    state_dir: Path,
+    url: str,
+    fetcher: str | None,
+    refused: Sequence[Refusal],
+    started: float,
+    *,
+    bytes_len: int | None = None,
+) -> None:
+    entry: dict[str, object] = {
+        "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "url": url,
+        "host": site_key(url),
+        "fetcher": fetcher,
+        "refused": [{"fetcher": r.fetcher, "reason": r.reason} for r in refused],
+        "duration_ms": int((time.monotonic() - started) * 1000),
+    }
+    if bytes_len is not None:
+        entry["bytes"] = bytes_len
+    append_log(log_path(state_dir), entry)
+
+
+def append_log(path: Path, entry: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
+    with path.open("a", encoding="utf-8") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            f.write(line)
+            f.flush()
+        finally:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
+# ---------------------------------------------------------------- local Defuddle extraction
+
+
+def inject_base_href(html_text: str, url: str) -> str:
+    """Insert `<base href="url">` so local Defuddle resolves relative links when reading from stdin."""
+    if not url or re.search(r"<base\b", html_text, re.I):
+        return html_text
+    tag = f'<base href="{html.escape(url, quote=True)}">'
+    if m := re.search(r"<head\b[^>]*>", html_text, re.I):
+        return html_text[: m.end()] + tag + html_text[m.end() :]
+    if m := re.search(r"<html\b[^>]*>", html_text, re.I):
+        return html_text[: m.end()] + f"<head>{tag}</head>" + html_text[m.end() :]
+    return f"<head>{tag}</head>" + html_text
+
+
+def defuddle_command(frontmatter: bool = True) -> list[str]:
+    args = ["parse", "-", "--md", *(["--frontmatter"] if frontmatter else [])]
+    if shutil.which("defuddle"):
+        return ["defuddle", *args]
+    if shutil.which("bunx"):
+        return ["bunx", "--silent", "defuddle", *args]
+    if shutil.which("npx"):
+        return ["npx", "--yes", "--quiet", "defuddle", *args]
+    raise Failed("defuddle is not on PATH, and neither bunx nor npx is available to run it")
+
+
+def defuddle_markdown(
+    body: bytes,
+    url: str,
+    *,
+    content_type: str = "text/html",
+    frontmatter: bool = True,
+    cmd: Sequence[str] | None = None,
+    timeout: float = 60.0,
+) -> str:
+    """Extract clean markdown from a fetched page using Defuddle run locally."""
+    mime = content_type.split(";", 1)[0].strip().lower()
+    if "pdf" in mime or body.lstrip().startswith(b"%PDF-"):
+        raise Failed(f"{url} is a PDF; `yoink read` extracts web pages, and `yoink {url}` sends PDFs to yapit")
+    if mime in ("text/markdown", "text/plain"):
+        return decode_body(body, content_type)
+    prepared = inject_base_href(decode_body(body, content_type), url).encode("utf-8")
+    command = list(cmd) if cmd is not None else defuddle_command(frontmatter=frontmatter)
+    try:
+        r = subprocess.run(command, input=prepared, capture_output=True, timeout=timeout)
+    except FileNotFoundError:
+        raise Failed(f"defuddle extraction failed: {command[0]} is not on PATH") from None
+    except subprocess.TimeoutExpired:
+        raise Failed(f"defuddle timed out extracting {url}") from None
+    if r.returncode != 0:
+        err = r.stderr.decode("utf-8", "replace").strip()
+        raise Failed(f"defuddle failed (exit {r.returncode}): {err[-400:]}")
+    out = r.stdout.decode("utf-8", "replace")
+    if not out.strip():
+        raise Failed(f"defuddle extracted no text from {url}")
+    return out

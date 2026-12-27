@@ -1,0 +1,302 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+# tier: fast
+"""Check yoink/chain.py: refusal/bot-check/empty-shell detection, chain order, JSONL fetch log,
+xmg19 unreachable handling, Olostep API handling, and per-site home rate limiting across concurrent processes.
+
+Nothing reaches the external network: Olostep is served on 127.0.0.1 and ssh is stubbed on PATH.
+"""
+
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "tests"))
+
+from check import check, finish  # noqa: E402
+from yoink import chain  # noqa: E402
+from yoink.download import Failed  # noqa: E402
+
+GOOD_HTML = (
+    b"<!doctype html><html><head><title>Real Essay</title></head>"
+    b"<body><article><h1>Real Essay</h1>"
+    b"<p>This is a genuine article with plenty of readable content so any extractor accepts it cleanly.</p>"
+    b"</article></body></html>"
+)
+
+# ---------------------------------------------------------------- page validation
+
+check("real HTML page passes inspection", None, chain.inspect_response(200, "text/html; charset=utf-8", GOOD_HTML))
+check("PDF bytes pass inspection without HTML checks", None, chain.inspect_response(200, "application/pdf", b"%PDF-1.4 tiny"))
+check("short JSON passes inspection without HTML checks", None, chain.inspect_response(200, "application/json", b'{"ok":true}'))
+check("HTTP 403 is refused", "HTTP 403", chain.inspect_response(403, "text/html", GOOD_HTML))
+check("HTTP 429 is refused", "HTTP 429", chain.inspect_response(429, "text/html", GOOD_HTML))
+check("empty body is refused", "empty response", chain.inspect_response(200, "text/html", b"   "))
+
+for label, body in [
+    ("cloudflare title", b"<html><head><title>Just a moment...</title></head><body><p>Checking...</p></body></html>"),
+    ("cloudflare challenge platform", b'<html><body><script src="/cdn-cgi/challenge-platform/h/g"></script><p>' + b"word " * 80 + b"</p></body></html>"),
+    ("datadome", b'<html><body><iframe src="https://geo.captcha-delivery.com/captcha/"></iframe></body></html>'),
+    ("incapsula", b'<html><body><script src="/_Incapsula_Resource?SWJIYLWA=1"></script></body></html>'),
+    ("perimeterx", b'<html><body><div id="px-captcha"></div></body></html>'),
+    ("reddit block", b"<html><body><h1>Whoa there, pardner!</h1><p>You've been blocked by network security.</p></body></html>"),
+]:
+    reason = chain.inspect_response(200, "text/html", body)
+    check(f"{label} is detected as a bot check", True, reason is not None and reason.startswith("bot check:"))
+
+article_about_bots = (
+    b"<html><head><title>How Cloudflare works</title></head><body><article>"
+    + b"<p>When a site shows Just a moment... or asks you to verify you are human, it uses a challenge. </p>" * 40
+    + b"</article></body></html>"
+)
+check("long article discussing bot checks is not falsely rejected", None, chain.inspect_response(200, "text/html", article_about_bots))
+
+spa_shell = (
+    b'<html><head><title>Shop</title></head><body><div id="root"></div>'
+    b'<script src="/app.js"></script><noscript>You need to enable JavaScript to run this app.</noscript></body></html>'
+)
+shell_reason = chain.inspect_response(200, "text/html", spa_shell)
+check("empty SPA shell is refused", True, shell_reason is not None and shell_reason.startswith("empty shell"))
+
+next_ssr = (
+    b'<html><head><title>Listing</title></head><body><div id="__next">Hi</div>'
+    b'<script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"items":['
+    + b'{"id":1,"title":"Bike"},' * 20
+    + b"]}}}</script></body></html>"
+)
+check("Next.js SSR payload is not refused as an empty shell", None, chain.inspect_response(200, "text/html", next_ssr))
+
+check("real markdown passes inspect_markdown", None, chain.inspect_markdown("---\ntitle: X\n---\n\n" + "Real article prose. " * 10))
+check("bot-check markdown is refused", True, (chain.inspect_markdown("---\ntitle: X\n---\n\nJust a moment...\n") or "").startswith("bot check:"))
+check("empty markdown is refused", True, (chain.inspect_markdown("---\ntitle: X\n---\n\n   \n") or "").startswith("empty shell"))
+
+# ---------------------------------------------------------------- chain order + JSONL log
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    state = root / "state"
+    calls: list[str] = []
+
+    def read_log() -> list[dict]:
+        return [json.loads(line) for line in chain.log_path(state).read_text().splitlines()]
+
+    # 1. home wins -> yapit and olostep never called
+    doc, winner = chain.save_through_chain(
+        "https://example.com/a",
+        save_file=lambda body, ct, u: calls.append(f"file:{len(body)}") or "/lib/a",
+        save_url=lambda u: calls.append("yapit") or chain.SaveResult(ok=True, doc="/lib/a"),
+        state_dir=state,
+        home_fetch=lambda u: calls.append("home") or chain.Page(GOOD_HTML, "text/html", u, 200, "home"),
+        olostep_fetch=lambda u: calls.append("olostep") or chain.Refusal("olostep", "unused"),
+    )
+    check("home winning returns its saved doc and skips yapit and olostep", ("/lib/a", "home", ["home", f"file:{len(GOOD_HTML)}"]), (doc, winner, calls))
+    last = read_log()[-1]
+    check("fetch log records winning fetcher and empty refusals", ("home", [], len(GOOD_HTML), "example.com"), (last["fetcher"], last["refused"], last["bytes"], last["host"]))
+
+    # 2. home refuses -> yapit returns junk markdown -> junk folder deleted -> olostep wins
+    calls.clear()
+    junk_dir = root / "lib" / "junk"
+    junk_dir.mkdir(parents=True)
+    (junk_dir / "junk.md").write_text("---\ntitle: Blocked\n---\n\nEnable JavaScript and cookies to continue.\n")
+    doc, winner = chain.save_through_chain(
+        "https://www.reddit.com/r/nix",
+        save_file=lambda body, ct, u: calls.append("file") or "/lib/nix",
+        save_url=lambda u: calls.append("yapit") or chain.SaveResult(ok=True, doc=str(junk_dir), doc_path=junk_dir),
+        state_dir=state,
+        home_fetch=lambda u: calls.append("home") or chain.Refusal("home", "HTTP 403"),
+        olostep_fetch=lambda u: calls.append("olostep") or chain.Page(GOOD_HTML, "text/html", u, 200, "olostep"),
+    )
+    check("bot-check output from yapit falls through to olostep", ("/lib/nix", "olostep", ["home", "yapit", "olostep", "file"]), (doc, winner, calls))
+    check("junk folder from yapit bot check is removed", False, junk_dir.exists())
+    last = read_log()[-1]
+    check("fetch log records both home and yapit refusals",
+          ("olostep", [{"fetcher": "home", "reason": "HTTP 403"}, {"fetcher": "yapit", "reason": "bot check: cloudflare"}]),
+          (last["fetcher"], last["refused"]))
+
+    # 3. fatal yapit error stops before paying Olostep
+    calls.clear()
+    try:
+        chain.save_through_chain(
+            "https://example.com/auth",
+            save_file=lambda body, ct, u: "/lib/x",
+            save_url=lambda u: calls.append("yapit") or chain.SaveResult(ok=False, reason="401 unauthorized", fatal=True),
+            state_dir=state,
+            home_fetch=lambda u: calls.append("home") or chain.Refusal("home", "xmg19 unreachable"),
+            olostep_fetch=lambda u: calls.append("olostep") or chain.Page(GOOD_HTML, "text/html", u, 200, "olostep"),
+        )
+        failed_exc = None
+    except Failed as e:
+        failed_exc = str(e)
+    check("fatal yapit auth error does not call Olostep", (["home", "yapit"], "401 unauthorized"), (calls, failed_exc))
+    check("failed fetch logs fetcher=None", None, read_log()[-1]["fetcher"])
+
+    # 4. fetch_chain tries home then olostep, logs failure when all refuse
+    try:
+        chain.fetch_chain(
+            "https://example.com/nope",
+            state_dir=state,
+            fetchers=[
+                lambda u: chain.Refusal("home", "xmg19 unreachable"),
+                lambda u: chain.Refusal("olostep", "HTTP 402"),
+            ],
+        )
+        err_msg = ""
+    except Failed as e:
+        err_msg = str(e)
+    check("exhausted chain raises Failed naming each refusal", True, "home: xmg19 unreachable" in err_msg and "olostep: HTTP 402" in err_msg)
+    last = read_log()[-1]
+    check("exhausted chain appends one JSON line with fetcher=None and both refusals",
+          (None, [{"fetcher": "home", "reason": "xmg19 unreachable"}, {"fetcher": "olostep", "reason": "HTTP 402"}]),
+          (last["fetcher"], last["refused"]))
+
+# ---------------------------------------------------------------- fetch_home with stub ssh
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    stubs, state = root / "stubs", root / "state"
+    stubs.mkdir()
+    old_path = os.environ["PATH"]
+    os.environ["PATH"] = f"{stubs}:{old_path}"
+    try:
+        # unreachable xmg19 -> Refusal, not Failed, and writes no rate-limit timestamp
+        (stubs / "ssh").write_text("#!/bin/sh\necho 'ssh: connect to host xmg19 port 22: No route to host' >&2\nexit 255\n")
+        (stubs / "ssh").chmod(0o755)
+        res = chain.fetch_home("https://example.com/off", state_dir=state)
+        check("unreachable xmg19 is a refusal, not an exception",
+              (True, "home", True),
+              (isinstance(res, chain.Refusal), res.fetcher, "xmg19 unreachable" in res.reason))
+        lock_file = state / "rate" / "example.com.lock"
+        check("unreachable xmg19 consumes no rate-limit slot", "", lock_file.read_text().strip() if lock_file.exists() else "")
+
+        # reachable xmg19 returning valid page
+        meta = json.dumps({"status": 200, "content_type": "text/html; charset=utf-8", "url": "https://example.com/final"})
+        (stubs / "ssh").write_text(f"#!/bin/sh\nprintf '%s\\n' '{meta}'\nprintf '%s' '{GOOD_HTML.decode()}'\n")
+        (stubs / "ssh").chmod(0o755)
+        sleeps: list[float] = []
+        now_t = [1000.0]
+        res = chain.fetch_home("https://example.com/ok", state_dir=state, now=lambda: now_t[0], sleep=lambda s: (sleeps.append(s), now_t.__setitem__(0, now_t[0] + s)))
+        check("reachable xmg19 returns Page with body and final URL",
+              (True, "home", "https://example.com/final", GOOD_HTML),
+              (isinstance(res, chain.Page), res.fetcher, res.url, res.body))
+        check("first home fetch does not wait", [], sleeps)
+
+        # second fetch 15s later to www.example.com waits 45s (default 60s)
+        now_t[0] += 15.0
+        res2 = chain.fetch_home("https://www.example.com/second", state_dir=state, now=lambda: now_t[0], sleep=lambda s: (sleeps.append(s), now_t.__setitem__(0, now_t[0] + s)))
+        check("second request to same site (with www.) waits remainder of 60s", (True, [45.0]), (isinstance(res2, chain.Page), [round(s, 3) for s in sleeps]))
+
+        # request to a different site does not wait
+        sleeps.clear()
+        res3 = chain.fetch_home("https://other.org/page", state_dir=state, now=lambda: now_t[0], sleep=lambda s: sleeps.append(s))
+        check("request to a different site does not wait", (True, []), (isinstance(res3, chain.Page), sleeps))
+    finally:
+        os.environ["PATH"] = old_path
+
+# ---------------------------------------------------------------- concurrent cross-process rate limit
+
+with tempfile.TemporaryDirectory() as tmp:
+    state = Path(tmp) / "state"
+    # Child 1 holds the kernel flock until the parent closes its stdin, then marks t=1000.0.
+    # Child 2 starts while Child 1 holds the lock at t=1015.0; once Child 1 releases, Child 2 reads
+    # 1000.0 from disk and must wait 45.0s (recorded via fake sleep, so zero wall-clock sleep).
+    child1_code = f"""
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(REPO)!r})
+from yoink import chain
+with chain.home_slot("shop.example", Path({str(state)!r}), now=lambda: 1000.0, sleep=lambda s: None) as mark:
+    sys.stdout.write("locked\\n")
+    sys.stdout.flush()
+    sys.stdin.read()
+    mark()
+"""
+    child2_code = f"""
+import json, sys
+from pathlib import Path
+sys.path.insert(0, {str(REPO)!r})
+from yoink import chain
+sys.stdout.write("starting\\n")
+sys.stdout.flush()
+t = [1015.0]
+slept = []
+with chain.home_slot("shop.example", Path({str(state)!r}), now=lambda: t[0], sleep=lambda s: (slept.append(s), t.__setitem__(0, t[0] + s))) as mark:
+    mark()
+print(json.dumps({{"slept": slept, "final": t[0]}}))
+"""
+    p1 = subprocess.Popen([sys.executable, "-c", child1_code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert p1.stdout and p1.stdin
+    check("first process acquires the site lock", "locked", p1.stdout.readline().strip())
+    p2 = subprocess.Popen([sys.executable, "-c", child2_code], stdout=subprocess.PIPE, text=True)
+    assert p2.stdout
+    check("second process reaches the lock while first still holds it", "starting", p2.stdout.readline().strip())
+    # Release Child 1; Child 2 can only proceed after Child 1 marks and unlocks.
+    p1.stdin.close()
+    p1.wait(timeout=10)
+    out2, _ = p2.communicate(timeout=10)
+    res2 = json.loads(out2.strip())
+    check("second concurrent process waits the remainder of 60s after first process's slot",
+          (0, 0, [45.0], 1060.0),
+          (p1.returncode, p2.returncode, [round(s, 3) for s in res2["slept"]], round(res2["final"], 3)))
+
+# ---------------------------------------------------------------- fetch_olostep against local HTTP server
+
+received: list[tuple[str, dict]] = []
+responses: list[tuple[int, dict]] = [
+    (200, {"url": "https://reddit.com/r/nix", "result": {"html_content": GOOD_HTML.decode(), "page_metadata": {"status_code": 200}}}),
+    (200, {"url": "https://reddit.com/r/blocked", "result": {"html_content": "<html><body>denied</body></html>", "page_metadata": {"status_code": 403}}}),
+    (402, {"error": "insufficient credits"}),
+]
+
+
+class _FakeOlostep(http.server.BaseHTTPRequestHandler):
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        payload = json.loads(self.rfile.read(length).decode())
+        received.append((self.headers.get("Authorization", ""), payload))
+        code, body = responses.pop(0)
+        raw = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, *args) -> None:
+        pass
+
+
+server = http.server.HTTPServer(("127.0.0.1", 0), _FakeOlostep)
+thread = threading.Thread(target=server.serve_forever, daemon=True)
+thread.start()
+endpoint = f"http://127.0.0.1:{server.server_port}/v1/scrapes"
+old_key = os.environ.get("OLOSTEP_API_KEY")
+os.environ["OLOSTEP_API_KEY"] = "test-olostep-key"
+try:
+    res = chain.fetch_olostep("https://reddit.com/r/nix", endpoint=endpoint)
+    check("olostep sends bearer key and html format and returns Page",
+          (True, "olostep", GOOD_HTML, ("Bearer test-olostep-key", {"url_to_scrape": "https://reddit.com/r/nix", "formats": ["html"]})),
+          (isinstance(res, chain.Page), res.fetcher, res.body, received[0]))
+    res = chain.fetch_olostep("https://reddit.com/r/blocked", endpoint=endpoint)
+    check("olostep target 403 becomes a Refusal", (True, "HTTP 403"), (isinstance(res, chain.Refusal), res.reason))
+    res = chain.fetch_olostep("https://reddit.com/r/broke", endpoint=endpoint)
+    check("olostep API 402 becomes a Refusal", (True, True), (isinstance(res, chain.Refusal), "402" in res.reason))
+finally:
+    server.shutdown()
+    if old_key is None:
+        os.environ.pop("OLOSTEP_API_KEY", None)
+    else:
+        os.environ["OLOSTEP_API_KEY"] = old_key
+
+finish()

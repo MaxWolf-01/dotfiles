@@ -54,7 +54,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import tyro  # noqa: E402
 
-from yoink import download, library  # noqa: E402
+from yoink import chain, download, library  # noqa: E402
 from scribe.terminal import error, home  # noqa: E402
 from yoink.download import OUT, Failed, say  # noqa: E402
 
@@ -97,6 +97,8 @@ class Args:
     """Article, with --login: the Firefox profile, by name or path. Default: whichever has the newest cookies."""
     audio: bool = True
     """Article, with --login: save the page's audio file and embed it in the markdown."""
+    home_interval: float = chain.DEFAULT_HOME_INTERVAL
+    """Article: minimum seconds between requests to one site from home; 0 disables the wait."""
     # talks
     names: list[str] = field(default_factory=list)
     """Talk: people likely speaking, spelled right, or the ids of people scribe knows by voice; the project's people."""
@@ -168,17 +170,22 @@ def youtube_video(link: str) -> str | None:
 
 
 def article(args: Args) -> None:
-    """The link or file through yapit, as `yapit fetch -o <output-dir> --ai` does."""
+    """The link or file through yapit, web pages fetched through the chain (home -> yapit -> Olostep)."""
     if not args.again and (there := library.folder_of(args.output_dir, args.link)):
         say(f"{args.link} is in the library already; --again fetches it once more")
         print(there)
         return
     if args.login:
         return logged_in(args)
-    source = str(Path(args.link).expanduser()) if Path(args.link).expanduser().is_file() else args.link
-    r = subprocess.run(yapit(source, args.output_dir, args.name, args.pages, args.ai))
-    if r.returncode:
-        sys.exit(r.returncode)
+    local = Path(args.link).expanduser()
+    if local.is_file():
+        r = subprocess.run(yapit(str(local), args.output_dir, args.name, args.pages, args.ai), stdin=subprocess.DEVNULL)
+        if r.returncode:
+            sys.exit(r.returncode)
+        return
+    doc, _ = save_article_url(args.link, args.output_dir, args.name, args.pages, args.ai, home_interval=args.home_interval)
+    if doc:
+        print(doc)
 
 
 def yapit(source: str, into: Path, name: str, pages: str, ai: bool, *more: str) -> list[str]:
@@ -187,26 +194,84 @@ def yapit(source: str, into: Path, name: str, pages: str, ai: bool, *more: str) 
             *(["--name", name] if name else []), *(["--pages", pages] if pages else []), *(["--ai"] if ai else []), *more]
 
 
+def temp_page_name(url: str, content_type: str) -> str:
+    stem = Path(urlparse(url).path).name
+    if stem in ("", ".", ".."):
+        stem = "page"
+    suffix = download.suffix_for(content_type, url)
+    return stem if stem.lower().endswith(suffix) else stem + suffix
+
+
+def upload_to_yapit(body: bytes, content_type: str, source_url: str, into: Path, name: str, pages: str, ai: bool) -> str:
+    """Write fetched bytes to a temp file and hand them to yapit with --source-url."""
+    with tempfile.TemporaryDirectory() as tmp:
+        page = Path(tmp) / temp_page_name(source_url, content_type)
+        page.write_bytes(body)
+        r = subprocess.run(
+            yapit(str(page), into, name, pages, ai, "--source-url", source_url),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+    if r.returncode:
+        raise Failed(f"yapit failed uploading {source_url} (exited {r.returncode})")
+    lines = r.stdout.strip().splitlines()
+    return lines[-1] if lines else ""
+
+
+def fetch_via_yapit(url: str, into: Path, name: str, pages: str, ai: bool) -> chain.SaveResult:
+    """Have yapit's server fetch url directly into `into`."""
+    try:
+        r = subprocess.run(
+            yapit(url, into, name, pages, ai),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except FileNotFoundError:
+        return chain.SaveResult(ok=False, reason="with-secrets is not on PATH", fatal=True)
+    if r.returncode == 0:
+        if r.stderr:
+            sys.stderr.write(r.stderr)
+        lines = r.stdout.strip().splitlines()
+        doc = lines[-1] if lines else ""
+        doc_path = Path(doc) if doc else (into.expanduser() / name if name else None)
+        return chain.SaveResult(ok=True, doc=doc, doc_path=doc_path)
+    err = r.stderr.strip()
+    reason = err.splitlines()[-1] if err else f"yapit exited {r.returncode}"
+    fatal = "401 unauthorized" in err.lower() or "no credential file" in err.lower()
+    return chain.SaveResult(ok=False, reason=reason, fatal=fatal)
+
+
+def save_article_url(
+    url: str,
+    into: Path,
+    name: str,
+    pages: str,
+    ai: bool,
+    *,
+    home_interval: float = chain.DEFAULT_HOME_INTERVAL,
+) -> tuple[str, str]:
+    """Fetch url through the chain and save it into `into` via yapit."""
+    return chain.save_through_chain(
+        url,
+        save_file=lambda body, ct, final_url: upload_to_yapit(body, ct, url, into, name, pages, ai),
+        save_url=lambda u: fetch_via_yapit(u, into, name, pages, ai),
+        min_interval=home_interval,
+    )
+
+
 def logged_in(args: Args) -> None:
     """The page fetched here with Firefox's cookies for its site, since yapit's server carries none of max's
     sessions, then handed to yapit as a file; the page's audio is saved beside the markdown."""
     host = urlparse(args.link).hostname
     if not host:
         raise Failed(f"--login fetches a link, and {args.link} is none")
-    profile = download.firefox_profile(args.profile)
-    rows = download.cookie_rows(profile)
-    jar = download.jar_for(rows, host)
-    if not len(jar):
-        say(f"warning: no cookies for {host} in {profile.name}; fetching logged out")
-    say(f"Fetching {args.link} with {len(jar)} cookies from {profile.name}...")
-    body, content_type = download.fetch(args.link, jar)
-    with tempfile.TemporaryDirectory() as tmp:
-        page = Path(tmp) / ((Path(urlparse(args.link).path).name or "page") + download.suffix_for(content_type, args.link))
-        page.write_bytes(body)
-        r = subprocess.run(yapit(str(page), args.output_dir, args.name, args.pages, args.ai, "--source-url", args.link), stdout=subprocess.PIPE, text=True)
-    if r.returncode:
-        sys.exit(r.returncode)
-    doc = Path(r.stdout.strip().splitlines()[-1])
+    page, rows = chain.fetch_login(args.link, profile=args.profile)
+    body, content_type = page.body, page.content_type
+    doc_str = upload_to_yapit(body, content_type, args.link, args.output_dir, args.name, args.pages, args.ai)
+    doc = Path(doc_str)
     audio_url = download.page_audio(body, args.link) if args.audio else None
     audio = None
     if audio_url:
@@ -330,11 +395,14 @@ class BookArgs:
     """One PDF, a path or a URL, to split by page ranges."""
     ai: bool = True
     """yapit's AI extraction, which applies to PDFs only and spends yapit quota."""
+    home_interval: float = chain.DEFAULT_HOME_INTERVAL
+    """Minimum seconds between requests to one site from home; 0 disables the wait."""
 
 
 def book(args: BookArgs) -> None:
     outdir = LIBRARY / args.name
     failed: list[str] = []
+    source_is_url = bool(args.source and urlparse(args.source).scheme in ("http", "https"))
     for entry in args.entries:
         if "=" in entry:
             name, _, value = entry.partition("=")
@@ -350,8 +418,19 @@ def book(args: BookArgs) -> None:
             say(f":: {name} is in the book already")
             continue
         say(f":: {name} <- {args.source or value}")
-        cmd = yapit(args.source, outdir, name, value, args.ai) if args.source else yapit(value, outdir, name, "", args.ai)
-        if subprocess.run(cmd).returncode:
+        if args.source and not source_is_url:
+            if subprocess.run(yapit(args.source, outdir, name, value, args.ai), stdin=subprocess.DEVNULL).returncode:
+                failed.append(name)
+            else:
+                library.prefix_media(outdir / name, args.name)
+            continue
+        try:
+            if source_is_url:
+                save_article_url(args.source, outdir, name, value, args.ai, home_interval=args.home_interval)
+            else:
+                save_article_url(value, outdir, name, "", args.ai, home_interval=args.home_interval)
+        except Failed as e:
+            say(str(e))
             failed.append(name)
         else:
             library.prefix_media(outdir / name, args.name)
