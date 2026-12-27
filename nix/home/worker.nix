@@ -62,7 +62,7 @@ in
 
   targets.genericLinux.enable = false;
 
-  home.packages = toolchain ++ [ leftovers ];
+  home.packages = toolchain ++ [ leftovers (pkgs.callPackage ../touch-receipt.nix { }) ];
 
   # The claude installer puts its binary here and cannot add it to PATH itself:
   # home-manager owns .zshrc as a read-only store symlink.
