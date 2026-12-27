@@ -13,7 +13,6 @@ import os
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from itertools import pairwise
 
 from scribe.common import Failed
 
@@ -93,9 +92,8 @@ def mai_words(response: dict) -> list[dict]:
     out = []
     for p in response["phrases"]:
         speaker = {"speaker_id": f"speaker_{p['speaker']}"} if "speaker" in p else {}
-        heard = p.get("words") or [p]  # a phrase without its words is kept as one long word
         gap = True
-        for w, text in zip(heard, as_written(p["text"], [w["text"] for w in heard])):
+        for w, text in zip(p["words"], as_written(p["text"], [w["text"] for w in p["words"]])):
             start = w["offsetMilliseconds"] / 1000
             if gap:  # at its word's own start, so that sorting by time keeps the two together
                 out.append({"text": " ", "start": start, "end": start, "type": "spacing", **speaker})
@@ -104,19 +102,24 @@ def mai_words(response: dict) -> list[dict]:
     return sorted(out, key=lambda x: x["start"])
 
 
+MARKS = re.compile(r"[^\w\s]*(?:\s+[^\w\s]+(?=\s|$))*\s*")
+"""What a phrase has between a word and the next: punctuation, a dash standing alone, the space."""
+
+
 def as_written(phrase: str, heard: list[str]) -> list[str]:
-    """The phrase cut into the words heard, each with the case, the punctuation and the space after it that the phrase has:
-    in Microsoft's sample response only the phrase has them. Where the phrase does not hold the words one after the other,
-    a number written out say, the words as heard."""
-    cuts, at = [], 0
+    """Each word heard, with the case, the punctuation and the space after it that the phrase has: in Microsoft's sample
+    response only the phrase has them. A word the phrase writes otherwise, a number say, stays as heard."""
+    out, at = [], 0
     for w in heard:
-        m = re.compile(rf"([\W_]*?){re.escape(w)}", re.IGNORECASE).match(phrase, at)
+        word = re.escape(w).replace("'", "['’]")
+        m = (re.compile(rf"([\W_]*?{word})", re.IGNORECASE).match(phrase, at)
+             or re.compile(rf"\s*(?:\S+\s+){{1,3}}?([^\w\s]*{word})(?!\w)", re.IGNORECASE).match(phrase, at))  # past what was written otherwise
         if not m:
-            return [f"{w} " for w in heard]
-        opening = re.search(r"\S*$", m[1])[0] if re.search(r"\s", m[1]) else ""  # a quote or bracket before the word is the word's
-        cuts.append(m.end(1) - len(opening))
-        at = m.end()
-    return [phrase[a:b] for a, b in pairwise([0, *cuts[1:], len(phrase)])]
+            out.append(f"{w} ")
+            continue
+        at = MARKS.match(phrase, m.end()).end()
+        out.append(phrase[m.start(1) : at])
+    return out
 
 
 # ------------------------------------------------------------ the choice
@@ -130,7 +133,8 @@ SERVICES = {
     "mai": Service(
         company="Microsoft", model="MAI-Transcribe-2.5", credentials="azure-speech",
         variables={"AZURE_SPEECH_KEY": "", "AZURE_SPEECH_REGION": "westeurope"},
-        # Microsoft states 2 h and 250 MB in one place, 5 h and 500 MB in another, and less, by no figure, with speakers told apart.
+        # Microsoft states 2 h and 250 MB (https://learn.microsoft.com/en-us/rest/api/speechtotext/transcriptions/transcribe), 5 h and
+        # 500 MB (https://learn.microsoft.com/en-us/azure/ai-services/speech-service/llm-speech), and less, by no figure, with speakers.
         longest=3600, file_field="audio", ask=ask_mai, words=mai_words, language=lambda r: next((p["locale"] for p in r["phrases"] if p.get("locale")), None),
         charge=lambda headers, seconds: (seconds / 3600 * MAI_USD_PER_HOUR, f"at ${MAI_USD_PER_HOUR:.2f} an hour, its price in December 2026"),
         trouble="https://azure.status.microsoft says whether the service is down"),
