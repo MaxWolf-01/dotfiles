@@ -85,9 +85,9 @@ host; its header says what each column is for. `bin/overdue-conf` defines and
 validates that syntax, and every reader goes through it — the watchdog and the
 three dashboard collectors — so a line cannot mean two things. Restic repos are
 not in that file: each carries its own bound as `max_age_days` in
-`secrets/backup/restic/<repo>/_common`. Their prunes are in it, as
-`<unit>-prune`: max runs `restic-prune` by hand, and the overdue mail says when
-the next one is due.
+`secrets/backup/restic/<repo>/_common`. The prunes on
+rsync.net are in it, as `<unit>-prune`: max runs `restic-prune` by hand, and the
+overdue mail says when the next one is due.
 
 ```bash
 overdue-check --dry-run          # the full check, printed, sends nothing

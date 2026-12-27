@@ -15,6 +15,8 @@ set -uo pipefail
 # base_path - Base path to prepend to directories (e.g., $HOME or $HOME/data-mirror/laptop)
 # exclude_file - (optional) File containing exclude patterns
 # compression - Compression level (max, auto, off)
+# keep_within, keep_within_daily, keep_within_weekly, keep_within_monthly - What a prune keeps,
+#                 as durations back from the newest snapshot (e.g. "30d")
 # rclone_program - (rclone: repositories) Command that reaches the server's rclone
 # check_data - (optional) "true", "false", or percentage like "5%" (default: false)
 # show_progress - (optional) "true" or "false" to show backup progress (default: false)
@@ -72,7 +74,7 @@ source "$config_file"
 config_name="$("$bin_dir/restic-config-name" "$config_file")" || exit 1
 
 # Validate required variables before using them (set -u would exit silently otherwise)
-required_vars="repo_path password_command backup_dirs_file base_path compression"
+required_vars="repo_path password_command backup_dirs_file base_path compression keep_within keep_within_daily keep_within_weekly keep_within_monthly"
 missing_vars=""
 for var in $required_vars; do
     if [ -z "${!var:-}" ]; then
@@ -316,10 +318,17 @@ restic exited $backup_exit and processed $total_files_processed files.
 
 Re-run the backup once the mount is back. Retention keeps the most recent
 snapshot of each day, so a good run today supersedes this one and the next
-prune removes it."
+prune removes it. Nothing was pruned by this run."
     fi
 
-    # The repository's own size after this run: what the backup costs at
+    # On rsync.net this machine's login cannot delete: bin/restic-prune prunes there.
+    if [[ "$repo_path" != rclone:* ]]; then
+        echo "Pruning old snapshots..."
+        source "$(dirname "${BASH_SOURCE[0]}")/restic_retention.sh"
+        restic_repo forget --prune "${retention[@]}" >/dev/null || echo "The prune failed; the snapshot is made, and the next run prunes again." >&2
+    fi
+
+    # The repository's own size, after this run's prune: what the backup costs at
     # rest, deduplicated and compressed. Nothing in the backup summary implies it
     # — that measures the source tree — and reading it walks the whole index,
     # which is ~15s on a 140 GB repo over sftp. Paid once per run here so that
@@ -353,7 +362,7 @@ ${stats_error:-nothing}" >&2
         check_description="$check_data of data"
     fi
 
-    # Remove stale locks before check (an interrupted run may leave one)
+    # Remove stale locks before check (prune may leave one if interrupted)
     restic_repo unlock 2>/dev/null
 
     # Run repository check, keeping everything restic prints: on a failure that
