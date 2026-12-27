@@ -22,8 +22,8 @@
 
 # ssh-agent sends SIGTERM once the key has answered: within two milliseconds
 # where none is plugged in, and at any point of what follows. It waits for this
-# script to exit before it answers the host. Kept in `ended` until the file below
-# says which job waits, by which the end takes the mark down.
+# script to exit before it answers the host. Kept in `ended` until `end` can act
+# on it, which needs $owner to say which job waits.
 ended=
 trap 'ended=1' TERM INT HUP
 
@@ -90,16 +90,16 @@ hosts="${hosts:-an unknown host}"
 # The asks of one sudo are a round trip apart, and one told is enough. After a
 # wrong password sudo asks again, no sooner than PAM's delay of 1 s or more.
 if ! fido_present; then
-    [ "${SSH_ASKPASS_PROMPT:-}" = none ] || exit 0
     pids=$(clients | sort -u | paste -sd' ' -)
     told='' at=0
     read -r at told 2>/dev/null <"$state/absent"
     if [ "$told" != "$pids" ] || [ $(($(now) - at)) -ge 1000 ]; then
+        told=''
         for pid in $pids; do
-            job touch absent "$pid" "$hosts" >/dev/null 2>&1 && break
+            job touch absent "$pid" "$hosts" >/dev/null 2>&1 && told=$pids && break
         done
     fi
-    echo "$(now) $pids" >"$state/absent"
+    [ -z "$told" ] || echo "$(now) $told" >"$state/absent"
     exit 0
 fi
 

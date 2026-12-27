@@ -2,10 +2,10 @@
 # a `job` on the laptop waits for max while its `ssh -t` works and asks sudo there:
 # from the ask to the password or the touch, and at no other time. Run it by hand
 # when nix/nixos/sudo-touch.nix, nix/home/sudo-touch.nix, nix/home/ssh-sk-askpass.sh
-# or mx's `job` change, from the checkout to test, with AGENTS naming the agents
-# checkout that has the `job`:
+# or mx's `job` change, from the checkout to test, with an agents checkout that
+# has the `job`:
 #
-#   AGENTS=~/repos/github/MaxWolf-01/agents nix build --impure -L --no-link -f tests/sudo-touch-vm.nix
+#   nix build --impure -L --no-link -f tests/sudo-touch-vm.nix --argstr agents ~/repos/github/MaxWolf-01/agents
 #
 # It needs KVM (/dev/kvm writable) and takes about a minute. It belongs to no
 # test tier: make's tiers run *.test files only. The build fails unless every
@@ -15,12 +15,16 @@
 # YubiKey agent unit. No key is plugged in at first, so ssh-agent's own helper
 # finds none; then OpenSSH's software security key (tests/sudo-touch/rig.nix)
 # stands in for a YubiKey: it signs once /run/touch exists.
+#
+# There is one login to pc at a time. A later one takes pc's sudo to its own agent
+# (nix/nixos/sudo-touch-login.zsh), which nothing here covers.
+{ agents }:
 let
   flake = builtins.getFlake "git+file://${toString ./..}";
   pkgs = flake.inputs.nixpkgs.legacyPackages.x86_64-linux;
   lib = pkgs.lib;
   rig = import ./sudo-touch/rig.nix { inherit pkgs; };
-  agents = builtins.path { path = builtins.getEnv "AGENTS" + "/mx"; name = "mx"; };
+  mx = builtins.path { path = agents + "/mx"; name = "mx"; };
   home = flake.homeConfigurations.zephyrus.config;
   unit = home.systemd.user.services.ssh-sk-agent.Service;
   pcAddress = home.programs.ssh.settings.pc.data.HostName;
@@ -117,7 +121,7 @@ pkgs.testers.runNixOSTest {
         "install -m 600 -o max -g users ${keys}/laptop /home/max/.ssh/id_ed25519",
         "install -m 600 -o max -g users ${keys}/keychain /home/max/.ssh/id_ed25519_sk_keychain",
         "install -m 600 -o max -g users ${keys}/backup /home/max/.ssh/id_ed25519_sk_backup",
-        "su - max -c 'mkdir -p repos/github/MaxWolf-01/agents && ln -s ${agents} repos/github/MaxWolf-01/agents/mx'",
+        "su - max -c 'mkdir -p repos/github/MaxWolf-01/agents && ln -s ${mx} repos/github/MaxWolf-01/agents/mx'",
         "su - max -c 'ssh-keyscan ${nodes.pc.networking.primaryIPAddress} > ~/.ssh/known_hosts'",
     )
     laptop.wait_for_unit("user@1000.service")
