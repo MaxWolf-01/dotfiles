@@ -76,7 +76,8 @@ def stream(meta: dict, fmt: str, into: Path, stem: str, where: str, via: str) ->
             raise Failed(f"downloading {fmt} failed: {why}")
         say(f"YouTube refused this machine ({why.splitlines()[-1]}); downloading on {REMOTE_HOST}")
         where = REMOTE_HOST
-    remote_dir = f"/var/tmp/yoink-{meta['id']}"
+    # The id is the site's to choose, and may hold slashes and dots; the directory is removed below.
+    remote_dir = f"/var/tmp/yoink-{re.sub(r'[^A-Za-z0-9_-]', '_', meta['id'])}"
     out = run(["ssh", where, shlex.join([*cmd, "-o", f"{remote_dir}/{stem}.%(ext)s", meta["webpage_url"]])],
               f"downloading {fmt} on {where}")
     remote = out.strip().splitlines()[-1]
