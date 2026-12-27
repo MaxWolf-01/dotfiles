@@ -39,6 +39,7 @@ in
     description = "Download YouTube playlists";
     after = [ "network-online.target" ];
     wants = [ "network-online.target" ];
+    restartIfChanged = false;
     serviceConfig = {
       Type = "oneshot";
       User = "max";

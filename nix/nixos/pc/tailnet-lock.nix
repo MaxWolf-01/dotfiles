@@ -10,6 +10,7 @@
     after = [ "tailscaled.service" "network-online.target" ];
     wants = [ "network-online.target" ];
     path = [ pkgs.tailscale pkgs.jq pkgs.bash pkgs.coreutils ];
+    restartIfChanged = false;
     serviceConfig = {
       Type = "oneshot";
       User = "max";
