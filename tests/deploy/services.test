@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+# tier: full-path (systemd user units)
+# runs outside the namespace: the user systemd manager
+"""Drive bin/deploy to a pc whose user services are real ones of this user's manager. Run it directly; no framework.
+
+What max relies on: a deploy puts pc's hub and drain on the new code, and what the drain is running goes on through it.
+"""
+
+import os
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from check import BIN, check, finish, needs, skip
+
+needs("git", "systemctl", "waitpid")
+if subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True).returncode:
+    skip("this user has no systemd user manager")
+
+# The runner's deadline is a SIGTERM, which would otherwise skip the cleanup; the units are no children of this process.
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+
+AGENTS = "repos/github/MaxWolf-01/agents"
+UNITS = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "systemd/user"
+FAKES = {
+    "hostname": "echo laptop",
+    "ssh": """
+        [ "$1" != -G ] || exit 0
+        [ "$1" != -o ] || shift 2
+        shift
+        case "$*" in
+            "test -e /etc/NIXOS"|nixos-rebuild*) exit ;;
+            *booted-system*) exit 1 ;;
+            *) HOME="$SCRATCH/pc" exec bash -c "$*" ;;
+        esac""",
+}
+# Says on its fifo which code it runs, after starting an item where it has none yet.
+LOOP = """#!/usr/bin/env bash
+cd "$1"
+[ -e item ] || { sleep 1000 & echo $! >item; }
+echo VERSION >ready
+exec sleep 1000
+"""
+
+
+def systemctl(*args: str) -> str:
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True).stdout.strip()
+
+
+with tempfile.TemporaryDirectory() as directory:
+    scratch = Path(directory)
+    env = os.environ | {"HOME": str(scratch / "home"), "SCRATCH": directory, "PATH": f"{scratch}/fakes:{os.environ['PATH']}",
+                        "MX_ADAPTERS": str(scratch / "mx/adapters"), "GIT_CONFIG_GLOBAL": "/dev/null",
+                        "GIT_AUTHOR_NAME": "max", "GIT_AUTHOR_EMAIL": "max@laptop",
+                        "GIT_COMMITTER_NAME": "max", "GIT_COMMITTER_EMAIL": "max@laptop"}
+
+    def git(repo: Path, *args: str) -> None:
+        subprocess.run(["git", "-C", str(repo), *args], env=env, check=True, capture_output=True)
+
+    def push(repo: Path, loops: dict[str, str]) -> None:
+        for name, text in loops.items():
+            (repo / name).write_text(text)
+            (repo / name).chmod(0o755)
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "loops")
+        git(repo, "push", "-q", "origin", "master")
+
+    for name in ("fakes", "mx/adapters", "mx/bin", "pc"):
+        (scratch / name).mkdir(parents=True)
+    (scratch / "mx/adapters/front_end.py").touch()
+    for path, body in [*((scratch / "fakes" / name, body) for name, body in FAKES.items()), (scratch / "mx/bin/hosts", "")]:
+        path.write_text(f"#!/usr/bin/env bash\n{body}\n")
+        path.chmod(0o755)
+    for name, checkout in (("dotfiles", scratch / "home/.dotfiles"), ("agents", scratch / "agents")):
+        git(scratch, "init", "-q", "--bare", "-b", "master", f"origin-{name}")
+        git(scratch, "clone", "-q", str(scratch / f"origin-{name}"), str(checkout))
+    push(scratch / "home/.dotfiles", {"config": "new"})
+    push(scratch / "agents", {name: LOOP.replace("VERSION", "old") for name in ("drain", "hub")})
+    git(scratch, "clone", "-q", str(scratch / "origin-agents"), str(scratch / "pc" / AGENTS))
+
+    drain, hub = (f"deploy-test-{os.getpid()}-{name}.service" for name in ("drain", "hub"))
+    UNITS.mkdir(parents=True, exist_ok=True)
+    try:
+        ready = {}
+        for unit, name, lines in ((drain, "drain", "KillMode=process\nRestart=on-failure\n"),
+                                  (hub, "hub", "Restart=always\nRestartSec=0\n")):
+            state = scratch / name
+            state.mkdir()
+            os.mkfifo(state / "ready")
+            ready[name] = os.open(state / "ready", os.O_RDWR | os.O_NONBLOCK)
+            (UNITS / unit).write_text(f"[Unit]\nStartLimitIntervalSec=0\n[Service]\nExecStart={scratch}/pc/{AGENTS}/{name} {state}\n{lines}")
+
+        def said(name: str) -> str:
+            if not select.select([ready[name]], [], [], 30)[0]:
+                raise RuntimeError(f"gave up waiting for {name} to say which code it runs")
+            return os.read(ready[name], 100).decode().strip()
+
+        systemctl("daemon-reload")
+        systemctl("start", drain, hub)
+        check("both services run the old code", ("old", "old"), (said("drain"), said("hub")))
+        item = int((scratch / "drain/item").read_text())
+        push(scratch / "agents", {"drain": LOOP.replace("VERSION", "new"), "hub": "#!/usr/bin/env bash\nsleep 1\nexit 1\n"})
+        run = subprocess.run([BIN / "deploy", "pc"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True)
+        check("after a deploy the drain runs the new code", ("new", f"restarted on the new code: {drain}"),
+              (said("drain"), next((line for line in run.stdout.splitlines() if line.startswith("restarted")), run.stdout)))
+        check("...and its running item lives on", True, Path(f"/proc/{item}").exists())
+        check("...and the hub, whose new code crashes over and over, is named as not back", (1, True),
+              (run.returncode, f"did not come back: {hub};" in run.stdout))
+    finally:
+        # The item outlives a stop of its unit, as KillMode=process has it.
+        systemctl("kill", "--kill-whom=all", "--signal=SIGKILL", drain, hub)
+        systemctl("stop", drain, hub)
+        for unit in (drain, hub):
+            (UNITS / unit).unlink(missing_ok=True)
+        systemctl("daemon-reload")
+        systemctl("reset-failed", drain, hub)
+
+finish()

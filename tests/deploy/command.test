@@ -6,8 +6,9 @@ directly; no framework.
 What max relies on: sudo on pc takes a touch, and where none comes it takes his password on the terminal deploy runs
 in; with neither, pc stays as it was. His password is in no argument list, no output and no file.
 
-And what pc's units run from its checkouts is as new as its system: both move before the switch, and one that cannot
-move without losing something stays, with pc on the system it ran.
+And what pc's units run from its checkouts is as new as its system: they move before the switch, and one that cannot
+move without losing something stays, with pc on the system it ran. After the switch, the services that ran the old code
+run the new. services.test holds that against the real systemd.
 """
 
 import os
@@ -15,9 +16,10 @@ import pty
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from check import BIN, check, finish, needs
 
 needs("git", "setsid")
@@ -65,7 +67,30 @@ FAKES = {
             touch "$SCRATCH/granted"
         fi
         echo "$*" >>"$SCRATCH/changed\"""",
+    # pc's user manager: a file per unit in units/, holding what `systemctl show` prints of it.
+    "systemctl": """
+        cd "$SCRATCH/units" || exit 1
+        case "$*" in
+            *list-units*--state=running*) grep -l '^SubState=running' * | sed 's/$/ loaded active running/' ;;
+            *list-units*) ls ;;
+            *"MainPID --value"*) sed -n 's/^MainPID=//p' "${!#}" ;;
+            *show*)
+                asked=()
+                while [ $# -gt 1 ]; do [ "$1" = -p ] && asked+=(-e "^$2="); shift; done
+                grep "${asked[@]}" "$1" ;;
+            *restart*)
+                shift 2
+                for unit; do
+                    echo "restart $unit" >>"$SCRATCH/events"
+                    sed -i "s/^MainPID=.*/MainPID=2/; s/^ExecMainStartTimestamp=.*/ExecMainStartTimestamp=@$(date +%s)/" "$unit"
+                done ;;
+        esac""",
+    # The time a restarted service is given, in which the ones named in broken end.
+    "waitpid": """
+        cd "$SCRATCH/units"
+        for unit in $(cat "$SCRATCH/broken" 2>/dev/null); do sed -i 's/^MainPID=.*/MainPID=0/' "$unit"; done""",
 }
+AGENTS = "repos/github/MaxWolf-01/agents"
 
 
 class Host:
@@ -77,7 +102,7 @@ class Host:
         for d in (home, fakes, adapters, scratch / "mx/bin", scratch / "pc"):
             d.mkdir(parents=True)
         (adapters / "front_end.py").touch()
-        for path, body in [*((fakes / name, body) for name, body in FAKES.items()), (scratch / "mx/bin/hosts", "")]:
+        for path, body in [*((fakes / name, body) for name, body in FAKES.items()), (scratch / "mx/bin/hosts", 'echo unlock >>"$SCRATCH/events"')]:
             path.write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "$0 $*" >>"$SCRATCH/arguments"\n{body}\n')
             path.chmod(0o755)
         digest = subprocess.run(["sha256sum"], input=PASSWORD, capture_output=True, text=True, check=True).stdout.strip()
@@ -102,7 +127,7 @@ class Host:
 
     def repo(self, name: str, checkout: Path) -> Path:
         """A checkout on the laptop, pushed to an origin of its own."""
-        checkout.mkdir()
+        checkout.mkdir(parents=True)
         self.git(self.scratch, "init", "-q", "--bare", "-b", "master", f"origin-{name}")
         self.git(checkout, "init", "-q", "-b", "master")
         self.git(checkout, "remote", "add", "origin", str(self.scratch / f"origin-{name}"))
@@ -143,22 +168,41 @@ class Host:
 
 
 class HostWithCheckouts(Host):
-    """pc has both checkouts, each one commit behind the laptop's, which are pushed."""
+    """pc has every checkout, there since 2001 and behind the laptop's, which are pushed."""
 
-    def __init__(self, scratch: Path):
+    def __init__(self, scratch: Path, current: tuple[str, ...] = ()):
+        """current names the checkouts that have nothing to move to."""
         super().__init__(scratch, touch=True)
         self.secrets = self.repo("secrets", self.dotfiles / "secrets")
-        self.pc = {"dotfiles": scratch / "pc/.dotfiles", "secrets": scratch / "pc/.dotfiles/secrets"}
+        self.agents = self.repo("agents", scratch / "home" / AGENTS)
+        self.pc = {"dotfiles": scratch / "pc/.dotfiles", "secrets": scratch / "pc/.dotfiles/secrets",
+                   "agents": scratch / "pc" / AGENTS}
+        self.env["GIT_COMMITTER_DATE"] = "@1000000000 +0000"
         for name, checkout in self.pc.items():
             self.git(scratch, "clone", "-q", str(scratch / f"origin-{name}"), str(checkout))
+        del self.env["GIT_COMMITTER_DATE"]
+        (scratch / "units").mkdir()
         self.pushed = {}
-        for name, laptops in (("dotfiles", self.dotfiles), ("secrets", self.secrets)):
+        for name, laptops in (("dotfiles", self.dotfiles), ("secrets", self.secrets), ("agents", self.agents)):
+            if name in current:
+                self.pushed[name] = self.git(laptops, "rev-parse", "HEAD")
+                continue
             self.commit(laptops, "config", "new")
             self.pushed[name] = self.commit(laptops, "bin/new-script", "new")
             self.git(laptops, "push", "-q")
 
     def heads(self) -> dict[str, str]:
         return {name: self.git(checkout, "rev-parse", "HEAD") for name, checkout in self.pc.items()}
+
+    def runs(self, unit: str, command: str, since: int = 1_500_000_000, state: str = "running", by: str = "",
+             transient: str = "no") -> None:
+        (self.scratch / "units" / unit).write_text(
+            f"MainPID=1\nExecMainStartTimestamp=@{since}\n"
+            f"ExecStart={{ path={command.split()[0]} ; argv[]={command} ; ignore_errors=no ; pid=1 }}\n"
+            f"SubState={state}\nTransient={transient}\nTriggeredBy={by}\n")
+
+    def restarted(self) -> set[str]:
+        return {event.removeprefix("restart ") for event in self.events() if event.startswith("restart ")}
 
 
 SWITCHED = ["nix-env --set", "switch-to-configuration switch"]
@@ -198,7 +242,7 @@ with tempfile.TemporaryDirectory() as scratch:
     host.git(another.parent, "clone", "-q", "origin-dotfiles", str(another))
     host.commit(another, "config", "newer")
     status, shown = host.deploy_without_a_terminal()
-    check("pc's checkouts are at the commit deployed and at the secrets GitHub has once it is switched", (0, host.pushed, SWITCHED),
+    check("pc's checkouts are at the commit deployed, and at the secrets and agents GitHub has, once it is switched", (0, host.pushed, SWITCHED),
           (status, host.heads(), host.changed()))
     check("...and a new script was there when the switch began", "new-script\n",
           (Path(scratch) / "scripts-at-switch").read_text())
@@ -235,7 +279,8 @@ for name, obstacle, file, named in (("dotfiles", own_commit, "made-on-pc", "made
                                     ("dotfiles", ignored_file, "bin/new-script", "bin/new-script"),
                                     ("dotfiles", another_branch, "config", "an-experiment"),
                                     ("secrets", own_commit, "made-on-pc", "made-on-pc"),
-                                    ("secrets", no_way_to_origin, "config", "could not fetch")):
+                                    ("secrets", no_way_to_origin, "config", "could not fetch"),
+                                    ("agents", changed_file, "config", "config")):
     with tempfile.TemporaryDirectory() as scratch:
         host = HostWithCheckouts(Path(scratch))
         checkout = host.pc[name]
@@ -253,6 +298,61 @@ with tempfile.TemporaryDirectory() as scratch:
     status, shown = host.deploy_without_a_terminal()
     check("secrets not pushed from the laptop: it is told so, and no host is reached", (1, True, []),
           (status, f"{host.secrets} has commits origin's lacks" in shown and "unpushed-key" in shown, host.events()))
+
+with tempfile.TemporaryDirectory() as scratch:
+    host = HostWithCheckouts(Path(scratch))
+    host.commit(host.agents, "unpushed", "new")
+    status, _ = host.deploy_without_a_terminal()
+    check("agents not pushed from the laptop: pc is switched, and takes what GitHub has", (0, host.pushed),
+          (status, host.heads()))
+
+with tempfile.TemporaryDirectory() as scratch:
+    host = HostWithCheckouts(Path(scratch), current=("secrets",))
+    dotfiles, secrets, agents = host.pc["dotfiles"], host.pc["secrets"], host.pc["agents"]
+    host.runs("hub.service", f"{agents}/config --agent-hours {dotfiles}/config")
+    host.runs("recorder.service", f"{dotfiles}/config")
+    host.runs("dashboard.service", f"{secrets}/config {agents}/config")
+    host.runs("ssh-agent.service", "/nix/store/openssh/bin/ssh-agent")
+    host.runs("started-by-the-switch.service", f"{agents}/config", since=int(time.time()) + 1000)
+    host.runs("backup.service", f"{dotfiles}/config", state="start")
+    host.runs("sync.service", f"{agents}/config", by="sync.timer")
+    host.runs("by-hand.service", f"{agents}/config", transient="yes")
+    status, shown = host.deploy_without_a_terminal()
+    check("the services on old code from a checkout that moved are restarted, and no other and no job is",
+          (0, {"hub.service", "recorder.service"}), (status, host.restarted()))
+    line = next((line for line in shown.splitlines() if line.startswith("restarted")), "")
+    check("...and the output names them", {"hub.service", "recorder.service"}, set(line.partition(": ")[2].split()))
+    events = host.events()
+    check("...once the switch has ended and pc's keys are unlocked", True,
+          events.index("switch ends") < events.index("unlock") < events.index("restart hub.service"))
+
+with tempfile.TemporaryDirectory() as scratch:
+    host = HostWithCheckouts(Path(scratch))
+    host.runs("hub.service", f"{host.pc['agents']}/config")
+    host.env["TOUCH"] = ""
+    host.deploy_without_a_terminal()
+    check("a switch that fails restarts nothing", (host.pushed, set()), (host.heads(), host.restarted()))
+    host.env["TOUCH"] = "1"
+    status, _ = host.deploy_without_a_terminal()
+    check("...and the next deploy restarts what the failed one left on old code", (0, {"hub.service"}),
+          (status, host.restarted()))
+
+with tempfile.TemporaryDirectory() as scratch:
+    host = HostWithCheckouts(Path(scratch))
+    (Path(scratch) / "units").rmdir()
+    status, shown = host.deploy_without_a_terminal()
+    check("a user manager that does not answer fails the deploy, and the message says so", (1, True),
+          (status, "could not list max's services" in shown))
+
+with tempfile.TemporaryDirectory() as scratch:
+    host = HostWithCheckouts(Path(scratch))
+    for unit in ("hub.service", "drain.service"):
+        host.runs(unit, f"{host.pc['agents']}/config")
+    (Path(scratch) / "broken").write_text("drain.service")
+    status, shown = host.deploy_without_a_terminal()
+    check("a service that does not come back is named, the other is not, and the deploy fails", (1, "drain.service", True),
+          (status, shown.partition("did not come back: ")[2].partition(";")[0], "deploy: switched pc" in shown))
+    check("...without saying that pc stays on its old system", False, "FAILED on pc" in shown)
 
 with tempfile.TemporaryDirectory() as scratch:
     host = Host(Path(scratch), touch=True)
