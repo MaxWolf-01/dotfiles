@@ -11,7 +11,7 @@ let
   ]);
 
   ytCookiePath = lib.makeBinPath (with pkgs; [
-    bash coreutils yt-dlp openssh
+    bash coreutils yt-dlp openssh jq # jq: bin/run-log builds its line with it
   ]);
 
   # uv runs lifelog for the collectors' last runs jarvis-sync ships, and the
@@ -356,6 +356,7 @@ in
         set -uo pipefail
         tmp=$(mktemp)
         trap "rm -f $tmp" EXIT
+        log() { ${dotfiles}/bin/run-log youtube-cookies-export "$@"; }
 
         # Seed with Netscape header (yt-dlp reads before writing)
         echo "# Netscape HTTP Cookie File" > "$tmp"
@@ -366,12 +367,16 @@ in
           --skip-download "https://www.youtube.com/watch?v=jNQXAC9IVRw" >/dev/null 2>&1 || true
 
         # Verify cookies were written, then push to PC
-        if [ "$(wc -l < "$tmp")" -gt 10 ]; then
-          scp -q "$tmp" pc:/home/max/.local/secrets/youtube-cookies.txt
-        else
+        if [ "$(wc -l < "$tmp")" -le 10 ]; then
           echo "Cookie export produced no data" >&2
+          log fail --reason "yt-dlp exported no cookies from Firefox"
           exit 1
         fi
+        if ! scp -q "$tmp" pc:/home/max/.local/secrets/youtube-cookies.txt; then
+          log fail --reason "copying the cookies to pc failed"
+          exit 1
+        fi
+        log ok
       '';
     };
   };
