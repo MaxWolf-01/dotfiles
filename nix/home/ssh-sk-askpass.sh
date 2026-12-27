@@ -80,10 +80,12 @@ hosts="${hosts:-an unknown host}"
 key="ssh-sk-${hosts//[^A-Za-z0-9._-]/_}"
 # The asks of one burst share a notification. This file holds, of the burst:
 # its latest ask, the ssh-agent it came from, the job that waits (or -), the
-# seconds the key last waited for a touch, and whether it gave up (1) or was
-# touched (0). The lock keeps an ask starting and one ending apart.
+# milliseconds the key last waited for a touch, and whether it gave up (1) or
+# was touched (0). The lock keeps an ask starting and one ending apart.
 owner="$state/$key"
 mkdir -p "$state"
+
+now() { echo $((${EPOCHREALTIME/[.,]/} / 1000)); }
 
 # Takes the notification down $grace seconds from now, or with `retry`, from
 # the end of the signature ssh-agent tries next, unless another ask has come by
@@ -103,16 +105,16 @@ withdraw_later() { # [retry]
         done
         if [ "${1:-}" = retry ]; then
             helper=$(next_helper)
-            since=$SECONDS
+            since=$(now)
             [ -z "$helper" ] || waitpid "$helper" 2>/dev/null
-            again=$((SECONDS - since))
+            again=$(($(now) - since))
         fi
         sleep "$grace"
         exec {lock}>"$owner.lock"
         flock "$lock"
         read -r latest _ job waited missed 2>/dev/null <"$owner"
         [ "${latest:-}" = $$ ] || exit 0
-        [ -z "${helper:-}" ] || [ $((again + 2)) -gt "$waited" ] || missed=0
+        [ -z "${helper:-}" ] || [ $((again + 1000)) -gt "$waited" ] || missed=0
         if [ "$job" = - ]; then
             notify withdraw "$key"
         elif [ "$missed" = 1 ]; then
@@ -137,9 +139,8 @@ next_helper() {
 # A file left by an ssh-agent since restarted is no burst.
 in_burst() {
     local agent
-    job=- waited=0 missed=0
     read -r _ agent job waited missed 2>/dev/null <"$owner"
-    [ "${agent:-}" = "$PPID" ]
+    [ "${agent:-}" = "$PPID" ] || { job=- waited=0 missed=0; return 1; }
 }
 own() { echo "$$ $PPID $job $waited $missed" >"$owner"; }
 
@@ -161,22 +162,24 @@ fi
 end() {
     trap '' TERM INT HUP
     [ -z "${waiter:-}" ] || kill "$waiter" 2>/dev/null
-    # One that ends at once was for a key that is not plugged in, and says
-    # nothing of the one that is.
-    if [ $((SECONDS - began)) -ge 1 ]; then
+    # An ask that ends at once was for a key that is not plugged in. It does not
+    # show whether the other key was touched.
+    local lasted=$(($(now) - began))
+    if [ "$lasted" -ge 1000 ]; then
         flock "$lock"
         read -r latest _ 2>/dev/null <"$owner"
-        waited=$((SECONDS - began)) missed=0
+        waited=$lasted missed=0
         [ "${latest:-}" != $$ ] || own
         flock -u "$lock"
     fi
     withdraw_later
     exit 0
 }
-began=$SECONDS
-# Set before the raise: ssh-agent's SIGTERM can come at any point, and bash
-# runs the trap once the command in progress has returned.
-trap end TERM INT HUP
+began=$(now)
+# ssh-agent's SIGTERM can come at any point. One during the raise is kept until
+# the file says which job waits, by which the end takes the mark down.
+ended=
+trap 'ended=1' TERM INT HUP
 
 # The first ask of a burst raises the notification, which outlives it, as long
 # as ssh-agent lives, until withdraw_later takes it down. Later asks leave it
@@ -184,11 +187,10 @@ trap end TERM INT HUP
 flock "$lock"
 in_burst
 first=$?
-[ $first -eq 0 ] || job=- waited=0 missed=0
 # Owned before the raise, so that an end right after it takes it down.
 own
 if [ $first -ne 0 ]; then
-    # Closed for job and notify: the holder it leaves running would inherit the lock. Were ssh-agent's SIGTERM to end this
+    # Closed for job and notify: the holder that notify leaves running would inherit the lock. Were ssh-agent's SIGTERM to end this
     # script before the unlock below, the holder would keep the lock until the notification is withdrawn, and that
     # withdraw waits on the lock.
     pids=$(clients | sort -u)
@@ -203,16 +205,17 @@ if [ $first -ne 0 ]; then
             command=$(tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline")
             [ -z "$pane" ] || break
         done
-        # By its session, which its id does not say.
-        at=${pane:+$(tmux display-message -p -t "$pane" '#S:#I.#P' 2>/dev/null)}
-        waiting=${at%%:*}
-        waiting=${waiting:-$hosts}
-        notify raise "$key" --while "$PPID" ${pane:+--tmux "${at:-$pane}"} \
-            "$waiting waits for you" "$hosts${command:+: ${command% }}" {lock}>&-
+        # Named by its tmux session, as a pane id such as %42 tells max nothing.
+        target=${pane:+$(tmux display-message -p -t "$pane" '#S:#I.#P' 2>/dev/null)}
+        who=${target%%:*}
+        notify raise "$key" --while "$PPID" ${pane:+--tmux "${target:-$pane}"} \
+            "${who:-$hosts} waits for you" "$hosts${command:+: ${command% }}" {lock}>&-
     fi
     own
 fi
 flock -u "$lock"
+trap end TERM INT HUP
+[ -z "$ended" ] || end
 
 # Until ssh-agent's SIGTERM, or ssh-agent itself going, whichever comes first.
 waitpid "$PPID" 2>/dev/null &
