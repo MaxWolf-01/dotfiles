@@ -125,8 +125,9 @@ in
 
         # Retention: 8 days for the panes' text, 14 for the state files below.
         # `pane-archives --help` says how a past minute's panes come back.
-        # The archives of a day are what the backups pay for: the 1,422 the
-        # laptop wrote on 2026-12-19 were 1.4 GB, and 100 MB once packed as one.
+        # The archives of a day are what the backups pay for: the 1,145 the
+        # laptop wrote on 2026-12-26 were 419 MB, and 8 MB once packed as one;
+        # its largest day, 2026-12-19, went from 1.4 GB to 144 MB.
         # The state files are ~1 MB a day.
         # 8 days still carries each day to the snapshot that captures it for as
         # long as one snapshot a week survives retention. Further back the
