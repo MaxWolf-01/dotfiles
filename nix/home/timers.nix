@@ -263,8 +263,8 @@ in
   # 63 hours of the one before, inside the shortest bound, yapit's three days.
   # TimeoutStartSec is the backstop on a wait that never returns, past the
   # hold's 36 hours, which counts suspended time and so outlasts any awake
-  # stretch inside it. keep-old explicitly because no timer starts this unit
-  # directly (timer-keep-old.nix covers timer-driven oneshots).
+  # stretch inside it. It sets keep-old itself, because timer-keep-old.nix
+  # covers only units a timer starts directly.
   systemd.user.services.backup-wait-idle = {
     Unit = {
       Description = "Wait until the laptop is idle, for the backups";
@@ -1202,7 +1202,7 @@ in
   systemd.user.services.slack-archive-push = {
     Unit = {
       Description = "Copy the Slack archive to pc";
-      # Started via OnSuccess from slack-archive, not a timer of its own.
+      # timer-keep-old.nix covers only units a timer starts directly.
       X-SwitchMethod = "keep-old";
       After = [ "network-online.target" ];
       Wants = [ "network-online.target" ];

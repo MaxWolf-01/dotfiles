@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # tier: fast
-# Every timer-driven oneshot (and every oneshot a timer's service chains into)
-# keeps running through a switch rather than letting sd-switch or NixOS's
-# switch-to-configuration stop, restart and wait on it; and none is WantedBy an
-# active target except greyline, whose upstream module renders the wallpaper at
-# login (~1 s).
-# Read from the flake's evaluation alone: nothing is built.
+# Every timer-driven oneshot (and every oneshot chained via Wants, OnSuccess,
+# or the laptop backups' remote restic checks) keeps running through a switch
+# rather than letting sd-switch or switch-to-configuration stop, restart and
+# wait on it, and none is WantedBy a target (with greyline's login render the
+# one exception).
+# Read from the flake's offline evaluation alone: nothing is built or fetched.
 
 set -uo pipefail
 
@@ -14,111 +14,111 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 needs nix jq
 
-# Never hang on an interactive SSH host-key prompt when evaluating a host whose
-# private flake input is not available on a worker machine.
-export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes}"
-
 errors=$(mktemp)
 trap 'rm -f "$errors"' EXIT
 
-# Single-eval extractor for both Home Manager and NixOS configurations:
-# - hm: every timer's target service and every oneshot it pulls in via Wants or
-#   OnSuccess, with its Type, X-SwitchMethod and WantedBy.
-# - sys: every enabled system timer's target service (and any oneshot it chains
-#   into via wants or OnSuccess) in systemd.services, with its Type and
-#   restartIfChanged. Upstream package-only units such as util-linux's
-#   fstrim.service live outside systemd.services.
-eval_flake() {
-    local exclude_nixos="$1"
-    nix eval --json "$repo#." --apply "f:
+# Single offline evaluation across homeConfigurations, nixosConfigurations
+# (minus jarvis, whose flake input is private ssh), and nix/nixos/jarvis/backup.nix
+# directly. Upstream package-only units such as util-linux's fstrim.service and
+# systemd-tmpfiles-clean.service live outside systemd.services.
+nix_expr='f:
+  let
+    toList = v: if builtins.isList v then v else if v == null then [ ] else [ v ];
+    svcName = unit:
+      let m = builtins.match "(.*)\\.service$" unit;
+      in if m == null then null else builtins.elemAt m 0;
+
+    hm = u:
       let
-        toList = v: if builtins.isList v then v else if v == null then [ ] else [ v ];
-        svcName = unit:
-          let m = builtins.match \"(.*)\\\\.service\$\" unit;
-          in if m == null then null else builtins.elemAt m 0;
-
-        hm = u:
+        timers = u.timers or { };
+        services = u.services or { };
+        direct = builtins.filter (n: n != null)
+          (map (tname: svcName (timers.${tname}.Timer.Unit or "${tname}.service")) (builtins.attrNames timers));
+        chained = builtins.concatLists (map (sname:
           let
-            timers = u.timers or { };
-            services = u.services or { };
-            direct = builtins.filter (n: n != null)
-              (map (tname: svcName (timers.\${tname}.Timer.Unit or \"\${tname}.service\")) (builtins.attrNames timers));
-            chained = builtins.concatLists (map (sname:
-              let
-                s = services.\${sname} or null;
-                refs = if s == null then [ ] else toList (s.Unit.Wants or [ ]) ++ toList (s.Unit.OnSuccess or [ ]);
-              in builtins.filter (n: n != null && services ? \${n} && (services.\${n}.Service.Type or \"simple\") == \"oneshot\")
-                (map svcName refs)
-            ) direct);
-            describe = sname:
-              let s = services.\${sname} or null;
-              in {
-                name = sname;
-                type = if s != null then (s.Service.Type or \"simple\") else null;
-                switchMethod = if s != null then (s.Unit.X-SwitchMethod or null) else null;
-                wantedBy = if s != null then toList (s.Install.WantedBy or [ ]) else [ ];
-              };
-          in map describe direct ++ map describe chained;
+            s = services.${sname};
+            refs = toList (s.Unit.Wants or [ ]) ++ toList (s.Unit.OnSuccess or [ ]);
+          in builtins.filter (n: n != null && services ? ${n} && (services.${n}.Service.Type or "simple") == "oneshot")
+            (map svcName refs)
+        ) direct);
+        describe = sname:
+          let s = services.${sname};
+          in {
+            name = sname;
+            type = s.Service.Type or "simple";
+            switchMethod = s.Unit.X-SwitchMethod or null;
+            wantedBy = toList (s.Install.WantedBy or [ ]);
+          };
+      in map describe direct ++ map describe chained;
 
-        sys = c:
+    sys = c:
+      let
+        timers = c.systemd.timers or { };
+        services = c.systemd.services or { };
+        enabledTimers = builtins.filter (tname: (timers.${tname}.enable or true)) (builtins.attrNames timers);
+        direct = builtins.filter (n: n != null && services ? ${n})
+          (map (tname: svcName (timers.${tname}.timerConfig.Unit or "${tname}.service")) enabledTimers);
+        chained = builtins.concatLists (map (sname:
           let
-            timers = c.systemd.timers or { };
-            services = c.systemd.services or { };
-            enabledTimers = builtins.filter (tname: (timers.\${tname}.enable or true)) (builtins.attrNames timers);
-            direct = builtins.filter (n: n != null && services ? \${n})
-              (map (tname: svcName (timers.\${tname}.timerConfig.Unit or \"\${tname}.service\")) enabledTimers);
-            chained = builtins.concatLists (map (sname:
-              let
-                s = services.\${sname};
-                refs = toList (s.wants or [ ]) ++ toList (s.unitConfig.OnSuccess or [ ]);
-              in builtins.filter (n: n != null && services ? \${n} && (services.\${n}.serviceConfig.Type or \"simple\") == \"oneshot\")
-                (map svcName refs)
-            ) direct);
-            describe = sname:
-              let s = services.\${sname};
-              in {
-                name = sname;
-                type = s.serviceConfig.Type or \"simple\";
-                restartIfChanged = s.restartIfChanged or true;
-              };
-          in map describe direct ++ map describe chained;
+            s = services.${sname};
+            refs = toList (s.wants or [ ]) ++ toList (s.unitConfig.OnSuccess or [ ]);
+          in builtins.filter (n: n != null && services ? ${n} && (services.${n}.serviceConfig.Type or "simple") == "oneshot")
+            (map svcName refs)
+        ) direct);
+        describe = sname:
+          let s = services.${sname};
+          in {
+            name = sname;
+            type = s.serviceConfig.Type or "simple";
+            restartIfChanged = s.restartIfChanged or true;
+            wantedBy = toList (s.wantedBy or [ ]);
+          };
+      in map describe direct ++ map describe chained;
 
-        nixos = builtins.removeAttrs f.nixosConfigurations ${exclude_nixos};
+    pcPkgs = f.nixosConfigurations.pc.pkgs;
+    self = f.nixosConfigurations.pc._module.specialArgs.self;
+    jarvisBackup = import (self + "/nix/nixos/jarvis/backup.nix") { pkgs = pcPkgs; lib = pcPkgs.lib; };
+    nixos = builtins.removeAttrs f.nixosConfigurations [ "jarvis" ];
+    pcMaxServices = f.nixosConfigurations.pc.config.home-manager.users.max.systemd.user.services;
+    describeHm = services: sname:
+      let s = services.${sname};
       in {
-        home = builtins.mapAttrs (_: c: hm c.config.systemd.user) f.homeConfigurations;
-        nixos = builtins.mapAttrs (_: c: {
-          hm = builtins.mapAttrs (_: hc: hm hc.systemd.user) (c.config.home-manager.users or { });
-          sys = sys c.config;
-        }) nixos;
-      }" 2>"$errors"
-}
+        name = sname;
+        type = s.Service.Type or "simple";
+        switchMethod = s.Unit.X-SwitchMethod or null;
+        wantedBy = toList (s.Install.WantedBy or [ ]);
+      };
+  in {
+    home = builtins.mapAttrs (_: c: hm c.config.systemd.user) f.homeConfigurations;
+    nixos = builtins.mapAttrs (_: c: {
+      hm = builtins.mapAttrs (_: hc: hm hc.systemd.user) (c.config.home-manager.users or { });
+      sys = sys c.config;
+    }) nixos;
+    remoteChecks = map (describeHm pcMaxServices) [ "working-pc-check" "working-xmg19-check" ];
+    jarvisBackup = sys jarvisBackup;
+  }'
 
-if ! data=$(eval_flake "[ ]"); then
-    if grep -q "Failed to fetch git repository 'ssh://" "$errors"; then
-        skipped "jarvis" "private flake input is unavailable on this host"
-        if ! data=$(eval_flake '[ "jarvis" ]'); then
-            fail "the flake's configurations evaluate" "$(tail -20 "$errors")"
-            finish
-        fi
-    else
-        fail "the flake's configurations evaluate" "$(tail -20 "$errors")"
-        finish
-    fi
+if ! data=$(nix eval --offline --json "$repo#." --apply "$nix_expr" 2>"$errors"); then
+    fail "the flake's configurations evaluate offline" "$(tail -20 "$errors")"
+    finish
 fi
 
 hm_configs=$(jq -r '
     (.home | to_entries[] | [.key, .value]),
     (.nixos | to_entries[] | .key as $h | .value.hm | to_entries[] | ["\($h)/\(.key)", .value])
-    | "\(.[0]) \(.[1] | tojson)"' <<<"$data")
+    | "\(.[0]) \(.[1] | tojson)"' <<<"$data") || { fail "jq parsed Home Manager configs"; finish; }
 
-session_hosts=$(jq -r '
+session_copies=$(jq -r '
     [
-      (.home | to_entries[] | select(.value | any(.name == "session-copies")) | .key),
-      (.nixos | to_entries[] | .key as $h | .value.hm | to_entries[]
-        | select(.value | any(.name == "session-copies")) | "\($h)/\(.key)")
-    ] | sort | join(" ")' <<<"$data")
-check "pc and the laptop each define the session-copies timer" \
-    "pc/max zephyrus" "$session_hosts"
+      (.home | to_entries[] | .key as $k | .value[] | select(.name == "session-copies")
+        | "\($k): type=\(.type) switchMethod=\(.switchMethod) wantedBy=\(.wantedBy | join(","))"),
+      (.nixos | to_entries[] | .key as $h | .value.hm | to_entries[] | .key as $u | .value[]
+        | select(.name == "session-copies")
+        | "\($h)/\($u): type=\(.type) switchMethod=\(.switchMethod) wantedBy=\(.wantedBy | join(","))")
+    ] | sort | join("\n")' <<<"$data")
+check "session-copies on pc and the laptop is a keep-old oneshot with no WantedBy" \
+    $'pc/max: type=oneshot switchMethod=keep-old wantedBy=\nzephyrus: type=oneshot switchMethod=keep-old wantedBy=' \
+    "$session_copies"
 
 # greyline's upstream HM module puts WantedBy=graphical-session.target on its
 # ~1 s wallpaper render so it runs at login; keep-old still stops a running
@@ -139,8 +139,31 @@ while read -r cfg facts; do
         "" "$bad_wanted"
 done < <(printf '%s\n' "$hm_configs" | grep .)
 
+# Remote restic checks on pc, started over ssh by the laptop's timer-driven backups.
+bad_remote=$(jq -r '
+    .remoteChecks[]
+    | select(.type != "oneshot" or .switchMethod != "keep-old" or (.wantedBy | length) > 0)
+    | "\(.name): type=\(.type) X-SwitchMethod=\(.switchMethod) WantedBy=\(.wantedBy | join(","))"' <<<"$data")
+check "pc/max: remote restic checks use X-SwitchMethod=keep-old with no WantedBy" \
+    "" "$bad_remote"
+
+# Guard against an empty NixOS extractor passing vacuously.
+sys_known=$(jq -r '
+    [
+      (.nixos.pc.sys[] | "pc/\(.name)"),
+      (.nixos["yapit-prod"].sys[] | "yapit-prod/\(.name)"),
+      (.jarvisBackup[] | "jarvis/\(.name)")
+    ]
+    | map(select(. == "pc/youtube-download" or . == "pc/memory-test" or . == "pc/tailnet-lock-sign"
+        or . == "pc/zpool-fill-check" or . == "yapit-prod/sync-cf-firewall" or . == "jarvis/jarvis-backup"))
+    | unique | sort | join(" ")' <<<"$data")
+check "system timer facts include every custom NixOS timer oneshot" \
+    "jarvis/jarvis-backup pc/memory-test pc/tailnet-lock-sign pc/youtube-download pc/zpool-fill-check yapit-prod/sync-cf-firewall" \
+    "$sys_known"
+
 # NixOS system timers: logrotate is nixpkgs's own millisecond local rotation;
-# every other timer-driven oneshot in systemd.services sets restartIfChanged=false.
+# every other timer-driven oneshot in systemd.services sets restartIfChanged=false
+# and no wantedBy.
 while read -r host svcs; do
     bad_sys=$(jq -r '
         unique_by(.name)[]
@@ -148,6 +171,15 @@ while read -r host svcs; do
         | "\(.name): restartIfChanged=\(.restartIfChanged)"' <<<"$svcs")
     check "$host: every system timer-driven oneshot (except logrotate) sets restartIfChanged=false" \
         "" "$bad_sys"
-done < <(jq -r '.nixos | to_entries[] | "\(.key) \(.value.sys | tojson)"' <<<"$data")
+
+    bad_sys_wanted=$(jq -r '
+        unique_by(.name)[]
+        | select(.type == "oneshot" and (.wantedBy | length) > 0)
+        | "\(.name): wantedBy=\(.wantedBy | join(","))"' <<<"$svcs")
+    check "$host: no system timer-driven oneshot is wantedBy a target" \
+        "" "$bad_sys_wanted"
+done < <(jq -r '
+    (.nixos | to_entries[] | "\(.key) \(.value.sys | tojson)"),
+    "jarvis \(.jarvisBackup | tojson)"' <<<"$data")
 
 finish
