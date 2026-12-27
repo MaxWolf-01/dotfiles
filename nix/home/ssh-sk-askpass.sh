@@ -2,9 +2,11 @@
 # ssh-sk-askpass: the SSH_ASKPASS of the YubiKey agent (sudo-touch.nix). While a
 # key waits for a touch, ssh-agent runs it with its message as the only argument
 # and SSH_ASKPASS_PROMPT=none, and sends it SIGTERM once the key has answered.
-# For that long it keeps a notification up (`notify`) naming the host that
-# asked, so a touch request max did not cause shows as such, with a button to
-# the tmux pane the asking ssh runs in.
+# For that long the job that started the asking ssh waits on max (`job touch`),
+# which has the job's notification up. An ssh no job started gets a notification
+# of its own (`notify`), with a button to the tmux pane it runs in. Either names
+# the host that asked and the ssh's command, so a touch request max did not
+# cause shows as such.
 #
 # One sudo asks many times: once per YubiKey in the agent, and again after each
 # missed touch (sudo-touch.nix). Those asks share one notification, which goes
@@ -19,7 +21,6 @@
 
 set -uo pipefail
 
-message="${1:-Confirm user presence}"
 sock="${SSH_SK_AGENT_SOCK:?the agent socket}"
 state="${XDG_RUNTIME_DIR:?}/ssh-sk-askpass"
 # The gap between two asks of one sudo is a round trip to the host; nothing
@@ -77,9 +78,10 @@ pane_of() { # <pid>
 hosts=$(hosts_asking | sort -u | paste -sd, - | sed 's/,/ or /g')
 hosts="${hosts:-an unknown host}"
 key="ssh-sk-${hosts//[^A-Za-z0-9._-]/_}"
-# The asks of one burst share a notification. This file names the latest of
-# them and the ssh-agent it came from; the lock keeps an ask starting and one
-# ending apart.
+# The asks of one burst share a notification. This file holds, of the burst:
+# its latest ask, the ssh-agent it came from, the job that waits (or -), the
+# seconds the key last waited for a touch, and whether it gave up (1) or was
+# touched (0). The lock keeps an ask starting and one ending apart.
 owner="$state/$key"
 mkdir -p "$state"
 
@@ -87,6 +89,9 @@ mkdir -p "$state"
 # the end of the signature ssh-agent tries next, unless another ask has come by
 # then. ssh-agent waits for this script to exit before it goes on, so the wait
 # runs apart from it.
+# The key waits as long for a touch each time, so a second wait that is shorter
+# than the first ended in one. A job whose touch was given up goes on to the
+# password, and is told so.
 withdraw_later() { # [retry]
     (
         # Nothing inherited stays open: not the lock this script may hold, nor
@@ -98,14 +103,23 @@ withdraw_later() { # [retry]
         done
         if [ "${1:-}" = retry ]; then
             helper=$(next_helper)
+            since=$SECONDS
             [ -z "$helper" ] || waitpid "$helper" 2>/dev/null
+            again=$((SECONDS - since))
         fi
         sleep "$grace"
         exec {lock}>"$owner.lock"
         flock "$lock"
-        read -r latest _ 2>/dev/null <"$owner"
+        read -r latest _ job waited missed 2>/dev/null <"$owner"
         [ "${latest:-}" = $$ ] || exit 0
-        notify withdraw "$key"
+        [ -z "${helper:-}" ] || [ $((again + 2)) -gt "$waited" ] || missed=0
+        if [ "$job" = - ]; then
+            notify withdraw "$key"
+        elif [ "$missed" = 1 ]; then
+            job touch missed "$job"
+        else
+            job touch made "$job"
+        fi
         rm -f "$owner"
     ) </dev/null >/dev/null 2>&1 &
 }
@@ -123,10 +137,11 @@ next_helper() {
 # A file left by an ssh-agent since restarted is no burst.
 in_burst() {
     local agent
-    read -r _ agent 2>/dev/null <"$owner"
+    job=- waited=0 missed=0
+    read -r _ agent job waited missed 2>/dev/null <"$owner"
     [ "${agent:-}" = "$PPID" ]
 }
-own() { echo "$$ $PPID" >"$owner"; }
+own() { echo "$$ $PPID $job $waited $missed" >"$owner"; }
 
 exec {lock}>"$owner.lock"
 
@@ -139,16 +154,26 @@ exec {lock}>"$owner.lock"
 # that wait.
 if [ "${SSH_ASKPASS_PROMPT:-}" != none ]; then
     flock "$lock"
-    in_burst && own && withdraw_later retry
+    in_burst && missed=1 && own && withdraw_later retry
     exit 1
 fi
 
 end() {
     trap '' TERM INT HUP
     [ -z "${waiter:-}" ] || kill "$waiter" 2>/dev/null
+    # One that ends at once was for a key that is not plugged in, and says
+    # nothing of the one that is.
+    if [ $((SECONDS - began)) -ge 1 ]; then
+        flock "$lock"
+        read -r latest _ 2>/dev/null <"$owner"
+        waited=$((SECONDS - began)) missed=0
+        [ "${latest:-}" != $$ ] || own
+        flock -u "$lock"
+    fi
     withdraw_later
     exit 0
 }
+began=$SECONDS
 # Set before the raise: ssh-agent's SIGTERM can come at any point, and bash
 # runs the trap once the command in progress has returned.
 trap end TERM INT HUP
@@ -159,18 +184,33 @@ trap end TERM INT HUP
 flock "$lock"
 in_burst
 first=$?
+[ $first -eq 0 ] || job=- waited=0 missed=0
 # Owned before the raise, so that an end right after it takes it down.
 own
 if [ $first -ne 0 ]; then
-    pane=''
-    for pid in $(clients | sort -u); do
-        pane=$(pane_of "$pid")
-        [ -z "$pane" ] || break
-    done
-    # Closed for notify: the holder it leaves running would inherit the lock. Were ssh-agent's SIGTERM to end this
+    # Closed for job and notify: the holder it leaves running would inherit the lock. Were ssh-agent's SIGTERM to end this
     # script before the unlock below, the holder would keep the lock until the notification is withdrawn, and that
     # withdraw waits on the lock.
-    notify raise "$key" --while "$PPID" ${pane:+--tmux "$pane"} "Touch a YubiKey for $hosts" "$message" {lock}>&-
+    pids=$(clients | sort -u)
+    for pid in $pids; do
+        job=$(job touch waits "$pid" "$hosts" {lock}>&- 2>/dev/null) && break
+    done
+    job=${job:--}
+    if [ "$job" = - ]; then
+        pane='' command=''
+        for pid in $pids; do
+            pane=$(pane_of "$pid")
+            command=$(tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline")
+            [ -z "$pane" ] || break
+        done
+        # By its session, which its id does not say.
+        at=${pane:+$(tmux display-message -p -t "$pane" '#S:#I.#P' 2>/dev/null)}
+        waiting=${at%%:*}
+        waiting=${waiting:-$hosts}
+        notify raise "$key" --while "$PPID" ${pane:+--tmux "${at:-$pane}"} \
+            "$waiting waits for you" "$hosts${command:+: ${command% }}" {lock}>&-
+    fi
+    own
 fi
 flock -u "$lock"
 

@@ -14,7 +14,8 @@ times in a row before it gets to the password: ten times on zephylux, five on
 pc and xmg19, where a missed touch costs two of the key's waits, about a minute: ssh-agent takes the key's
 timeout for a missing PIN and tries once more with an empty one. With no key
 plugged in, every ask fails at once. A sudo on pc and xmg19 raises one
-notification on the laptop for all its asks; on zephylux each ask prints the
+notification on the laptop for all its asks, and so does one in a `job` on
+zephylux (`job --help`, Asks); in a plain shell on zephylux each ask prints the
 cue in the terminal. A machine set up
 before the ten asks keeps one on zephylux until `./setup sudo_touch` runs
 there again; pc and xmg19 take them with their next `nswitch`.
