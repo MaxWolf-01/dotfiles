@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+# tier: fast
+"""Check that bin/pane-archives turns past days' archives into day files without losing one, and brings a minute back.
+
+What a day file holds is read with zstd and tar themselves, never through the tool.
+"""
+
+import contextlib
+import gzip
+import io
+import os
+import random
+import resource
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+from datetime import datetime, timedelta
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from check import BIN, bin_module, check, finish, needs  # noqa: E402
+
+needs("zstd", "tar")
+tool = bin_module("pane-archives")
+TODAY = f"{datetime.now():%Y%m%d}"
+
+
+def panes(texts: dict[str, str]) -> bytes:
+    """An archive as tmux-save.sh writes one."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:gz") as tar:
+        for name, text in texts.items():
+            member = tarfile.TarInfo(f"./pane_contents/pane-{name}")
+            member.size = len(text.encode())
+            tar.addfile(member, io.BytesIO(text.encode()))
+    return out.getvalue()
+
+
+def save(d: Path, stamp: str, data: bytes) -> Path:
+    path = d / f"pane_contents_{stamp}.tar.gz"
+    path.write_bytes(data)
+    at = datetime.strptime(stamp, "%Y%m%dT%H%M%S").timestamp()
+    os.utime(path, (at, at))
+    return path
+
+
+def state(d: Path, stamp: str, text: str = "pane\n") -> None:
+    path = d / f"tmux_resurrect_{stamp}.txt"
+    path.write_text(text)
+    at = datetime.strptime(stamp, "%Y%m%dT%H%M%S").timestamp()
+    os.utime(path, (at, at))
+
+
+def run(d: Path, *args: str, **popen) -> subprocess.CompletedProcess:
+    return subprocess.run([BIN / "pane-archives", "--dir", d, *args], capture_output=True, text=True, **popen)
+
+
+def day_file_holds(file: Path) -> dict[str, bytes]:
+    if not file.exists():
+        return {}
+    tar = subprocess.run(["zstd", "-dcq", file], capture_output=True, check=True).stdout
+    names = subprocess.run(["tar", "t"], input=tar, capture_output=True, check=True).stdout.decode().split()
+    return {n: subprocess.run(["tar", "xO", n], input=tar, capture_output=True, check=True).stdout for n in names}
+
+
+def files(d: Path) -> list[str]:
+    return sorted(p.name for p in d.glob("pane_contents*"))
+
+
+WHOLE = {f"20261219T{t}": panes({"work:1.1": f"at {t}\n", "it's here:2.1": "other\n"}) for t in ("090000", "090100", "235959")}
+DAMAGED = {"20261219T090200": b"", "20261219T090300": WHOLE["20261219T090100"][:60]}
+OTHER_DAY = {"20261220T100000": panes({"work:1.1": "a day on\n"})}
+PAST = WHOLE | DAMAGED | OTHER_DAY
+
+
+@contextlib.contextmanager
+def saved(archives: dict[str, bytes]):
+    with tempfile.TemporaryDirectory() as tmp:
+        for stamp, data in archives.items():
+            save(Path(tmp), stamp, data)
+        yield Path(tmp)
+
+
+def packs() -> None:
+    with saved(PAST | {f"{TODAY}T000000": panes({"work:1.1": "today\n"})}) as d:
+        r = run(d, "pack")
+        check("packing a day with empty and cut-short archives succeeds", (0, ""), (r.returncode, r.stderr))
+        check("each past day is one file, and today's archive stays",
+              sorted(["pane_contents_20261219.tar.zst", "pane_contents_20261220.tar.zst", f"pane_contents_{TODAY}T000000.tar.gz"]), files(d))
+        expected = {f"{s[9:]}.tar": gzip.decompress(a) for s, a in WHOLE.items()} | {f"{s[9:]}.tar.gz": a for s, a in DAMAGED.items()}
+        check("a day's file holds every archive, a damaged one as it was", expected, day_file_holds(d / "pane_contents_20261219.tar.zst"))
+        check("a day's file ages from its last archive", datetime(2026, 12, 19, 23, 59, 59).timestamp(),
+              (d / "pane_contents_20261219.tar.zst").stat().st_mtime)
+
+        r = run(d, "list")
+        check("list says how many archives each day holds, and how many are damaged", [["2026-12-19", "5", "2"], ["2026-12-20", "1", "0"]],
+              [line.split("\t")[:3] for line in r.stdout.splitlines()])
+        check("list DAY says which minutes", "09:00:00\n09:01:00\n09:02:00\tdamaged\n09:03:00\tdamaged\n23:59:59\n", run(d, "list", "2026-12-19").stdout)
+
+        def back(time: str) -> str:
+            with tempfile.TemporaryDirectory() as out:
+                r = run(d, "unpack", time, out)
+                return (Path(out) / "pane_contents/pane-work:1.1").read_text() if r.returncode == 0 else f"exit {r.returncode}"
+
+        check("unpack brings back a minute's panes", "at 090000\n", back("2026-12-19T09:00"))
+        check("a minute with no whole archive has the panes of the last one before it", "at 090100\n", back("2026-12-19T14:03"))
+        check("the last minute's archive counts to its end", "at 235959\n", back("2026-12-19T23:59"))
+        check("a time before the day's first archive is refused", "exit 1", back("2026-12-19T08:59"))
+        check("so is a day with no file", "exit 1", back("2026-12-18T09:00"))
+
+        late = panes({"work:1.1": "late\n"})
+        save(d, "20261219T120000", late)
+        run(d, "pack")
+        check("an archive that turns up later joins its day's file", expected | {"120000.tar": gzip.decompress(late)},
+              day_file_holds(d / "pane_contents_20261219.tar.zst"))
+        again = save(d, "20261219T120000", panes({"work:1.1": "the same second, once more\n"}))
+        os.utime(again, (0, 0))
+        run(d, "pack")
+        check("one of a held time that is not the archive held is not deleted", True, again.exists())
+
+
+def restores_start_as_before() -> None:
+    with saved(PAST) as d:
+        for stamp in ("20261219T090000", "20261219T090100", "20261219T235959"):
+            state(d, stamp)
+        state(d, "20261220T100000", "")  # emptied by a power cut
+        (d / "last").symlink_to("tmux_resurrect_20261219T235959.txt")
+        os.link(d / "pane_contents_20261220T100000.tar.gz", d / "pane_contents.tar.gz")
+        run(d, "pack")
+        check("the archives a restore may start from stay: last's, pane_contents.tar.gz's, the newest other state's",
+              ["pane_contents.tar.gz", "pane_contents_20261219.tar.zst", "pane_contents_20261219T090100.tar.gz",
+               "pane_contents_20261219T235959.tar.gz", "pane_contents_20261220.tar.zst", "pane_contents_20261220T100000.tar.gz"], files(d))
+        state(d, f"{TODAY}T000000")
+        state(d, f"{TODAY}T000001")
+        (d / "last").unlink()
+        (d / "last").symlink_to(f"tmux_resurrect_{TODAY}T000001.txt")
+        (d / "pane_contents.tar.gz").unlink()
+        run(d, "pack")
+        check("they go once a restore starts from later ones", ["pane_contents_20261219.tar.zst", "pane_contents_20261220.tar.zst"], files(d))
+
+
+def survives_a_kill() -> None:
+    """The run is killed at each file it opens, renames or deletes and each program it starts, in turn."""
+
+    def killed_at(d: Path, step: int) -> bool:
+        if not (pid := os.fork()):
+            seen = 0
+
+            def count(event: str, _: tuple) -> None:
+                nonlocal seen
+                if event in ("open", "os.rename", "os.remove", "os.utime", "subprocess.Popen"):
+                    seen += 1
+                    if seen == step:
+                        os.kill(os.getpid(), signal.SIGKILL)
+
+            sys.addaudithook(count)
+            os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+            sys.argv = ["pane-archives", "--dir", str(d), "pack"]
+            os._exit(tool.main())
+        return os.WIFSIGNALED(os.waitpid(pid, 0)[1])
+
+    def lost(d: Path) -> list[str]:
+        held = {f"{f.name[14:22]}T{name}": data for f in d.glob("*.tar.zst") for name, data in day_file_holds(f).items()}
+        return [s for s, a in PAST.items()
+                if not (d / f"pane_contents_{s}.tar.gz").exists() and (held.get(f"{s}.tar.gz") != a if s in DAMAGED else held.get(f"{s}.tar") != gzip.decompress(a))]
+
+    losses, unfinished, step = {}, {}, 0
+    while True:
+        step += 1
+        with saved(PAST) as d:
+            if not killed_at(d, step):
+                break
+            if gone := lost(d):
+                losses[step] = gone
+            r = run(d, "pack")
+            if r.returncode or lost(d) or files(d) != ["pane_contents_20261219.tar.zst", "pane_contents_20261220.tar.zst"]:
+                unfinished[step] = (r.stderr, files(d))
+    check("the run was killed at more steps than it has archives", True, step > len(PAST))
+    check("a run killed at any step loses no archive", {}, losses)
+    check("the next run finishes the days", {}, unfinished)
+
+
+def survives_a_full_disk() -> None:
+    noise = random.Random(1)
+    big = {f"20261219T09000{i}": panes({"work:1.1": noise.randbytes(100_000).hex()}) for i in range(3)}
+    with saved(big | OTHER_DAY) as d:
+        r = run(d, "pack", preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (50_000, 50_000)))
+        check("a day that does not fit on the disk fails the run, which names it", (1, True), (r.returncode, "20261219 is not packed" in r.stderr))
+        check("its archives stay, nothing half-written does, and the next day is packed",
+              [*(f"pane_contents_{s}.tar.gz" for s in big), "pane_contents_20261220.tar.zst"], files(d))
+        (d / "pane_contents_20261220.tar.zst").write_bytes(b"not zstd")
+        save(d, "20261220T110000", WHOLE["20261219T090000"])
+        r = run(d, "pack")
+        check("an archive is not deleted for a day's file that cannot be read", (1, True), (r.returncode, (d / "pane_contents_20261220T110000.tar.gz").exists()))
+
+
+packs()
+restores_start_as_before()
+survives_a_kill()
+survives_a_full_disk()
+finish()

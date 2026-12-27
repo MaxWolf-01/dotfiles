@@ -123,17 +123,19 @@ in
       ExecStart = toString (pkgs.writeShellScript "tmux-resurrect-prune" ''
         resurrect_dir="$HOME/.tmux/resurrect"
 
-        # Retention: 8 days for the kept pane archives (tmux-save keeps one per
-        # archive it writes), 14 for the state files below. The archives are what
-        # the offsite backup pays for, ~130 MB a day against the state files'
-        # ~1 MB, and 8 days still carries each archive to the snapshot that
-        # captures it for as long as one snapshot a week survives retention.
-        # Further back the survivors are a month apart and no window worth
-        # keeping on disk bridges that. Both pipelines keep a 100k count cap
-        # that cannot bind under real usage (8d of every-minute saves is ~11.5k)
-        # and only guards runaway growth. Worst case: tars ~11.5k x ~250 KB =
-        # ~2.9 GB, state files ~100 MB.
-        ${pkgs.findutils}/bin/find "$resurrect_dir" -maxdepth 1 -name 'pane_contents_*.tar.gz' -mtime +8 -delete
+        # Retention: 8 days for the panes' text, 14 for the state files below.
+        # `pane-archives --help` says how a past minute's panes come back.
+        # The archives of a day are what the backups pay for: on 2026-12-19 the
+        # laptop wrote 1,422 of them, 1.4 GB, which take 100 MB as the one file
+        # tmux-resurrect-pack makes of them (`tar | zstd -10 --long=27`, 25 s).
+        # The state files are ~1 MB a day.
+        # 8 days still carries each day to the snapshot that captures it for as
+        # long as one snapshot a week survives retention. Further back the
+        # survivors are a month apart and no window worth keeping on disk bridges
+        # that. Both pipelines keep a 100k count cap that cannot bind under real
+        # usage (8d of every-minute saves is ~11.5k) and only guards runaway
+        # growth.
+        ${pkgs.findutils}/bin/find "$resurrect_dir" -maxdepth 1 '(' -name 'pane_contents_*.tar.gz' -o -name 'pane_contents_*.tar.zst' ')' -mtime +8 -delete
         ${pkgs.coreutils}/bin/ls -t "$resurrect_dir"/pane_contents_*.tar.gz 2>/dev/null | ${pkgs.coreutils}/bin/tail -n +100001 | ${pkgs.findutils}/bin/xargs -r ${pkgs.coreutils}/bin/rm
 
         # Resurrect dedupes identical consecutive state files but never deletes
@@ -155,7 +157,29 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
-  config.home.packages = [ tms tmuxGuard tmuxWindow ];
+  # Persistent: a laptop that sleeps at midnight packs when it wakes.
+  # Tested by tests/pane-archives.test.
+  config.systemd.user.services.tmux-resurrect-pack = {
+    Unit.Description = "Pack each past day's tmux pane archives into one file";
+    Service = {
+      Type = "oneshot";
+      Nice = 19;
+      IOSchedulingClass = "idle";
+      Environment = [ "PATH=${lib.makeBinPath [ pkgs.zstd ]}" ];
+      ExecStart = "${pkgs.python3}/bin/python3 ${../../bin/pane-archives} pack";
+    };
+  };
+  config.systemd.user.timers.tmux-resurrect-pack = {
+    Unit.Description = "Pack past days' tmux pane archives daily";
+    Timer = {
+      OnCalendar = "*-*-* 00:05:00";
+      Persistent = true;
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
+  # zstd: bin/pane-archives runs it, by hand too.
+  config.home.packages = [ tms tmuxGuard tmuxWindow pkgs.zstd ];
 
   # tmux puts every pane in its own tmux-spawn-<uuid>.scope, and systemd-oomd
   # relieves memory pressure by SIGKILLing one whole scope. Panes hold the
