@@ -80,6 +80,7 @@ def ask_mai(env: dict[str, str], language: str, keyterms: list[str]) -> tuple[st
     definition = {
         "enhancedMode": {"enabled": True, "model": "MAI-Transcribe-2.5", "modelOptions": {"timestamps": "word", "transcribeStyle": "verbatim"}},
         "diarization": {"enabled": True},
+        "profanityFilterMode": "None",  # it answers with asterisks for a swear word unless told not to
         **({"locales": [language]} if language != "auto" else {}),
         **({"phraseList": {"phrases": keyterms}} if keyterms else {}),
     }
