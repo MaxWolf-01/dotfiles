@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # tier: fast
 # Every timer-driven oneshot (and every oneshot a timer's service chains into)
-# keeps running through a switch rather than letting sd-switch stop, restart
-# and wait on it; and none is WantedBy an active target except greyline, whose
-# upstream module renders the wallpaper at login (~1 s).
+# keeps running through a switch rather than letting sd-switch or NixOS's
+# switch-to-configuration stop, restart and wait on it; and none is WantedBy an
+# active target except greyline, whose upstream module renders the wallpaper at
+# login (~1 s).
 # Read from the flake's evaluation alone: nothing is built.
 
 set -uo pipefail
@@ -56,6 +57,37 @@ hm_expr='u:
     chained = map describe chained;
   }'
 
+# For a NixOS configuration: every enabled system timer's target service (and
+# any oneshot it chains into via wants or OnSuccess) in systemd.services, with
+# its Type and restartIfChanged. Upstream package-only units such as
+# util-linux's fstrim.service live outside systemd.services.
+sys_expr='c:
+  let
+    timers = c.systemd.timers or { };
+    services = c.systemd.services or { };
+    toList = v: if builtins.isList v then v else if v == null then [ ] else [ v ];
+    svcName = unit:
+      let m = builtins.match "(.*)\\.service$" unit;
+      in if m == null then null else builtins.elemAt m 0;
+    enabledTimers = builtins.filter (tname: (timers.${tname}.enable or true)) (builtins.attrNames timers);
+    direct = builtins.filter (n: n != null && services ? ${n})
+      (map (tname: svcName (timers.${tname}.timerConfig.Unit or "${tname}.service")) enabledTimers);
+    chained = builtins.concatLists (map (sname:
+      let
+        s = services.${sname};
+        refs = toList (s.wants or [ ]) ++ toList (s.unitConfig.OnSuccess or [ ]);
+      in builtins.filter (n: n != null && services ? ${n} && (services.${n}.serviceConfig.Type or "simple") == "oneshot")
+        (map svcName refs)
+    ) direct);
+    describe = sname:
+      let s = services.${sname};
+      in {
+        name = sname;
+        type = s.serviceConfig.Type or "simple";
+        restartIfChanged = s.restartIfChanged or true;
+      };
+  in map describe direct ++ map describe chained'
+
 if ! home=$(nix eval --json "$repo#homeConfigurations" \
         --apply "cs: builtins.mapAttrs (_: c: ($hm_expr) c.config.systemd.user) cs" 2>"$errors"); then
     fail "homeConfigurations evaluate" "$(tail -20 "$errors")"
@@ -68,10 +100,15 @@ if ! nixos_hosts=$(nix eval --json "$repo#nixosConfigurations" --apply 'builtins
 fi
 
 nixos_hm='{}'
+nixos_sys='{}'
 while read -r host; do
     if out=$(nix eval --json "$repo#nixosConfigurations.$host" \
-            --apply "c: builtins.mapAttrs (_: hc: ($hm_expr) hc.systemd.user) (c.config.home-manager.users or { })" 2>"$errors"); then
-        nixos_hm=$(jq -c --arg h "$host" --argjson v "$out" '.[$h] = $v' <<<"$nixos_hm")
+            --apply "c: {
+              hm = builtins.mapAttrs (_: hc: ($hm_expr) hc.systemd.user) (c.config.home-manager.users or { });
+              sys = ($sys_expr) c.config;
+            }" 2>"$errors"); then
+        nixos_hm=$(jq -c --arg h "$host" --argjson v "$out" '.[$h] = $v.hm' <<<"$nixos_hm")
+        nixos_sys=$(jq -c --arg h "$host" --argjson v "$out" '.[$h] = $v.sys' <<<"$nixos_sys")
     elif grep -q "Failed to fetch git repository 'ssh://" "$errors"; then
         skipped "$host" "private flake input is unavailable on this host"
     else
@@ -115,5 +152,16 @@ while read -r cfg facts; do
     check "$cfg: no timer-driven or chained oneshot (except greyline) is WantedBy a target" \
         "" "$bad_wanted"
 done < <(printf '%s\n' "$hm_configs" | grep .)
+
+# NixOS system timers: logrotate is nixpkgs's own millisecond local rotation;
+# every other timer-driven oneshot in systemd.services sets restartIfChanged=false.
+while read -r host svcs; do
+    bad_sys=$(jq -r '
+        unique_by(.name)[]
+        | select(.type == "oneshot" and .restartIfChanged != false and .name != "logrotate")
+        | "\(.name): restartIfChanged=\(.restartIfChanged)"' <<<"$svcs")
+    check "$host: every system timer-driven oneshot (except logrotate) sets restartIfChanged=false" \
+        "" "$bad_sys"
+done < <(jq -r 'to_entries[] | "\(.key) \(.value | tojson)"' <<<"$nixos_sys")
 
 finish
