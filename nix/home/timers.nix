@@ -43,6 +43,13 @@ let
     bash coreutils uv jq
   ]);
 
+  # mx/bin/idle-caches resolves its sibling script (bash, coreutils) and runs it
+  # through uv; each renewal runs in its session's own environment, whose PATH
+  # already holds the claude wrapper, claude and what model-runs needs.
+  idleCachesPath = lib.makeBinPath (with pkgs; [
+    bash coreutils uv
+  ]);
+
   # In a unit that runs claude: its profile's own login, whichever account `clawd use`
   # switched the personal profile's sessions to (nix/home/claude-token.sh).
   ownLogin = "CLAUDE_ACCOUNT_SWITCH=ignore";
@@ -1279,6 +1286,40 @@ in
   systemd.user.timers.hv-fetch = {
     Unit.Description = "Jarvis's messages to the hypervisor (every 5 min)";
     Timer.OnCalendar = "*:0/5";
+    Install.WantedBy = [ "timers.target" ];
+  };
+
+  # --- Idle session prompt caches ---
+  # Keeps the 1-hour prompt cache of idle Claude Code sessions alive for about
+  # four hours (`idle-caches --help`). Each renewal runs in its session's own
+  # environment with CLAUDE_ACCOUNT_SWITCH=keep so it keeps the login that
+  # session started on, whatever `clawd use` switched new sessions to
+  # (nix/home/claude-token.sh). No run-log: `idle-caches show` says when no
+  # pass has run for 15 minutes.
+
+  systemd.user.services.idle-caches = {
+    Unit = {
+      Description = "Keep the prompt cache of idle sessions alive";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      # Each renewal has a 180 s timeout of its own, and they run one after
+      # another; a oneshot has no start timeout by default, so a wedged pass
+      # would otherwise leave every later firing a silent no-op.
+      TimeoutStartSec = "30min";
+      Environment = [ "PATH=${idleCachesPath}" ];
+      ExecStart = "${agents}/mx/bin/idle-caches renew --env CLAUDE_ACCOUNT_SWITCH=keep";
+    };
+  };
+
+  systemd.user.timers.idle-caches = {
+    Unit.Description = "Renew idle session prompt caches (every 5 min)";
+    Timer = {
+      OnCalendar = "*:0/5";
+      AccuracySec = "10s";
+    };
     Install.WantedBy = [ "timers.target" ];
   };
 
