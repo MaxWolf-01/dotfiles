@@ -1,4 +1,4 @@
-# Who gets into Jarvis's server over ssh, on whatever machine it is.
+# Who gets into Jarvis's server over ssh, on whatever machine it is, and what checks there that a wish is max's.
 # Root takes a touch of one of max's YubiKeys (nix/home/sudo-touch.nix is the
 # laptop's side); sshd counts a signature only where the key was touched.
 { pkgs, ... }:
@@ -12,7 +12,7 @@
   services.openssh.settings.PerSourcePenalties = false;
 
   # Else Ghostty copies it over in a login of its own, which waits for a touch and hides that it does.
-  environment.systemPackages = [ pkgs.ghostty.terminfo ];
+  environment.systemPackages = [ pkgs.ghostty.terminfo (pkgs.callPackage ../../touch-receipt.nix { }) ];
 
   # Shown before the login is decided, so it is what a refused one reads.
   services.openssh.extraConfig = ''
