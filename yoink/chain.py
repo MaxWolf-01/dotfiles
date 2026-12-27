@@ -275,7 +275,7 @@ def fetch_home(
         try:
             meta = json.loads(head.decode("utf-8", "replace"))
         except ValueError:
-            return Refusal("home", f"invalid header from {host}")
+            meta = None
         if not isinstance(meta, dict):
             return Refusal("home", f"invalid header from {host}")
         mark_reached()
@@ -598,10 +598,7 @@ def record_fetch(
     }
     if bytes_len is not None:
         entry["bytes"] = bytes_len
-    append_log(log_path(state_dir), entry)
-
-
-def append_log(path: Path, entry: dict[str, object]) -> None:
+    path = log_path(state_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(entry, ensure_ascii=False) + "\n"
     with path.open("a", encoding="utf-8") as f:
@@ -645,7 +642,6 @@ def defuddle_markdown(
     *,
     content_type: str = "text/html",
     frontmatter: bool = True,
-    cmd: Sequence[str] | None = None,
     timeout: float = 60.0,
 ) -> str:
     """Extract clean markdown from a fetched page using Defuddle run locally."""
@@ -655,7 +651,7 @@ def defuddle_markdown(
     if mime in ("text/markdown", "text/plain"):
         return decode_body(body, content_type)
     prepared = inject_base_href(decode_body(body, content_type), url).encode("utf-8")
-    command = list(cmd) if cmd is not None else defuddle_command(frontmatter=frontmatter)
+    command = defuddle_command(frontmatter=frontmatter)
     try:
         r = subprocess.run(command, input=prepared, capture_output=True, timeout=timeout)
     except FileNotFoundError:
