@@ -142,10 +142,50 @@ snapshots() {  # dataset -> this disk's snapshot names, oldest first
 
 source_snaps=$(snapshots "$source_ds")
 dest_snaps=$(snapshots "$dest")
-# The newest snapshot both sides have is where this run's changes start.
-base=$(grep -Fxf <(printf '%s\n' "$dest_snaps") <<<"$source_snaps" | tail -1)
+arrived() {  # snapshot -> whether every dataset the source has it on has it on the disk too
+    local ds
+    while read -r ds; do
+        zfs list "$dest${ds#"$source_ds"}@$1" >/dev/null 2>&1 || return 1
+    done < <(zfs list -H -t snapshot -o name -r "$source_ds" | sed -n "s/@$1\$//p")
+}
+# The newest snapshot both sides have whole is where this run's changes start.
+base=""
+for s in $(grep -Fxf <(printf '%s\n' "$dest_snaps") <<<"$source_snaps" | tac); do
+    arrived "$s" && { base="$s"; break; }
+done
 if zfs list "$dest" >/dev/null 2>&1 && [ -z "$base" ]; then
-    fail "$dest exists but shares no snapshot with $source_ds, so there is no starting point for a send"
+    fail "$dest exists but shares no whole snapshot with $source_ds, so there is no starting point for a send; if the disk's first run was cut off, zfs destroy -r $dest and start over"
+fi
+
+# A run cut off partway through its send leaves its snapshot on the datasets that
+# had arrived, and receive takes no changes since $base on top of it. So those go
+# back to $base, and a dataset that run brought for the first time goes, to be
+# sent again; one the source has deleted since stays.
+take_back() {  # snapshot
+    local ds snaps
+    # Read first: a disk that no longer answers has no list, which is not the same as nothing to take back.
+    snaps=$(zfs list -H -t snapshot -o name -r "$dest") || return 1
+    while read -r ds; do
+        if zfs list "$ds@$base" >/dev/null 2>&1; then
+            zfs rollback -r "$ds@$base" || return 1
+        elif zfs list "$ds" >/dev/null 2>&1 && zfs list "$source_ds${ds#"$dest"}" >/dev/null 2>&1; then
+            zfs destroy -r "$ds" || return 1
+        fi
+    done < <(sed -n "s/@$1\$//p" <<<"$snaps")
+}
+
+# Only a snapshot the source still has is known to be such a run's: a run that
+# fails leaves it there until its part on the disk is taken back. One the source
+# lacks may be a whole copy, where the source was restored from an older one, and
+# is then the only copy of what it holds.
+if [ -n "$base" ]; then
+    cut=$(sed "0,/^$base\$/d" <<<"$dest_snaps")  # 0, not 1: $base may be the first line
+    only_here=$(grep -vFxf <(printf '%s\n' "$source_snaps") <<<"$cut" | paste -sd' ')
+    [ -z "$only_here" ] \
+        || fail "$dest holds snapshots newer than $base that $source_ds lacks: $only_here. If $source_ds was restored from an older copy, they are the only copy of what came after it; if not, zfs destroy -r $dest@<each> and run again"
+    for s in $cut; do
+        take_back "$s" || fail "taking $dest back to $base, before the run that was cut off, failed"
+    done
 fi
 
 new="$pool-$(date +%Y-%m-%dT%H%M%S)"
@@ -163,7 +203,8 @@ else
 fi
 statuses=("${PIPESTATUS[@]}")
 if [ "${statuses[0]}" != 0 ] || [ "${statuses[1]}" != 0 ]; then
-    zfs destroy -r "$source_ds@$new"
+    # Where the disk no longer answers, the snapshot stays on the source: the next run takes the disk back by it.
+    if [ -z "$base" ] || take_back "$new"; then zfs destroy -r "$source_ds@$new"; fi
     fail "zfs send | receive failed (send ${statuses[0]}, receive ${statuses[1]})"
 fi
 
