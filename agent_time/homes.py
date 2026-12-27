@@ -125,7 +125,8 @@ def read_runs(homes: list[Home], theirs: Profile) -> list[Run]:
     sessions = {session for h in homes for account, f, session in transcripts(h)
                 if h.account == theirs.name or theirs.has_transcript(account, f)}
     by_id = {d["id"]: d for ds in lines.values() for d in ds}
-    log = importlib.import_module("model_runs")  # beside front_end, which `transcripts` has loaded
+    front_end()  # whose directory holds the module
+    log = importlib.import_module("model_runs")
     costs = {d["id"]: d["cost_usd"] for d in log.own_costs([log.BLANK | d for d in by_id.values()])}
     runs = []
     for d in by_id.values():

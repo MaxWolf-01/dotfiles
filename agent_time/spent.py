@@ -148,6 +148,8 @@ def read_transcript(path: Path, session: str, may_be_his: bool, named: bool, run
     if not his and not named:
         return Reading(None, {}, [])
     replies = adapter.replies(path)
+    if not his and not runs:
+        return Reading(None, {}, replies)
     entries = said_in(path)
     marked = adapter is front_end().default()  # the transcript marks who typed a prompt and when a turn ended
     turns = (marked_turns(entries) if marked else turns_between(entries)) if his else []
