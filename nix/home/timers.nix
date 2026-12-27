@@ -43,13 +43,6 @@ let
     bash coreutils uv jq
   ]);
 
-  # mx/bin/idle-caches resolves its sibling script (bash, coreutils) and runs it
-  # through uv; each renewal runs in its session's own environment, whose PATH
-  # already holds the claude wrapper, claude and what model-runs needs.
-  idleCachesPath = lib.makeBinPath (with pkgs; [
-    bash coreutils uv
-  ]);
-
   # In a unit that runs claude: its profile's own login, whichever account `clawd use`
   # switched the personal profile's sessions to (nix/home/claude-token.sh).
   ownLogin = "CLAUDE_ACCOUNT_SWITCH=ignore";
@@ -1290,12 +1283,12 @@ in
   };
 
   # --- Idle session prompt caches ---
-  # Keeps the 1-hour prompt cache of idle Claude Code sessions alive for about
-  # four hours (`idle-caches --help`). Each renewal runs in its session's own
-  # environment with CLAUDE_ACCOUNT_SWITCH=keep so it keeps the login that
-  # session started on, whatever `clawd use` switched new sessions to
-  # (nix/home/claude-token.sh). No run-log: `idle-caches show` says when no
-  # pass has run for 15 minutes.
+  # Keeps the prompt cache of idle sessions alive (`idle-caches --help`). Each
+  # renewal runs in its session's own environment (which already holds the
+  # claude wrapper, claude and what model-runs needs) with
+  # CLAUDE_ACCOUNT_SWITCH=keep, so it stays on the login its session started on
+  # whatever `clawd use` switched new sessions to (nix/home/claude-token.sh).
+  # No run-log: `idle-caches show` reports when passes stop running.
 
   systemd.user.services.idle-caches = {
     Unit = {
@@ -1305,11 +1298,11 @@ in
     };
     Service = {
       Type = "oneshot";
-      # Each renewal has a 180 s timeout of its own, and they run one after
-      # another; a oneshot has no start timeout by default, so a wedged pass
-      # would otherwise leave every later firing a silent no-op.
+      # Renewals run one after another, and a oneshot has no start timeout by
+      # default, so a wedged pass would otherwise leave every later firing a
+      # silent no-op.
       TimeoutStartSec = "30min";
-      Environment = [ "PATH=${idleCachesPath}" ];
+      Environment = [ "PATH=${uvScriptPath}" ];
       ExecStart = "${agents}/mx/bin/idle-caches renew --env CLAUDE_ACCOUNT_SWITCH=keep";
     };
   };
