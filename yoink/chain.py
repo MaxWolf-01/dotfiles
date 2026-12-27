@@ -19,9 +19,9 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlparse
@@ -92,8 +92,8 @@ JS_REQUIRED_PHRASES = (
     "turn on javascript",
 )
 SKIP_TAGS = frozenset({"script", "style", "noscript", "template", "svg"})
-CHARSET_RE = re.compile(r"charset=([^\s;\"']+)", re.I)
-NEXT_DATA_RE = re.compile(r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>\s*\{.{200,}', re.I | re.S)
+CHARSET_RE = re.compile(r"charset=([^\s;\"']+)", re.IGNORECASE)
+NEXT_DATA_RE = re.compile(r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>\s*\{.{200,}', re.IGNORECASE | re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -524,7 +524,7 @@ def home_slot(
     min_interval: float = DEFAULT_HOME_INTERVAL,
     now: Callable[[], float] = time.time,
     sleep: Callable[[float], None] = time.sleep,
-) -> Iterator[Callable[[], None]]:
+) -> Generator[Callable[[], None]]:
     """Serialize home requests to one site and wait until min_interval has elapsed since the last one.
 
     Yields mark_reached(); callers invoke it once a request actually reached the site, so an
@@ -589,7 +589,7 @@ def record_fetch(
     bytes_len: int | None = None,
 ) -> None:
     entry: dict[str, object] = {
-        "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "url": url,
         "host": site_key(url),
         "fetcher": fetcher,
@@ -618,12 +618,12 @@ def append_log(path: Path, entry: dict[str, object]) -> None:
 
 def inject_base_href(html_text: str, url: str) -> str:
     """Insert `<base href="url">` so local Defuddle resolves relative links when reading from stdin."""
-    if not url or re.search(r"<base\b", html_text, re.I):
+    if not url or re.search(r"<base\b", html_text, re.IGNORECASE):
         return html_text
     tag = f'<base href="{html.escape(url, quote=True)}">'
-    if m := re.search(r"<head\b[^>]*>", html_text, re.I):
+    if m := re.search(r"<head\b[^>]*>", html_text, re.IGNORECASE):
         return html_text[: m.end()] + tag + html_text[m.end() :]
-    if m := re.search(r"<html\b[^>]*>", html_text, re.I):
+    if m := re.search(r"<html\b[^>]*>", html_text, re.IGNORECASE):
         return html_text[: m.end()] + f"<head>{tag}</head>" + html_text[m.end() :]
     return f"<head>{tag}</head>" + html_text
 
