@@ -400,6 +400,7 @@ class SiteContext:
     mode: Literal["save", "read"]
     output_dir: Path
     name: str = ""
+    render: bool = False
     login: bool = False
     profile: str | None = None
     container: str | None = None
@@ -427,20 +428,32 @@ class SiteContext:
         self,
         url: str,
         *,
+        render: bool | None = None,
         login: bool | None = None,
         container: str | None = None,
         min_interval: float | None = None,
         country: str | None = None,
     ) -> chain.Page:
-        """Fetch `url` through yoink's chain (or Firefox cookies when `login` or `container` is given)."""
+        """Fetch `url` through yoink's chain (or Olostep when `render`, or Firefox cookies when `login`/`container`)."""
+        use_render = self.render if render is None else render
         use_login = self.login if login is None else login
         eff_container = container if container is not None else self.container
         if container is not None:
             use_login = True
+        if use_render and use_login:
+            raise Failed("--render and --login cannot be combined")
         interval = self.home_interval if min_interval is None else min_interval
         if use_login:
             page, _ = chain.fetch_login(url, profile=self.profile, container=eff_container, state_dir=self.state_dir)
             return page
+        if use_render:
+            return chain.fetch_chain(
+                url,
+                state_dir=self.state_dir,
+                fetchers=[lambda u: chain.fetch_olostep(u, country=country)],
+                now=self.now,
+                sleep=self.sleep,
+            )
         return chain.fetch_chain(
             url,
             state_dir=self.state_dir,
