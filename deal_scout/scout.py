@@ -16,6 +16,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from deal_scout.parsers import (
+    WILLHABEN_CATEGORIES,
     Listing,
     ParseError,
     amazon_search_url,
@@ -32,6 +33,7 @@ from deal_scout.parsers import (
 SITES = frozenset({"willhaben", "amazon"})
 AMAZON_DEFAULT_MAX_PAGES = 3
 GEIZHALS_CACHE_TTL = 24 * 3600
+DEFAULT_TIME_BUDGET = 90 * 60
 TRIAGE_BATCH_SIZE = 15
 JUDGE_BATCH_SIZE = 10
 DEFAULT_MODEL = "haiku"
@@ -135,6 +137,7 @@ class RunReport:
     new: int = 0
     judged: int = 0
     cost_usd: float = 0.0
+    stopped_at_budget: bool = False
     evaluations: list[Evaluation] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
@@ -183,7 +186,10 @@ def read_config(path: Path) -> list[Search]:
             if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1:
                 raise BadConfig(f"{path}: search {i} max_pages must be a positive integer, got {max_pages!r}")
         site_norm = site.strip().lower()
-        cat_clean = category.strip()
+        cat_clean = category.strip().lower()
+        if site_norm == "willhaben" and cat_clean not in WILLHABEN_CATEGORIES:
+            valid = ", ".join(sorted(WILLHABEN_CATEGORIES))
+            raise BadConfig(f"{path}: search {i} unknown Willhaben category {category!r} (expected one of: {valid})")
         query_clean = query.strip()
         searches.append(Search(
             name=f"{site_norm}:{cat_clean}:{query_clean}",
@@ -274,7 +280,7 @@ class GeizhalsCache:
 # --- fetching via yoink
 
 
-def make_yoink_fetch(bin_dir: Path, *, home_interval: float | None = None) -> Fetch:
+def make_yoink_fetch(bin_dir: Path) -> Fetch:
     """Return a Fetch callable backed by `yoink fetch` (and `--render` for JS pages)."""
     yoink_bin = shutil.which("yoink") or str(bin_dir / "yoink")
 
@@ -282,8 +288,6 @@ def make_yoink_fetch(bin_dir: Path, *, home_interval: float | None = None) -> Fe
         cmd = [yoink_bin, "fetch", url]
         if render:
             cmd.append("--render")
-        elif home_interval is not None:
-            cmd.extend(["--home-interval", str(home_interval)])
         try:
             r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=180)
         except FileNotFoundError:
@@ -299,20 +303,17 @@ def make_yoink_fetch(bin_dir: Path, *, home_interval: float | None = None) -> Fe
     return fetch
 
 
-def fetch_search_listings(search: Search, fetch: Fetch) -> list[Listing]:
-    """Fetch all result pages for one search and return deduplicated listings in page order."""
+def fetch_search_listings(search: Search, fetch: Fetch) -> tuple[list[Listing], list[str]]:
+    """Fetch result pages for one search; return deduplicated listings collected so far and any errors."""
     if search.site == "willhaben":
         return _fetch_willhaben_search(search, fetch)
-    if search.site == "amazon":
-        return _fetch_amazon_search(search, fetch)
-    raise BadConfig(f"unsupported site: {search.site}")
+    return _fetch_amazon_search(search, fetch)
 
 
-def _fetch_willhaben_search(search: Search, fetch: Fetch) -> list[Listing]:
-    url1 = willhaben_search_url(search.query, search.category, page=1)
-    page1 = parse_willhaben_page(fetch(url1, False))
+def _fetch_willhaben_search(search: Search, fetch: Fetch) -> tuple[list[Listing], list[str]]:
     listings: list[Listing] = []
     seen_ids: set[str] = set()
+    errors: list[str] = []
 
     def add(items: list[Listing]) -> None:
         for item in items:
@@ -320,37 +321,63 @@ def _fetch_willhaben_search(search: Search, fetch: Fetch) -> list[Listing]:
                 seen_ids.add(item.id)
                 listings.append(item)
 
+    url1 = willhaben_search_url(search.query, search.category, page=1)
+    try:
+        page1 = parse_willhaben_page(fetch(url1, False))
+    except (FetchError, ParseError) as e:
+        return [], [f"{search.name}: page 1 failed: {e}"]
+
     add(page1.listings)
     page_size = page1.rows_requested if page1.rows_requested > 0 else max(len(page1.listings), 1)
     total_pages = max(1, math.ceil(page1.rows_found / page_size)) if page1.rows_found > 0 else 1
     if search.max_pages is not None:
         total_pages = min(total_pages, search.max_pages)
 
+    if total_pages > 1 and len(page1.listings) < page_size // 2:
+        errors.append(
+            f"{search.name}: short Willhaben page 1 ({len(page1.listings)} of {page_size} expected; "
+            f"home fetcher may have fallen back to Olostep)"
+        )
+
     for page_num in range(2, total_pages + 1):
         url = willhaben_search_url(search.query, search.category, page=page_num)
-        page = parse_willhaben_page(fetch(url, False))
+        try:
+            page = parse_willhaben_page(fetch(url, False))
+        except (FetchError, ParseError) as e:
+            errors.append(f"{search.name}: page {page_num} failed: {e}")
+            break
         if not page.listings:
             break
+        if page_num < total_pages and len(page.listings) < page_size // 2:
+            errors.append(
+                f"{search.name}: short Willhaben page {page_num} ({len(page.listings)} of {page_size} expected; "
+                f"home fetcher may have fallen back to Olostep)"
+            )
         add(page.listings)
-    return listings
+    return listings, errors
 
 
-def _fetch_amazon_search(search: Search, fetch: Fetch) -> list[Listing]:
+def _fetch_amazon_search(search: Search, fetch: Fetch) -> tuple[list[Listing], list[str]]:
     limit = search.max_pages if search.max_pages is not None else AMAZON_DEFAULT_MAX_PAGES
     listings: list[Listing] = []
     seen_ids: set[str] = set()
+    errors: list[str] = []
     next_url: str | None = amazon_search_url(search.query, page=1)
     fetched_pages = 0
 
     while next_url and fetched_pages < limit:
-        page = parse_amazon_page(fetch(next_url, False))
+        try:
+            page = parse_amazon_page(fetch(next_url, False))
+        except (FetchError, ParseError) as e:
+            errors.append(f"{search.name}: page {fetched_pages + 1} failed: {e}")
+            break
         fetched_pages += 1
         for item in page.listings:
             if item.id not in seen_ids:
                 seen_ids.add(item.id)
                 listings.append(item)
         next_url = page.next_url
-    return listings
+    return listings, errors
 
 
 def lookup_geizhals(query: str, fetch: Fetch, cache: GeizhalsCache, now: float) -> MarketData:
@@ -381,7 +408,7 @@ def lookup_geizhals(query: str, fetch: Fetch, cache: GeizhalsCache, now: float) 
             cheapest_new = offer.price
             cheapest_shop = offer.shop
             in_stock = True
-    except FetchError as e:
+    except (FetchError, ParseError) as e:
         errors.append(f"product page: {e}")
 
     year_low = year_median = year_high = None
@@ -391,7 +418,7 @@ def lookup_geizhals(query: str, fetch: Fetch, cache: GeizhalsCache, now: float) 
         year_low, year_median, year_high = hist.low, hist.median, hist.high
         if cheapest_new is None and hist.current is not None:
             cheapest_new = hist.current
-    except FetchError as e:
+    except (FetchError, ParseError) as e:
         errors.append(f"price history: {e}")
 
     result = MarketData(
@@ -573,7 +600,7 @@ def format_deal_email(ev: Evaluation) -> tuple[str, str]:
     """Return (subject, body) for one deal alert email."""
     title = ev.listing.title.strip()
     short_title = title if len(title) <= 65 else title[:62].rstrip() + "..."
-    subject = f"💶 Deal: {short_title} — {format_eur(ev.listing.price)} ({ev.listing.site})"
+    subject = f"💶 Deal: {short_title}, {format_eur(ev.listing.price)} ({ev.listing.site})"
 
     where_parts = [ev.listing.site, ev.search.category]
     if ev.listing.location:
@@ -589,7 +616,9 @@ def format_deal_email(ev: Evaluation) -> tuple[str, str]:
         "Judged against:",
     ]
     m = ev.market
-    if m and m.product_name:
+    if m and m.error:
+        lines.append(f"- Geizhals lookup error: {m.error}")
+    elif m and m.product_name:
         lines.append(f"- Geizhals match: {m.product_name} ({m.product_url})")
         if m.cheapest_new is not None:
             stock = f"at {m.cheapest_shop} (in stock)" if m.in_stock and m.cheapest_shop else (
@@ -644,27 +673,33 @@ def run_scout(
     send: Send | None,
     now: Callable[[], float] = time.time,
     dry_run: bool = False,
+    budget_seconds: float | None = DEFAULT_TIME_BUDGET,
 ) -> RunReport:
     """Run all configured searches, judge unseen listings against Geizhals + notes, and mail deals once."""
     seen_path = state_dir / "seen.jsonl"
     seen = load_seen(seen_path)
     cache = GeizhalsCache(state_dir / "geizhals-cache.json", persist=not dry_run)
     report = RunReport(searches=len(searches))
+    deadline = (now() + budget_seconds) if budget_seconds is not None else None
 
     for search in searches:
-        try:
-            listings = fetch_search_listings(search, fetch)
-        except (FetchError, ParseError) as e:
-            report.errors.append(f"{search.name}: fetch failed: {e}")
-            continue
+        if deadline is not None and now() >= deadline:
+            report.stopped_at_budget = True
+            break
+        listings, fetch_errors = fetch_search_listings(search, fetch)
+        report.errors.extend(fetch_errors)
         report.fetched += len(listings)
         unseen = [item for item in listings if item.id not in seen]
         if not unseen:
             continue
         report.new += len(unseen)
 
-        _evaluate_search(search, unseen, seen, seen_path, cache, report, fetch=fetch, judge=judge,
-                         send=send, now=now, dry_run=dry_run)
+        _evaluate_search(
+            search, unseen, seen, seen_path, cache, report,
+            fetch=fetch, judge=judge, send=send, now=now, dry_run=dry_run, deadline=deadline,
+        )
+        if report.stopped_at_budget:
+            break
     return report
 
 
@@ -681,113 +716,162 @@ def _evaluate_search(
     send: Send | None,
     now: Callable[[], float],
     dry_run: bool,
+    deadline: float | None,
 ) -> None:
+    # Process in triage batches, and within each batch look up, judge, mail, and persist in small chunks
+    # so a long first run makes incremental progress before hitting its time budget.
+    for triage_batch in _batched(unseen, TRIAGE_BATCH_SIZE):
+        if deadline is not None and now() >= deadline:
+            report.stopped_at_budget = True
+            return
+
+        candidates = _triage_batch(search, triage_batch, seen, seen_path, report, judge=judge, now=now, dry_run=dry_run)
+        if not candidates:
+            continue
+
+        for judge_batch in _batched(candidates, JUDGE_BATCH_SIZE):
+            if deadline is not None and now() >= deadline:
+                report.stopped_at_budget = True
+                return
+            _lookup_and_judge_batch(
+                search, judge_batch, seen, seen_path, cache, report,
+                fetch=fetch, judge=judge, send=send, now=now, dry_run=dry_run,
+            )
+
+
+def _triage_batch(
+    search: Search,
+    batch: list[Listing],
+    seen: set[str],
+    seen_path: Path,
+    report: RunReport,
+    *,
+    judge: Judge,
+    now: Callable[[], float],
+    dry_run: bool,
+) -> list[tuple[Listing, str, str, Decimal | None]]:
+    prompt = json.dumps({
+        "site": search.site,
+        "category": search.category,
+        "query": search.query,
+        "note": search.note,
+        "listings": [_listing_payload(item) for item in batch],
+    }, ensure_ascii=False)
+    try:
+        out, cost = judge(TRIAGE_SYSTEM, prompt, TRIAGE_SCHEMA)
+    except JudgeError as e:
+        report.errors.append(f"{search.name}: triage failed: {e}")
+        return []
+    report.cost_usd += cost
+    returned = {str(x["id"]): x for x in out.get("items", []) if isinstance(x, dict) and "id" in x}
+
     candidates: list[tuple[Listing, str, str, Decimal | None]] = []
-
-    # Stage A: triage broken/irrelevant listings and extract Geizhals queries
-    for batch in _batched(unseen, TRIAGE_BATCH_SIZE):
-        prompt = json.dumps({
-            "site": search.site,
-            "category": search.category,
-            "query": search.query,
-            "note": search.note,
-            "listings": [_listing_payload(item) for item in batch],
-        }, ensure_ascii=False)
-        try:
-            out, cost = judge(TRIAGE_SYSTEM, prompt, TRIAGE_SCHEMA)
-        except JudgeError as e:
-            report.errors.append(f"{search.name}: triage failed: {e}")
+    for item in batch:
+        triage = returned.get(item.id)
+        if triage is None:
+            report.errors.append(f"{search.name}: triage omitted {item.id}")
             continue
-        report.cost_usd += cost
-        returned = {str(x["id"]): x for x in out.get("items", []) if isinstance(x, dict) and "id" in x}
-        for item in batch:
-            triage = returned.get(item.id)
-            if triage is None:
-                report.errors.append(f"{search.name}: triage omitted {item.id}")
-                continue
-            if triage.get("skip"):
-                ev = Evaluation(
-                    search=search,
-                    listing=item,
-                    deal=False,
-                    reason=str(triage.get("skip_reason") or "Skipped in triage.").strip(),
-                )
-                report.evaluations.append(ev)
-                if not dry_run:
-                    append_seen(seen_path, ev, _iso_now(now()))
-                    seen.add(item.id)
-            else:
-                candidates.append((
-                    item,
-                    str(triage.get("part_name") or item.title).strip(),
-                    str(triage.get("geizhals_query") or item.title).strip(),
-                    _opt_decimal(triage.get("msrp_eur")),
-                ))
-
-    if not candidates:
-        return
-
-    # Stage B: fetch Geizhals market prices (cached 24h) and judge in batches
-    enriched: list[tuple[Listing, str, Decimal | None, MarketData]] = []
-    for item, part_name, gh_query, msrp in candidates:
-        try:
-            market = lookup_geizhals(gh_query, fetch, cache, now())
-        except (FetchError, ParseError) as e:
-            market = MarketData(query=gh_query, error=str(e))
-        enriched.append((item, part_name, msrp, market))
-
-    for batch in _batched(enriched, JUDGE_BATCH_SIZE):
-        prompt = json.dumps({
-            "site": search.site,
-            "category": search.category,
-            "query": search.query,
-            "note": search.note,
-            "listings": [
-                {
-                    **_listing_payload(item),
-                    "part_name": part_name,
-                    "msrp_eur": _opt_float(msrp),
-                    "geizhals": _market_payload(market),
-                }
-                for item, part_name, msrp, market in batch
-            ],
-        }, ensure_ascii=False)
-        try:
-            out, cost = judge(JUDGE_SYSTEM, prompt, JUDGE_SCHEMA)
-        except JudgeError as e:
-            report.errors.append(f"{search.name}: judge failed: {e}")
-            continue
-        report.cost_usd += cost
-        returned = {str(x["id"]): x for x in out.get("verdicts", []) if isinstance(x, dict) and "id" in x}
-
-        for item, part_name, msrp, market in batch:
-            verdict = returned.get(item.id)
-            if verdict is None:
-                report.errors.append(f"{search.name}: judge omitted {item.id}")
-                continue
-            final_msrp = _opt_decimal(verdict.get("msrp_eur"))
+        if triage.get("skip"):
             ev = Evaluation(
                 search=search,
                 listing=item,
-                deal=bool(verdict.get("deal")),
-                reason=str(verdict.get("reason") or "").strip(),
-                part_name=part_name,
-                msrp=final_msrp if final_msrp is not None else msrp,
-                market=market,
+                deal=False,
+                reason=str(triage.get("skip_reason") or "Skipped in triage.").strip(),
             )
-            report.judged += 1
             report.evaluations.append(ev)
+            if not dry_run:
+                append_seen(seen_path, ev, _iso_now(now()))
+                seen.add(item.id)
+        else:
+            candidates.append((
+                item,
+                str(triage.get("part_name") or item.title).strip(),
+                str(triage.get("geizhals_query") or item.title).strip(),
+                _opt_decimal(triage.get("msrp_eur")),
+            ))
+    return candidates
 
-            if dry_run:
+
+def _lookup_and_judge_batch(
+    search: Search,
+    batch: list[tuple[Listing, str, str, Decimal | None]],
+    seen: set[str],
+    seen_path: Path,
+    cache: GeizhalsCache,
+    report: RunReport,
+    *,
+    fetch: Fetch,
+    judge: Judge,
+    send: Send | None,
+    now: Callable[[], float],
+    dry_run: bool,
+) -> None:
+    enriched: list[tuple[Listing, str, Decimal | None, MarketData]] = []
+    for item, part_name, gh_query, msrp in batch:
+        try:
+            market = lookup_geizhals(gh_query, fetch, cache, now())
+        except (FetchError, ParseError) as e:
+            report.errors.append(f"{search.name}: Geizhals lookup failed for {item.id}: {e}")
+            continue
+        if market.error:
+            report.errors.append(f"{search.name}: Geizhals lookup failed for {item.id}: {market.error}")
+            continue
+        enriched.append((item, part_name, msrp, market))
+
+    if not enriched:
+        return
+
+    prompt = json.dumps({
+        "site": search.site,
+        "category": search.category,
+        "query": search.query,
+        "note": search.note,
+        "listings": [
+            {
+                **_listing_payload(item),
+                "part_name": part_name,
+                "msrp_eur": _opt_float(msrp),
+                "geizhals": _market_payload(market),
+            }
+            for item, part_name, msrp, market in enriched
+        ],
+    }, ensure_ascii=False)
+    try:
+        out, cost = judge(JUDGE_SYSTEM, prompt, JUDGE_SCHEMA)
+    except JudgeError as e:
+        report.errors.append(f"{search.name}: judge failed: {e}")
+        return
+    report.cost_usd += cost
+    returned = {str(x["id"]): x for x in out.get("verdicts", []) if isinstance(x, dict) and "id" in x}
+
+    for item, part_name, msrp, market in enriched:
+        verdict = returned.get(item.id)
+        if verdict is None:
+            report.errors.append(f"{search.name}: judge omitted {item.id}")
+            continue
+        final_msrp = _opt_decimal(verdict.get("msrp_eur"))
+        ev = Evaluation(
+            search=search,
+            listing=item,
+            deal=bool(verdict.get("deal")),
+            reason=str(verdict.get("reason") or "").strip(),
+            part_name=part_name,
+            msrp=final_msrp if final_msrp is not None else msrp,
+            market=market,
+        )
+        report.judged += 1
+        report.evaluations.append(ev)
+
+        if dry_run:
+            continue
+        if ev.deal and send is not None:
+            subject, body = format_deal_email(ev)
+            ev.delivered = send(subject, body)
+            if not ev.delivered:
+                report.errors.append(f"{item.id}: deal email was not delivered")
                 continue
-            if ev.deal and send is not None:
-                subject, body = format_deal_email(ev)
-                ev.delivered = send(subject, body)
-                if not ev.delivered:
-                    report.errors.append(f"{item.id}: deal email was not delivered")
-                    continue
-            append_seen(seen_path, ev, _iso_now(now()))
-            seen.add(item.id)
+        append_seen(seen_path, ev, _iso_now(now()))
+        seen.add(item.id)
 
 
 def _iso_now(ts: float) -> str:
@@ -805,6 +889,8 @@ def outcome(report: RunReport) -> tuple[str, str | None, dict]:
         "deals": len(report.deals),
         "cost_usd": round(report.cost_usd, 4),
     }
+    if report.stopped_at_budget:
+        stats["stopped_at_budget"] = True
     if mails:
         stats["alert"] = "delivered" if all(mails) else f"{mails.count(False)} not delivered"
     reason = "; ".join(report.errors)[:400] if report.errors else None
@@ -819,6 +905,7 @@ def report_to_dict(report: RunReport) -> dict:
         "new": report.new,
         "judged": report.judged,
         "cost_usd": round(report.cost_usd, 4),
+        "stopped_at_budget": report.stopped_at_budget,
         "deals": [
             {
                 "id": e.listing.id,

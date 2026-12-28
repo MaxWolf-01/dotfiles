@@ -35,7 +35,6 @@ class Listing:
     url: str
     snippet: str = ""
     location: str = ""
-    published: str = ""
     seller_type: str = ""
 
 
@@ -44,7 +43,6 @@ class WillhabenPage:
     listings: list[Listing]
     rows_found: int
     rows_requested: int
-    page: int
 
 
 @dataclass(frozen=True)
@@ -112,6 +110,22 @@ def _clean_html(fragment: str) -> str:
     return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", fragment)).split())
 
 
+_DIV_TAG_RE = re.compile(r"<(/?)div\b[^>]*>", re.IGNORECASE)
+
+
+def _extract_div_block(page_html: str, start: int) -> str:
+    """Return the balanced <div>...</div> element beginning at start."""
+    depth = 0
+    for m in _DIV_TAG_RE.finditer(page_html, start):
+        if m.group(1):
+            depth -= 1
+            if depth <= 0:
+                return page_html[start : m.end()]
+        else:
+            depth += 1
+    return page_html[start:]
+
+
 # --- Willhaben
 
 _NEXT_DATA_RE = re.compile(
@@ -120,14 +134,13 @@ _NEXT_DATA_RE = re.compile(
 )
 
 
-def willhaben_search_url(query: str, category: str = "", page: int = 1) -> str:
-    """Build a Willhaben marketplace search URL for query, optional category, and 1-based page."""
-    params: list[tuple[str, str]] = [("keyword", query)]
+def willhaben_search_url(query: str, category: str, page: int = 1) -> str:
+    """Build a Willhaben marketplace search URL for query, category (gpu/ssd/hdd/ram), and 1-based page."""
     cat = category.strip().lower()
-    if cat in WILLHABEN_CATEGORIES:
-        params.append(("ATTRIBUTE_TREE", WILLHABEN_CATEGORIES[cat]))
-    elif cat.isdigit():
-        params.append(("ATTRIBUTE_TREE", cat))
+    if cat not in WILLHABEN_CATEGORIES:
+        valid = ", ".join(sorted(WILLHABEN_CATEGORIES))
+        raise ValueError(f"unknown Willhaben category {category!r} (expected one of: {valid})")
+    params: list[tuple[str, str]] = [("keyword", query), ("ATTRIBUTE_TREE", WILLHABEN_CATEGORIES[cat])]
     if page > 1:
         params.append(("page", str(page)))
     return f"{WILLHABEN_BASE}?{urlencode(params)}"
@@ -148,7 +161,6 @@ def parse_willhaben_page(page_html: str) -> WillhabenPage:
 
     rows_found = int(sr.get("rowsFound") or 0)
     rows_requested = int(sr.get("rowsRequested") or 30)
-    page_num = int(sr.get("pageRequested") or 1)
     ads = sr.get("advertSummaryList", {}).get("advertSummary") or []
 
     listings: list[Listing] = []
@@ -188,7 +200,6 @@ def parse_willhaben_page(page_html: str) -> WillhabenPage:
             url=url,
             snippet=first("BODY_DYN"),
             location=location,
-            published=first("PUBLISHED_String"),
             seller_type=seller_type,
         ))
 
@@ -196,7 +207,6 @@ def parse_willhaben_page(page_html: str) -> WillhabenPage:
         listings=listings,
         rows_found=rows_found,
         rows_requested=rows_requested,
-        page=page_num,
     )
 
 
@@ -221,25 +231,33 @@ _AMAZON_NEXT_RE = re.compile(
     r'|class="[^"]*s-pagination-next[^"]*"[^>]*?href="([^"]+)")',
     re.IGNORECASE,
 )
+_AMAZON_NO_RESULTS_RE = re.compile(
+    r's-no-results|Keine Ergebnisse für|No results for',
+    re.IGNORECASE,
+)
 
 
-def amazon_search_url(query: str, page: int = 1, base_url: str = AMAZON_BASE) -> str:
-    """Build an Amazon search URL for query and 1-based page."""
-    return f"{base_url.rstrip('/')}/s?{urlencode([('k', query), ('page', str(page))])}"
+def amazon_search_url(query: str, page: int = 1) -> str:
+    """Build an Amazon.de search URL for query and 1-based page."""
+    return f"{AMAZON_BASE}/s?{urlencode([('k', query), ('page', str(page))])}"
 
 
-def parse_amazon_page(page_html: str, base_url: str = AMAZON_BASE) -> AmazonPage:
+def parse_amazon_page(page_html: str) -> AmazonPage:
     """Extract organic (non-sponsored) listings and the next-page URL from an Amazon search page."""
     matches = list(_AMAZON_CARD_RE.finditer(page_html))
+    if not matches:
+        if _AMAZON_NO_RESULTS_RE.search(page_html):
+            return AmazonPage(listings=[], next_url=None)
+        raise ParseError("Amazon page has no search result cards and no empty-results marker")
+
     listings: list[Listing] = []
     seen_asins: set[str] = set()
 
-    for i, m in enumerate(matches):
+    for m in matches:
         asin = m.group(1) or m.group(2)
         if not asin or asin in seen_asins:
             continue
-        end = matches[i + 1].start() if i + 1 < len(matches) else len(page_html)
-        chunk = page_html[m.start() : end]
+        chunk = _extract_div_block(page_html, m.start())
         if _AMAZON_SPONSORED_RE.search(chunk):
             continue
         title_m = _AMAZON_H2_RE.search(chunk)
@@ -254,12 +272,12 @@ def parse_amazon_page(page_html: str, base_url: str = AMAZON_BASE) -> AmazonPage
             site="amazon",
             title=title,
             price=price,
-            url=f"{base_url.rstrip('/')}/dp/{asin}",
+            url=f"{AMAZON_BASE}/dp/{asin}",
         ))
 
     next_m = _AMAZON_NEXT_RE.search(page_html)
     next_href = (next_m.group(1) or next_m.group(2)) if next_m else None
-    next_url = urljoin(base_url, html.unescape(next_href)) if next_href else None
+    next_url = urljoin(AMAZON_BASE, html.unescape(next_href)) if next_href else None
     return AmazonPage(listings=listings, next_url=next_url)
 
 
@@ -269,18 +287,20 @@ _GH_ARTICLE_RE = re.compile(r'<article\b[^>]*class="[^"]*galleryview__item[^"]*"
 _GH_PRODUCT_URL_RE = re.compile(r'href="((?:https?://geizhals\.at)?/[^"#?]*-a(\d+)\.html)"', re.IGNORECASE)
 _GH_NAME_LINK_RE = re.compile(r'class="galleryview__name-link"[^>]*>(.*?)</a>', re.IGNORECASE | re.DOTALL)
 _GH_SERP_PRICE_RE = re.compile(r'class="(?:price|gh_price)"[^>]*>([^<]+)<', re.IGNORECASE)
+_GH_SEARCH_EMPTY_RE = re.compile(r'Keine Produkte gefunden|keine Treffer|0 Produkte|data-what="fs"', re.IGNORECASE)
 
 _GH_OFFER_RE = re.compile(r'<div\s+class="offer offer--(\w+)[^"]*"\s+id="offer-index-\d+"')
 _GH_OFFER_PRICE_RE = re.compile(r'class="gh_price">\s*€\s*([\d.]+,\d\d)\s*<')
 _GH_OFFER_SHOP_RE = re.compile(r'data-merchant-name="([^"]*)"')
+_GH_NO_OFFERS_RE = re.compile(r'Derzeit keine Angebote|pricerange-no-offers|keine Angebote', re.IGNORECASE)
 
 _GH_BAROMETER_ITEM_RE = re.compile(
     r'class="barometer__extrema_item\s+barometer__(min|median|max)"[^>]*>.*?class="barometer__extrema_value"[^>]*>([^<]+)<',
     re.IGNORECASE | re.DOTALL,
 )
 _GH_BAROMETER_CURRENT_RE = re.compile(r'class="barometer__current_label_value"[^>]*>([^<]+)<', re.IGNORECASE)
-_GH_FIRST_LAST_RE = re.compile(
-    r'<dt[^>]*>([^<]+)</dt>\s*<dd[^>]*>([^<]+)</dd>',
+_GH_NO_HISTORY_RE = re.compile(
+    r'pricehistory-nodata|gh-chart__message--empty|Keine Angebote in diesem Zeitraum',
     re.IGNORECASE,
 )
 
@@ -297,10 +317,15 @@ def geizhals_history_url(product_id: str) -> str:
 
 def parse_geizhals_search(page_html: str) -> list[GeizhalsCandidate]:
     """Extract individual product (-a<id>.html) matches from a Geizhals search page, skipping variant groups (-v)."""
+    articles = _GH_ARTICLE_RE.findall(page_html)
+    if not articles:
+        if _GH_SEARCH_EMPTY_RE.search(page_html):
+            return []
+        raise ParseError("Geizhals search page has no result cards and no empty-results marker")
+
     candidates: list[GeizhalsCandidate] = []
     seen: set[str] = set()
-
-    for art in _GH_ARTICLE_RE.findall(page_html):
+    for art in articles:
         url_m = _GH_PRODUCT_URL_RE.search(art)
         if not url_m:
             continue
@@ -326,13 +351,18 @@ def parse_geizhals_search(page_html: str) -> list[GeizhalsCandidate]:
 def parse_geizhals_product(page_html: str) -> GeizhalsOffer | None:
     """Return the cheapest in-stock offer on a Geizhals product page, or None if none are in stock."""
     starts = list(_GH_OFFER_RE.finditer(page_html))
+    if not starts:
+        if _GH_NO_OFFERS_RE.search(page_html):
+            return None
+        raise ParseError("Geizhals product page has no offers and no no-offers marker")
+
     in_stock: list[GeizhalsOffer] = []
     for this, after in zip(starts, starts[1:] + [None]):
-        if this.group(1) != "available":
-            continue
         block = page_html[this.end() : after.start() if after else len(page_html)]
         price_m, shop_m = _GH_OFFER_PRICE_RE.search(block), _GH_OFFER_SHOP_RE.search(block)
         if not price_m or not shop_m:
+            raise ParseError("Geizhals offer block is missing price or shop")
+        if this.group(1) != "available":
             continue
         amount = parse_price(price_m.group(1))
         if amount is not None:
@@ -349,13 +379,10 @@ def parse_geizhals_history(page_html: str) -> PriceHistory:
     current_m = _GH_BAROMETER_CURRENT_RE.search(page_html)
     current = parse_price(html.unescape(current_m.group(1))) if current_m else None
 
-    if values["min"] is None and values["max"] is None:
-        for label, raw in _GH_FIRST_LAST_RE.findall(page_html):
-            low_label = label.strip().lower()
-            if "minimal" in low_label or "minimum" in low_label:
-                values["min"] = parse_price(html.unescape(raw))
-            elif "maximal" in low_label or "maximum" in low_label:
-                values["max"] = parse_price(html.unescape(raw))
+    if values["min"] is None and values["median"] is None and values["max"] is None:
+        if _GH_NO_HISTORY_RE.search(page_html):
+            return PriceHistory(current=current)
+        raise ParseError("Geizhals price history page has no rendered barometer")
 
     return PriceHistory(
         low=values["min"],
