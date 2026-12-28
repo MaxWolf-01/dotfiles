@@ -2,7 +2,7 @@
 #
 # worker-leftovers [--dry-run]    --dry-run removes nothing and says what would go
 #
-#   uv environments   a script's environment no program has opened for 3 days and no process has open
+#   uv environments   as `stale-caches uv` does
 #   docker images     one neither tagged nor pulled for 7 days, unless a container uses it
 #   checkouts         a dispatched run's, once it ended 7 days ago and its base branch on this host
 #                     holds every commit of it; `dispatch-ctl cleanup` removes it, and refuses over
@@ -12,7 +12,7 @@
 #
 # Example: worker-leftovers --dry-run | grep checkout
 #
-# Env: UV_CACHE_DIR, DOCKER_HOST, and DISPATCH_STATE, dispatch's scratch directories (default
+# Env: stale-caches', DOCKER_HOST, and DISPATCH_STATE, dispatch's scratch directories (default
 # ~/.local/state/dispatch).
 
 dry='' failed=0
@@ -25,28 +25,6 @@ esac
 
 problem() { echo "worker-leftovers: $1" >&2; failed=1; }
 removed() { if [ -n "$dry" ]; then echo "would remove $1"; else echo "removed $1"; fi; }
-
-uv_environments() {
-    local cache=${UV_CACHE_DIR:-$HOME/.cache/uv} old open
-    local envs=$cache/environments-v2 trash=$cache/worker-leftovers-trash
-    [ -d "$envs" ] || return 0
-    # Python reads pyvenv.cfg at every start, and relatime records a read at most 24 hours late.
-    old=$(find "$envs" -ignore_readdir_race -mindepth 2 -maxdepth 2 -name pyvenv.cfg -atime +2 -printf '%h\n' | sed 's|.*/||' | sort) ||
-        { problem "$envs could not be read whole, so its environments stay"; return; }
-    # After the find, so a program started meanwhile is seen.
-    open=$(cat /proc/[0-9]*/{cmdline,environ,maps} 2>/dev/null | grep -aoE 'environments-v2/[^/[:space:][:cntrl:]]+' | sed 's|.*/||' | sort -u || true)
-    old=$(comm -23 <(echo "$old") <(echo "$open"))
-    if [ -n "$old" ] && [ -z "$dry" ]; then
-        # Renamed first: deleting takes minutes, in which uv would find an environment half gone.
-        if ! { mkdir -p "$trash" && (cd "$envs" && xargs -d '\n' mv -t "$trash" -- <<<"$old"); }; then
-            problem "not every uv environment could be moved to $trash"
-            return
-        fi
-    fi
-    [ -z "$old" ] || removed "$(wc -l <<<"$old") uv environments"
-    # Without an old one too: a run cut off while deleting left the rest here.
-    [ -n "$dry" ] || rm -rf "$trash" || problem "$trash could not be deleted"
-}
 
 docker_images() {
     local before images tagged id refs
@@ -106,7 +84,7 @@ checkouts() {
     done
 }
 
-uv_environments
+stale-caches ${dry:+--dry-run} uv || failed=1
 docker_images
 checkouts
 exit "$failed"
