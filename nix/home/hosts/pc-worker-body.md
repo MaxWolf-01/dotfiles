@@ -24,7 +24,7 @@ or a script written for another host's PATH has to be given here.
   is here and nothing stops you, but a ticket runs on it only where it says to
   use pc's GPU; otherwise the work goes back. Where it does, every GPU job runs
   through `gpu-run`, which queues it behind every user's and runs them one at a
-  time: `job run train -- gpu-run --eta 2h -- room run --needs 6G -- python train.py`. `gpu-queue`
+  time: `job run train -- gpu-run --eta 2h -- room run --needs 6G --processes 2 -- python train.py`. `gpu-queue`
   shows what runs and what waits, and `gpu-run --help` says the rest.
 - **Work needing another machine on the network.** Only the orchestrator's side
   can reach one.
