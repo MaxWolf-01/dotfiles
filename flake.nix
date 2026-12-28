@@ -52,6 +52,9 @@
         # Its wheel is named cmakelang, which fails nixpkgs' check that both names agree, and
         # cmake-language-server with it. Goes once nixos-unstable has https://github.com/NixOS/nixpkgs/pull/607566.
         cmake-format = prev.cmake-format.overrideAttrs { dontCheckPythonMetadata = true; };
+        # Its tests look for the binary where cargo before 1.100 put it. Goes once nixos-unstable has
+        # https://github.com/NixOS/nixpkgs/pull/607461.
+        fastmod = prev.fastmod.overrideAttrs { doCheck = false; };
       };
       pkgs = import nixpkgs {
         inherit system;
