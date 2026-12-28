@@ -1281,6 +1281,40 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
+  # --- Idle session prompt caches ---
+  # Keeps the prompt cache of idle sessions alive (`idle-caches --help`). Each
+  # renewal runs in its session's own environment (which already holds the
+  # claude wrapper, claude and what model-runs needs) with
+  # CLAUDE_ACCOUNT_SWITCH=keep, so it stays on the login its session started on
+  # whatever `clawd use` switched new sessions to (nix/home/claude-token.sh).
+  # No run-log: `idle-caches show` reports when passes stop running.
+
+  systemd.user.services.idle-caches = {
+    Unit = {
+      Description = "Keep the prompt cache of idle sessions alive";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      # Renewals run one after another, and a oneshot has no start timeout by
+      # default, so a wedged pass would otherwise leave every later firing a
+      # silent no-op.
+      TimeoutStartSec = "30min";
+      Environment = [ "PATH=${uvScriptPath}" ];
+      ExecStart = "${agents}/mx/bin/idle-caches renew --env CLAUDE_ACCOUNT_SWITCH=keep";
+    };
+  };
+
+  systemd.user.timers.idle-caches = {
+    Unit.Description = "Renew idle session prompt caches (every 5 min)";
+    Timer = {
+      OnCalendar = "*:0/5";
+      AccuracySec = "10s";
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
   # --- Overdue watchdog ---
   # The only scheduled alerter; what it watches and why is in bin/overdue-check.
   # The offset makes pc alert first and this host stay quiet, so a healthy setup
