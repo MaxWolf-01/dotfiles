@@ -1,4 +1,4 @@
-"""bin/proc-load and the program in blood/proc-load, each behind the same three calls, for the tests that hold them to
+"""bin/proc-load and the program in blood/proc-load, each behind the same calls, for the tests that hold them to
 the same behaviour. Importing it sets the zone to one that moves its clocks, so windows across the change are reached."""
 
 import contextlib
@@ -8,7 +8,7 @@ import os
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -37,6 +37,9 @@ class InPython:
 
     def reading(self, now: int, uptime: float) -> None:
         self.recorder.reading(now, uptime)
+
+    def prune(self, out: Path, keep_days: int, today: str) -> None:
+        pl.prune(out, keep_days, date.fromisoformat(today))
 
     def top(self, out: Path, now: float, since: str, until: str = "", limit: int = 25, by: str = "process") -> str:
         class At(datetime):
@@ -74,6 +77,9 @@ class InBlood:
 
     def reading(self, now: int, uptime: float) -> None:
         self.ask(op="reading", now=now, uptime=float(uptime))
+
+    def prune(self, out: Path, keep_days: int, today: str) -> None:
+        self.ask(op="prune", dir=str(out), keep_days=keep_days, today=today)
 
     def top(self, out: Path, now: float, since: str, until: str = "", limit: int = 25, by: str = "process") -> str:
         return self.ask(op="top", dir=str(out), now=round(now * 1e6) * 1000, since=since, until=until, limit=limit,
