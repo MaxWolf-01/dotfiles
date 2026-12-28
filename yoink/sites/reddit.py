@@ -3,7 +3,7 @@
 Olostep's rendered shreddit pages mix `<shreddit-post>` and `<shreddit-comment>` web components with
 `<shreddit-ad-post>` promoted posts; generic readability (including Defuddle run on stdin without a
 URL) frequently picks a promoted post as the main content. This site file extracts the actual post
-and its comment tree from shreddit HTML or old.reddit HTML, ignoring promoted posts.
+and its comment tree from shreddit HTML while ignoring promoted posts.
 """
 
 from __future__ import annotations
@@ -13,12 +13,16 @@ import json
 import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 from yoink import chain, site
 
-HOSTS = ("reddit.com",)
-PATTERNS = (r"/comments/[a-z0-9]+",)
+HOSTS = ("reddit.com", "redd.it")
+PATTERNS = (
+    r"reddit\.com/(?:(?:r|user)/[^/?#]+/)?comments/[a-z0-9]+",
+    r"reddit\.com/r/[^/?#]+/s/[a-z0-9]+",
+    r"^https?://(?:www\.)?redd\.it/[a-z0-9]+",
+)
 MODES = ("save", "read")
 
 VOID_TAGS = frozenset({
@@ -26,7 +30,6 @@ VOID_TAGS = frozenset({
     "link", "meta", "param", "source", "track", "wbr",
 })
 AD_TAGS = frozenset({"shreddit-ad-post", "shreddit-comments-page-ad", "shreddit-dynamic-ad-link"})
-SKIP_TAGS = frozenset({"script", "style", "noscript", "template", "svg"})
 SUBREDDIT_RE = re.compile(r"/r/([^/?#]+)", re.IGNORECASE)
 POST_ID_RE = re.compile(r"/comments/([a-z0-9]+)", re.IGNORECASE)
 
@@ -53,8 +56,16 @@ class Thread:
     comments: tuple[Comment, ...] = ()
 
 
+def _normalize_fetch_url(url: str) -> str:
+    """Rewrite old.reddit.com to www.reddit.com so the shreddit markup is fetched."""
+    parsed = urlparse(url)
+    if (parsed.hostname or "").lower() == "old.reddit.com":
+        return urlunparse(parsed._replace(netloc="www.reddit.com"))
+    return url
+
+
 def handle(url: str, ctx: site.SiteContext) -> site.SiteResult | str:
-    page = ctx.fetch(url)
+    page = ctx.fetch(_normalize_fetch_url(url))
     thread = parse_thread(page.body, page.url or url, page.content_type)
     if thread is None:
         return ctx.article(url, html=page.body, content_type=page.content_type)
@@ -67,13 +78,41 @@ def handle(url: str, ctx: site.SiteContext) -> site.SiteResult | str:
 
 
 def parse_thread(body: bytes, url: str, content_type: str = "") -> Thread | None:
-    """Extract a Reddit thread from shreddit HTML or old.reddit HTML; None if unrecognized."""
+    """Extract a Reddit thread from shreddit HTML; None if no non-promoted shreddit-post is found."""
     text = chain.decode_body(body, content_type)
-    if thread := _parse_shreddit(text, url):
-        return thread
-    if thread := _parse_old_reddit(text, url):
-        return thread
-    return None
+    parser = _ShredditParser()
+    parser.feed(text)
+    parser.close()
+    if not parser.found_post:
+        return None
+    canonical = urljoin("https://www.reddit.com", parser.post_permalink) if parser.post_permalink else url
+    body_html = "".join(parser.post_body_parts).strip()
+    if parser.post_image and parser.post_image not in body_html:
+        img_tag = f'<p><img src="{html.escape(parser.post_image, quote=True)}" alt=""></p>'
+        body_html = f"{body_html}\n{img_tag}".strip()
+    link_url = parser.post_link if _is_external_link(parser.post_link, canonical) else ""
+    comments = tuple(
+        Comment(
+            author=c.author,
+            body="".join(c.body_parts).strip(),
+            depth=c.depth,
+            score=c.score,
+            date=c.date,
+        )
+        for c in parser.comments
+        if c.author or "".join(c.body_parts).strip()
+    )
+    return Thread(
+        title=parser.post_title,
+        subreddit=parser.post_subreddit or _subreddit_from_url(canonical),
+        author=parser.post_author,
+        url=canonical,
+        score=parser.post_score,
+        date=parser.post_date,
+        link_url=link_url,
+        body=body_html,
+        comments=comments,
+    )
 
 
 def _iso_date(raw: str | None) -> str:
@@ -123,9 +162,6 @@ def _truthy_attr(attrs: dict[str, str | None], *names: str) -> bool:
     return False
 
 
-# --- shreddit HTML parser
-
-
 @dataclass
 class _CommentBuf:
     author: str
@@ -136,9 +172,8 @@ class _CommentBuf:
 
 
 class _ShredditParser(HTMLParser):
-    def __init__(self, url: str) -> None:
+    def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.url = url
         self._skip_depth = 0
         self._ad_depth = 0
 
@@ -153,12 +188,11 @@ class _ShredditParser(HTMLParser):
         self.post_link = ""
         self.post_permalink = ""
         self.post_image = ""
-        self._post_body_parts: list[str] = []
+        self.post_body_parts: list[str] = []
 
         self._capturing_h1 = False
         self._h1_parts: list[str] = []
 
-        # Active HTML fragment capture: (target_list, tag_depth)
         self._capture_target: list[str] | None = None
         self._capture_depth = 0
 
@@ -183,7 +217,7 @@ class _ShredditParser(HTMLParser):
             if not is_void:
                 self._skip_depth += 1
             return
-        if t in SKIP_TAGS:
+        if t in chain.SKIP_TAGS:
             if not is_void:
                 self._skip_depth = 1
             return
@@ -216,7 +250,7 @@ class _ShredditParser(HTMLParser):
 
         if self._in_post:
             if (amap.get("slot") == "text-body" or (amap.get("id") or "").endswith("-post-rtjson-content")) and not is_void:
-                self._capture_target = self._post_body_parts
+                self._capture_target = self.post_body_parts
                 self._capture_depth = 1
                 return
             if not is_void:
@@ -256,10 +290,9 @@ class _ShredditParser(HTMLParser):
             cur = self._comment_stack[-1]
             if t == "time" and not cur.date:
                 cur.date = _iso_date(amap.get("datetime"))
-            elif amap.get("slot") == "comment" or (amap.get("id") or "").endswith("-comment-rtjson-content"):
-                if not is_void:
-                    self._capture_target = cur.body_parts
-                    self._capture_depth = 1
+            elif (amap.get("slot") == "comment" or (amap.get("id") or "").endswith("-comment-rtjson-content")) and not is_void:
+                self._capture_target = cur.body_parts
+                self._capture_depth = 1
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -301,243 +334,6 @@ class _ShredditParser(HTMLParser):
             self._h1_parts.append(data)
 
 
-def _parse_shreddit(text: str, url: str) -> Thread | None:
-    parser = _ShredditParser(url)
-    parser.feed(text)
-    parser.close()
-    if not parser.found_post:
-        return None
-    canonical = urljoin("https://www.reddit.com", parser.post_permalink) if parser.post_permalink else url
-    body_html = "".join(parser._post_body_parts).strip()
-    if parser.post_image and parser.post_image not in body_html:
-        img_tag = f'<p><img src="{html.escape(parser.post_image, quote=True)}" alt=""></p>'
-        body_html = f"{body_html}\n{img_tag}".strip()
-    link_url = parser.post_link if _is_external_link(parser.post_link, canonical) else ""
-    comments = tuple(
-        Comment(
-            author=c.author,
-            body="".join(c.body_parts).strip(),
-            depth=c.depth,
-            score=c.score,
-            date=c.date,
-        )
-        for c in parser.comments
-        if c.author or "".join(c.body_parts).strip()
-    )
-    return Thread(
-        title=parser.post_title,
-        subreddit=parser.post_subreddit or _subreddit_from_url(canonical),
-        author=parser.post_author,
-        url=canonical,
-        score=parser.post_score,
-        date=parser.post_date,
-        link_url=link_url,
-        body=body_html,
-        comments=comments,
-    )
-
-
-# --- old.reddit HTML parser
-
-
-class _OldRedditParser(HTMLParser):
-    def __init__(self, url: str) -> None:
-        super().__init__(convert_charrefs=True)
-        self.url = url
-        self._skip_depth = 0
-        self._promoted_depth = 0
-
-        self.found_post = False
-        self._post_depth = 0
-        self.post_title = ""
-        self.post_author = ""
-        self.post_subreddit = ""
-        self.post_score = ""
-        self.post_date = ""
-        self.post_link = ""
-        self._post_body_parts: list[str] = []
-
-        self._in_commentarea = False
-        self._commentarea_depth = 0
-        # Stack of (CommentBuf, div_depth_of_thing)
-        self._comment_stack: list[tuple[_CommentBuf, int]] = []
-        self.comments: list[_CommentBuf] = []
-
-        self._capturing_title = False
-        self._title_parts: list[str] = []
-        self._capturing_score = False
-        self._score_parts: list[str] = []
-        self._capture_target: list[str] | None = None
-        self._capture_depth = 0
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        t = tag.lower()
-        amap = {k.lower(): v for k, v in attrs}
-        classes = set((amap.get("class") or "").split())
-        is_void = t in VOID_TAGS
-
-        if self._promoted_depth > 0:
-            if not is_void:
-                self._promoted_depth += 1
-            return
-        if self._skip_depth > 0:
-            if not is_void:
-                self._skip_depth += 1
-            return
-        if t in SKIP_TAGS:
-            if not is_void:
-                self._skip_depth = 1
-            return
-
-        if self._capture_target is not None:
-            if not is_void:
-                self._capture_depth += 1
-            self._capture_target.append(_serialize_start(t, attrs))
-            return
-
-        if "thing" in classes and ("promoted" in classes or "promotedlink" in classes):
-            if not is_void:
-                self._promoted_depth = 1
-            return
-
-        if not self.found_post and "thing" in classes and "link" in classes:
-            self.found_post = True
-            self._post_depth = 1
-            self.post_author = (amap.get("data-author") or "").strip()
-            self.post_subreddit = (amap.get("data-subreddit") or "").strip()
-            score = (amap.get("data-score") or "").strip()
-            self.post_score = f"{score} points" if score else ""
-            self.post_link = (amap.get("data-url") or "").strip()
-            return
-
-        if self._post_depth > 0:
-            if "md" in classes and not self._post_body_parts and not is_void:
-                self._capture_target = self._post_body_parts
-                self._capture_depth = 1
-                return
-            if not is_void:
-                self._post_depth += 1
-            if t == "a" and "title" in classes and not self.post_title:
-                self._capturing_title = True
-                self._title_parts = []
-            elif t == "time" and not self.post_date:
-                self.post_date = _iso_date(amap.get("datetime"))
-            return
-
-        if not self._in_commentarea and "commentarea" in classes:
-            self._in_commentarea = True
-            self._commentarea_depth = 1
-            return
-
-        if self._in_commentarea:
-            if self._comment_stack and "md" in classes and not self._comment_stack[-1][0].body_parts and not is_void:
-                self._capture_target = self._comment_stack[-1][0].body_parts
-                self._capture_depth = 1
-                return
-            if not is_void:
-                self._commentarea_depth += 1
-            if "thing" in classes and "comment" in classes:
-                state = _CommentBuf(
-                    author=(amap.get("data-author") or "").strip(),
-                    depth=len(self._comment_stack),
-                )
-                self.comments.append(state)
-                if not is_void:
-                    self._comment_stack.append((state, 1))
-                return
-            if self._comment_stack:
-                cur, depth = self._comment_stack[-1]
-                if not is_void:
-                    self._comment_stack[-1] = (cur, depth + 1)
-                if "score" in classes and ("unvoted" in classes or not cur.score):
-                    self._capturing_score = True
-                    self._score_parts = []
-                elif t == "time" and not cur.date:
-                    cur.date = _iso_date(amap.get("datetime"))
-
-    def handle_endtag(self, tag: str) -> None:
-        t = tag.lower()
-        if t in VOID_TAGS:
-            return
-        if self._promoted_depth > 0:
-            self._promoted_depth -= 1
-            return
-        if self._skip_depth > 0:
-            self._skip_depth -= 1
-            return
-        if self._capture_target is not None:
-            self._capture_depth -= 1
-            if self._capture_depth <= 0:
-                self._capture_target = None
-                self._capture_depth = 0
-            else:
-                self._capture_target.append(f"</{t}>")
-            return
-        if self._post_depth > 0:
-            if t == "a" and self._capturing_title:
-                self._capturing_title = False
-                self.post_title = " ".join("".join(self._title_parts).split())
-            self._post_depth -= 1
-            return
-        if self._in_commentarea:
-            if self._capturing_score and t == "span":
-                self._capturing_score = False
-                if self._comment_stack:
-                    self._comment_stack[-1][0].score = " ".join("".join(self._score_parts).split())
-            if self._comment_stack:
-                cur, depth = self._comment_stack[-1]
-                depth -= 1
-                if depth <= 0:
-                    self._comment_stack.pop()
-                else:
-                    self._comment_stack[-1] = (cur, depth)
-            self._commentarea_depth -= 1
-            if self._commentarea_depth <= 0:
-                self._in_commentarea = False
-
-    def handle_data(self, data: str) -> None:
-        if self._promoted_depth > 0 or self._skip_depth > 0:
-            return
-        if self._capture_target is not None:
-            self._capture_target.append(html.escape(data, quote=False))
-            return
-        if self._capturing_title:
-            self._title_parts.append(data)
-        elif self._capturing_score:
-            self._score_parts.append(data)
-
-
-def _parse_old_reddit(text: str, url: str) -> Thread | None:
-    parser = _OldRedditParser(url)
-    parser.feed(text)
-    parser.close()
-    if not parser.found_post:
-        return None
-    link_url = parser.post_link if _is_external_link(parser.post_link, url) else ""
-    comments = tuple(
-        Comment(
-            author=c.author,
-            body="".join(c.body_parts).strip(),
-            depth=c.depth,
-            score=c.score,
-            date=c.date,
-        )
-        for c in parser.comments
-        if c.author or "".join(c.body_parts).strip()
-    )
-    return Thread(
-        title=parser.post_title,
-        subreddit=parser.post_subreddit or _subreddit_from_url(url),
-        author=parser.post_author,
-        url=url,
-        score=parser.post_score,
-        date=parser.post_date,
-        link_url=link_url,
-        body="".join(parser._post_body_parts).strip(),
-        comments=comments,
-    )
-
-
 # ---------------------------------------------------------------- HTML fragment -> Markdown
 
 
@@ -545,22 +341,30 @@ class _MarkdownConverter(HTMLParser):
     def __init__(self, base_url: str) -> None:
         super().__init__(convert_charrefs=True)
         self.base_url = base_url
-        self._out: list[str] = []
+        self._buffers: list[list[str]] = [[]]
         self._skip_depth = 0
         self._in_pre = False
         self._in_code = False
-        self._quote_depth = 0
         self._list_stack: list[tuple[str, int]] = []
+        self._li_fresh = False
         self._link_stack: list[tuple[str, int]] = []
+
+    @property
+    def _out(self) -> list[str]:
+        return self._buffers[-1]
 
     def _emit(self, text: str) -> None:
         self._out.append(text)
+        if text.strip():
+            self._li_fresh = False
 
     def _newline(self, count: int = 1) -> None:
         cur = "".join(self._out)
+        if not cur:
+            return
         trailing = len(cur) - len(cur.rstrip("\n"))
         if trailing < count:
-            self._emit("\n" * (count - trailing))
+            self._out.append("\n" * (count - trailing))
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
@@ -569,15 +373,16 @@ class _MarkdownConverter(HTMLParser):
             if t not in VOID_TAGS:
                 self._skip_depth += 1
             return
-        if t in SKIP_TAGS or t == "button":
+        if t in chain.SKIP_TAGS or t == "button":
             if t not in VOID_TAGS:
                 self._skip_depth = 1
             return
 
         if t == "p":
-            self._newline(2)
+            if not self._li_fresh:
+                self._newline(2)
         elif t == "br":
-            self._emit("\n")
+            self._out.append("\n")
         elif t == "hr":
             self._newline(2)
             self._emit("---\n\n")
@@ -600,8 +405,7 @@ class _MarkdownConverter(HTMLParser):
                 self._emit("`")
         elif t == "blockquote":
             self._newline(2)
-            self._quote_depth += 1
-            self._emit("> " * self._quote_depth)
+            self._buffers.append([])
         elif t == "ul":
             self._newline(2 if not self._list_stack else 1)
             self._list_stack.append(("ul", 0))
@@ -615,9 +419,10 @@ class _MarkdownConverter(HTMLParser):
                 kind, n = self._list_stack[-1]
                 n += 1
                 self._list_stack[-1] = (kind, n)
-                self._emit(f"{indent}{n}. ")
+                self._out.append(f"{indent}{n}. ")
             else:
-                self._emit(f"{indent}- ")
+                self._out.append(f"{indent}- ")
+            self._li_fresh = True
         elif t == "a":
             href = (amap.get("href") or "").strip()
             if href:
@@ -638,7 +443,7 @@ class _MarkdownConverter(HTMLParser):
             self._skip_depth -= 1
             return
         if t in ("p", "h1", "h2", "h3", "h4", "h5", "h6"):
-            self._newline(2)
+            self._newline(1 if self._list_stack else 2)
         elif t in ("strong", "b"):
             self._emit("**")
         elif t in ("em", "i"):
@@ -653,14 +458,19 @@ class _MarkdownConverter(HTMLParser):
             if not self._in_pre and self._in_code:
                 self._emit("`")
                 self._in_code = False
-        elif t == "blockquote":
-            self._quote_depth = max(0, self._quote_depth - 1)
-            self._newline(2)
+        elif t == "blockquote" and len(self._buffers) > 1:
+            inner = _clean_markdown("".join(self._buffers.pop()))
+            if inner:
+                quoted = "\n".join(f"> {line}" if line else ">" for line in inner.splitlines())
+                self._emit(quoted)
+                self._newline(2)
         elif t in ("ul", "ol"):
             if self._list_stack:
                 self._list_stack.pop()
+            self._li_fresh = False
             self._newline(2 if not self._list_stack else 1)
         elif t == "li":
+            self._li_fresh = False
             self._newline(1)
         elif t == "a" and self._link_stack:
             href, start_idx = self._link_stack.pop()
@@ -679,18 +489,21 @@ class _MarkdownConverter(HTMLParser):
         text = re.sub(r"[ \t\r\n]+", " ", data)
         if not text:
             return
-        if self._quote_depth and self._out and self._out[-1].endswith("\n"):
-            self._emit("> " * self._quote_depth)
+        if text == " " and (not self._out or self._out[-1].endswith(("\n", " "))):
+            return
         self._emit(text)
+
+
+def _clean_markdown(raw: str) -> str:
+    lines = [line.rstrip() for line in raw.splitlines()]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
 def html_to_markdown(fragment: str, base_url: str = "https://www.reddit.com") -> str:
     conv = _MarkdownConverter(base_url)
     conv.feed(fragment)
     conv.close()
-    lines = [line.rstrip() for line in "".join(conv._out).splitlines()]
-    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(lines))
-    return cleaned.strip()
+    return _clean_markdown("".join(conv._buffers[0]))
 
 
 # ---------------------------------------------------------------- rendering

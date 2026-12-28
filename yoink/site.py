@@ -31,8 +31,8 @@ from yoink import chain, download
 from yoink.download import Failed
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_VIDEO_FORMAT = "High_Quality/bv*+ba/b"
-"""Prefer an explicit High_Quality stream when generic extractors expose unrankable labels, else best merge."""
+DEFAULT_VIDEO_FORMAT = "bv*+ba/b"
+"""yt-dlp's best video+audio merge, falling back to best single format."""
 MAX_DISPATCH_DEPTH = 5
 OG_TITLE_RE = re.compile(
     r"""<meta\b[^>]*?\bproperty=["']og:title["'][^>]*?\bcontent=["']([^"']+)["']"""
@@ -339,9 +339,15 @@ class HttpSession:
             with self._opener.open(req, timeout=timeout) as resp:
                 status = int(resp.status)
                 write_mode = "ab" if existing > 0 and status == 206 else "wb"
+                expected_hdr = resp.headers.get("Content-Length") if resp.headers else None
+                expected = int(expected_hdr) if expected_hdr and expected_hdr.strip().isdigit() else None
+                received = 0
                 with dest.open(write_mode) as out:
                     while chunk := resp.read(65536):
                         out.write(chunk)
+                        received += len(chunk)
+                if expected is not None and received < expected:
+                    raise Failed(f"download truncated for {url}: got {received} of {expected} bytes")
                 return dest
         except urllib.error.HTTPError as e:
             if existing > 0 and e.code == 416:
@@ -394,7 +400,6 @@ class SiteContext:
     mode: Literal["save", "read"]
     output_dir: Path
     name: str = ""
-    again: bool = False
     login: bool = False
     profile: str | None = None
     container: str | None = None
@@ -558,6 +563,8 @@ class SiteContext:
     ) -> str:
         """Built-in gallery tool: gallery-dl with discovered external extractors and Firefox container cookies."""
         out_dir = (output_dir or self.output_dir).expanduser()
+        if self.name and output_dir is None:
+            out_dir = out_dir / self.name
         out_dir.mkdir(parents=True, exist_ok=True)
         cmd = ["uvx", "gallery-dl@latest"]
         for ext_dir in self.extractor_dirs:
