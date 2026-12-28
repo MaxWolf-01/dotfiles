@@ -51,6 +51,7 @@ in
   containerHub.tools = [ hostSlots ]; # the slots the hub tab shows for a move here
   # The heavy runs here (`room --help`), all of them max's. Nothing limits what did not ask: these are his own shells.
   home.sessionVariables.ROOM_DIR = "/run/user/1000/room";
+  systemd.user.sessionVariables.ROOM_DIR = config.home.sessionVariables.ROOM_DIR; # for the hub and what a timer runs
   systemd.user.tmpfiles.rules = [
     "d %t/host-slots 0700 - - -"
     "f %t/host-slots/lock 0600 - - -"
