@@ -1,0 +1,130 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["tyro"]
+# ///
+"""Sort what the agents' hours of the last 7 days were for: to understand, make, check or pass on.
+
+Sonnet 5.6 reads the steps of about 30 runs, drawn at random from the workers' finished runs and the sessions idle for an
+hour, on every machine this host holds sessions of, max's employer's left out as `agent-hours` leaves them out. Of a long
+one it reads a random stretch. Hours that stood still count for nothing. It ends under $2.
+
+One runs at a time: a second exits 1 at once. The result replaces the last one. A sorting that fails leaves the last
+one as it is and says beside it when and why it failed.
+
+What it keeps, in ~/.local/state/sort-purposes/state.json, for the container hub to show:
+
+    {"result": {"at": epoch, "runs": {"worker", "session"}: how many of each were sorted,
+                "steps", "cost": dollars, "hours": {"worker"|"session": {PURPOSE KEY: hours}},
+                "purposes": [{"key", "name", "says"}, ...]} or null before the first,
+     "failed": {"at": epoch, "why"} or null where the last one went well,
+     "running": {"pid", "started": the process's start time in /proc/<pid>/stat, "at": epoch} or null}
+
+Examples:
+
+    sort-purposes
+    sort-purposes --record
+    jq '.result.hours.worker' ~/.local/state/sort-purposes/state.json
+"""
+
+import fcntl
+import json
+import os
+import random
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import tyro
+
+sys.dont_write_bytecode = True  # the package beside bin/ is read from the checkout, which keeps no __pycache__
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from agent_time import purposes, spent
+from agent_time.homes import EMPLOYER, NoAdapters, Profile, every, read_runs
+
+STATE = Path.home() / ".local/state/sort-purposes"
+WEEK, IDLE = 7 * 86400, 3600
+
+
+@dataclass
+class Args:
+    record: bool = False
+    """Log the outcome in the job run log (`run-log`)."""
+
+
+def main(args: Args) -> None:
+    STATE.mkdir(parents=True, exist_ok=True)
+    lock = (STATE / "lock").open("w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("sort-purposes: a sorting is under way")
+    kept, now, own = last(), time.time(), os.getpid()
+
+    def end(why: str | None) -> None:
+        keep(kept | {"running": None, "failed": why and {"at": time.time(), "why": why}})
+        if args.record:
+            record(kept["result"], why)
+
+    def stopped(*_) -> None:
+        if os.getpid() == own:  # the processes that read the transcripts inherit this handler
+            end("it was stopped")
+        os._exit(1)  # the calls under way end by their own timeout, and an exit would wait for them
+
+    for by in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(by, stopped)
+    keep(kept | {"running": {"pid": os.getpid(), "started": started(), "at": now}})
+    try:
+        kept["result"] = result(now)
+    except (purposes.Failed, NoAdapters) as e:
+        end(str(e))
+        sys.exit(f"sort-purposes: {e}")
+    except Exception as e:
+        end(f"{type(e).__name__}: {e}")
+        raise
+    end(None)
+    print(summary(kept["result"]))
+
+
+def result(now: float) -> dict:
+    theirs, homes, rng = Profile(EMPLOYER), every(), random.Random()
+    found = spent.read(homes, read_runs(homes, theirs), theirs, now - WEEK)
+    done = purposes.sort(purposes.sample(found, now - WEEK, now - IDLE, rng), rng, purposes.ask_model)
+    return {"at": now, **done._asdict(), "purposes": [p._asdict() for p in (*purposes.PURPOSES, purposes.UNCLEAR)]}
+
+
+def last() -> dict:
+    try:
+        return {"result": None} | json.loads((STATE / "state.json").read_text())
+    except (FileNotFoundError, ValueError):
+        return {"result": None}
+
+
+def keep(state: dict) -> None:
+    new = STATE / "state.json.new"
+    new.write_text(json.dumps(state))
+    new.replace(STATE / "state.json")
+
+
+def started() -> str:
+    return Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
+
+
+def record(result: dict | None, why: str | None) -> None:
+    said = ["fail", "--reason", why] if why else ["ok", "--stats", json.dumps({k: result[k] for k in ("runs", "steps", "cost")})]
+    subprocess.run([Path(__file__).resolve().with_name("run-log"), "sort-purposes", *said], check=False)
+
+
+def summary(found: dict) -> str:
+    lines = [f"{sum(found['runs'].values())} runs, {found['steps']} steps, ${found['cost']:.2f}"]
+    for role, of in found["hours"].items():
+        whole = sum(of.values()) or 1
+        lines.append(f"{role:8}" + "  ".join(f"{p['key']} {of.get(p['key'], 0) / whole:.0%}" for p in found["purposes"]))
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    main(tyro.cli(Args, description=__doc__))

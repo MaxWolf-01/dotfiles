@@ -450,9 +450,6 @@ def to_html(conv: dict, an: dict, st: dict, figs: list[dict], md: str, audio: st
         "built": dt.datetime.now().isoformat(timespec="seconds"),
     }
     blob = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
-    return (
-        PAGE.read_text()
-        .replace("__TITLE__", html.escape(title_of(conv, an)))
-        .replace("__DESCRIPTION__", html.escape(preview(conv, an)))
-        .replace("__DATA__", blob)
-    )
+    parts = {"TITLE": html.escape(title_of(conv, an)), "DESCRIPTION": html.escape(preview(conv, an)), "DATA": blob}
+    # In one pass, so a title that says __DATA__ is not filled in turn, with the data's raw text in an attribute.
+    return re.sub(r"__(TITLE|DESCRIPTION|DATA)__", lambda m: parts[m[1]], PAGE.read_text())

@@ -6,11 +6,12 @@
 # ~/.dotfiles); a worker user gets only what a worker needs.
 #
 # Done by hand once per user, over `ssh <user>@<host>`: install claude (`curl
-# -fsSL https://claude.ai/install.sh | bash`) and the plugin (`claude plugin
-# marketplace add MaxWolf-01/agents`, `claude plugin install mx@MaxWolf-01`).
-# Dispatch updates the plugin at the start of every run. Claude signs in with
-# no browser: `clawd push` on zephylux gives the user its account's
-# token.
+# -fsSL https://claude.ai/install.sh | bash`) and the mx plugin (clone
+# https://github.com/MaxWolf-01/agents.git into a scratch directory, run its
+# `mx/adapters/install plugin`, which puts it in claude and agy, and delete the clone). Dispatch updates it at the start of every
+# run. Claude signs in with no browser: `clawd push` on zephylux gives the user
+# its account's token. agy signs in by hand too: `agy login --no-browser` prints a URL and
+# takes the code it shows.
 { name, identity }:
 { config, osConfig, pkgs, lib, ... }:
 
@@ -20,8 +21,10 @@ let
   # so the record names the commands a worker types and cannot list a tool that
   # is not installed. A package without mainProgram fails evaluation.
   toolchain = with pkgs; [
+    antigravity-cli # agy, which works a ticket a Gemini model is spawned on
     ast-grep
     bubblewrap # what a test run is contained in
+    bun
     chromium
     curl
     fd
@@ -39,6 +42,16 @@ let
     xvfb-run
   ];
 
+  leftovers = pkgs.writeShellApplication {
+    name = "worker-leftovers";
+    # dispatch-ctl's needs too, which it runs. uv is not among them: only its cache is touched.
+    runtimeInputs = with pkgs; [
+      bash coreutils findutils gawk git gnugrep gnused procps systemd tmux util-linux
+      osConfig.virtualisation.docker.rootless.package
+    ];
+    text = builtins.readFile ./worker-leftovers.sh;
+  };
+
   # max's own value, from his Claude Code settings in the agents repo.
   cleanupPeriodDays = 99999;
 in
@@ -49,7 +62,7 @@ in
 
   targets.genericLinux.enable = false;
 
-  home.packages = toolchain;
+  home.packages = toolchain ++ [ leftovers (pkgs.callPackage ../touch-receipt.nix { }) ];
 
   # The claude installer puts its binary here and cannot add it to PATH itself:
   # home-manager owns .zshrc as a read-only store symlink.
@@ -69,7 +82,7 @@ in
   # memory ceiling in nix/nixos/agent-user.nix.
   programs.zsh.envExtra = ''
     if (( $(</proc/self/oom_score_adj) < 500 )); then echo 500 >/proc/self/oom_score_adj; fi
-  '' + builtins.readFile ./worker-claude-token.zsh;
+  '' + builtins.readFile ./worker-claude-token.zsh + builtins.readFile ./worker-disk-low.zsh;
 
   # Claude Code deletes transcripts older than cleanupPeriodDays, 30 by
   # default, and a worker's transcripts are kept for good, as max's are: the
@@ -94,6 +107,27 @@ in
       fi
     fi
   '';
+
+  systemd.user.services.worker-leftovers = {
+    Unit.Description = "Clear what dispatched work left behind";
+    Unit.After = [ "docker.service" ];
+    Service = {
+      Type = "oneshot";
+      # oneshot has no start timeout of its own, and a hung run would make every later firing a silent no-op.
+      TimeoutStartSec = "2h";
+      ExecStart = lib.getExe leftovers;
+      Environment = "DOCKER_HOST=${config.home.sessionVariables.DOCKER_HOST}";
+      # A run's work goes first.
+      Nice = 19;
+      IOSchedulingClass = "idle";
+    };
+  };
+  systemd.user.timers.worker-leftovers = {
+    Unit.Description = "Clear what dispatched work left behind, daily";
+    # Persistent: xmg19 is powered off now and then.
+    Timer = { OnCalendar = "daily"; Persistent = true; };
+    Install.WantedBy = [ "timers.target" ];
+  };
 
   # Commit identity. There is no GitHub credential here; the identity matters
   # because the commits leave this host by push and land in `git log`.
@@ -125,24 +159,16 @@ in
     '';
   };
 
-  imports = [ ./machines.nix ];
+  imports = [ ./machines.nix ./session-trailer.nix ./timer-keep-old.nix ];
 
-  # What dispatch reads before planning a wave, and what `hosts` (bin/)
-  # shows for this user. Its frontmatter is the user's entry in ./machines.nix;
-  # the rest is hand-written: the user's own lead paragraph, in
-  # ./hosts/<host>-<user>/HOST.md, kept in the checkout so that a host which is
-  # down still describes itself to the orchestrator. @BODY@ there is the
-  # machine's tools and limits, ./hosts/<host>-worker-body.md, one file shared
-  # by every worker user on it; @TOOLCHAIN@ inside that is the package list
-  # above.
+  # What dispatch reads before planning a wave, and what mx's `hosts` shows for
+  # this user, as ./machines.nix composes it; @TOOLCHAIN@ in it is the package
+  # list above.
   home.file."HOST.md".text =
     let
       tools = lib.concatStringsSep " " (
         map (c: "`${c}`") (lib.sort lib.lessThan (map (p: p.meta.mainProgram) toolchain))
       );
-      record = builtins.readFile (./hosts + "/${host}-${name}/HOST.md");
-      body = builtins.readFile (./hosts + "/${host}-worker-body.md");
     in
-    config.machineRecords."${name}@${host}"
-    + builtins.replaceStrings [ "@TOOLCHAIN@" ] [ tools ] (builtins.replaceStrings [ "@BODY@\n" ] [ body ] record);
+    builtins.replaceStrings [ "@TOOLCHAIN@" ] [ tools ] config.machineRecords."${name}@${host}";
 }

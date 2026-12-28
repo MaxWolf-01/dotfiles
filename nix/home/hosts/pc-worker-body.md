@@ -20,6 +20,10 @@ or a script written for another host's PATH has to be given here.
   through `gpu-run`, which queues it behind every user's and runs them one at a
   time: `job run train -- gpu-run --eta 2h -- python train.py`. `gpu-queue`
   shows what runs and what waits, and `gpu-run --help` says the rest.
+- **Work needing KVM.** `/dev/kvm` belongs to Jarvis's VM alone, so a NixOS VM
+  test (`runNixOSTest`, the dotfiles' `tests/*-vm.nix`), a disk image built in a
+  VM, or an Android emulator goes to xmg19. Nix refuses such a build here with
+  `Required features: {kvm}`.
 - **Work needing another machine on the network.** Only the orchestrator's side
   can reach one.
 - **Driving a real browser.** Headless renders work; a session you can click

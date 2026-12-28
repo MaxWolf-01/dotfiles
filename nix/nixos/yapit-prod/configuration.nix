@@ -5,9 +5,13 @@
 { pkgs, ... }:
 
 {
-  imports = [ ../hetzner-vps.nix ];
+  imports = [ ../server-vm.nix ];
 
   networking.hostName = "yapit-prod";
+
+  users.users.root.openssh.authorizedKeys.keys = [
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPyy5xWC5my4ZPkc7mUEPKi/SfqdUEeq12pMKo5D/D4p" # zephyrus
+  ];
 
   # The stack idles at about 6.5 of the 8 GB.
   swapDevices = [{ device = "/var/lib/swapfile"; size = 8 * 1024; }];
@@ -29,6 +33,7 @@
   systemd.services.sync-cf-firewall = {
     description = "Sync Cloudflare's IP ranges into the Hetzner firewall";
     path = with pkgs; [ bash coreutils curl jq hcloud util-linux ];
+    restartIfChanged = false;
     serviceConfig = {
       Type = "oneshot";
       ExecStart = "${pkgs.bash}/bin/bash /opt/yapit/sync-cf-firewall.sh /opt/yapit/.env.firewall";

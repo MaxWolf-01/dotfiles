@@ -9,7 +9,6 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
-import sys
 import tempfile
 import urllib.error
 import urllib.request
@@ -17,6 +16,8 @@ from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
+
+from scribe.terminal import Steps
 
 REMOTE_HOST = "pc"
 """Leaves through the home connection, which YouTube does not refuse as it does some VPN addresses."""
@@ -26,8 +27,8 @@ class Failed(Exception):
     """A download that failed for a reason worth showing verbatim."""
 
 
-def say(text: str) -> None:
-    print(text, file=sys.stderr, flush=True)
+OUT = Steps()
+say = OUT.say
 
 
 # ---------------------------------------------------------------- videos
@@ -75,7 +76,8 @@ def stream(meta: dict, fmt: str, into: Path, stem: str, where: str, via: str) ->
             raise Failed(f"downloading {fmt} failed: {why}")
         say(f"YouTube refused this machine ({why.splitlines()[-1]}); downloading on {REMOTE_HOST}")
         where = REMOTE_HOST
-    remote_dir = f"/var/tmp/yoink-{meta['id']}"
+    # The id is the site's to choose, and may hold slashes and dots; the directory is removed below.
+    remote_dir = f"/var/tmp/yoink-{re.sub(r'[^A-Za-z0-9_-]', '_', meta['id'])}"
     out = run(["ssh", where, shlex.join([*cmd, "-o", f"{remote_dir}/{stem}.%(ext)s", meta["webpage_url"]])],
               f"downloading {fmt} on {where}")
     remote = out.strip().splitlines()[-1]
@@ -202,15 +204,23 @@ def fetch(url: str, jar: http.cookiejar.CookieJar) -> tuple[bytes, str]:
     return body, content_type
 
 
-def suffix_for(content_type: str, url: str) -> str:
+def suffix_for(content_type: str, url: str, body: bytes = b"") -> str:
     """The file extension a fetched body is saved under, which is what yapit routes an upload to its extractor by."""
-    if "pdf" in content_type:
+    ct = content_type.lower()
+    if "pdf" in ct or body.lstrip().startswith(b"%PDF-"):
         return ".pdf"
-    if "html" in content_type or "xml" in content_type:
+    if "html" in ct or "xml" in ct:
         return ".html"
+    if "markdown" in ct:
+        return ".md"
+    if "text/plain" in ct:
+        return ".txt"
     url_suffix = Path(urlparse(url).path).suffix.lower()
-    if url_suffix in (".pdf", ".html", ".htm"):
+    if url_suffix in (".pdf", ".html", ".htm", ".md", ".txt"):
         return url_suffix
+    lead = body.lstrip()[:64].lower()
+    if lead.startswith((b"<!doctype", b"<html", b"<head", b"<body")):
+        return ".html"
     raise Failed(f"don't know what to do with content type {content_type!r}")
 
 

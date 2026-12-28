@@ -16,7 +16,7 @@ per post owner, `saved.tsv` (the post list) and `ledger.tsv` (every attempt).
    pc's `saved.tsv`. The ledger already settles every post an older export
    listed, so only the new ones get requested. Done when pc's `saved.tsv` has at
    least as many lines as before.
-3. **Fetch on pc** as a job (`/mx:tmux`):
+3. **Fetch on pc** as a job there (`job run`):
    `instagram-saves fetch ~/data/encrypted/instagram-saves/saved.tsv --dest ~/data/encrypted/instagram-saves --require-mount ~/data/encrypted`.
    Done when it exits 0 or 1 (every post requested). Exit 2 means Instagram
    refused pc's IP: go to step 4.

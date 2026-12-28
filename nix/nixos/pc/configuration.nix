@@ -15,12 +15,18 @@
       memoryMax = "10G";
       sessionsReserve = "2G";
       slots = 6;
+      closedPorts = [
+        2022 8080 8081 # SFTPGo (sftpgo.nix), which never bans an address on loopback
+        1883 # the air monitors' broker (qingping.nix)
+        4416 # yt-dlp's PO token server
+      ];
       dispatcherKeys = [
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPyy5xWC5my4ZPkc7mUEPKi/SfqdUEeq12pMKo5D/D4p" # zephyrus
       ];
     })
     ./container-hub.nix
     ./host-unlock.nix
+    ./jarvis-vm.nix
     ../host-recorder.nix
     ./hardware-alerts.nix
     ./cold-backup.nix
@@ -29,6 +35,7 @@
     ../uv-python.nix
     ../gpu-queue.nix
     ../sudo-touch.nix
+    ../yapit-workers.nix
   ];
 
   # Boot
@@ -46,8 +53,9 @@
     requestEncryptionCredentials = false;
   };
   # No cgroup counts the ARC; the cap bounds how much of what the workers'
-  # ceiling (memoryMax, above) leaves the rest of pc it can take.
-  boot.kernelParams = [ "zfs.zfs_arc_max=${toString (3 * 1024 * 1024 * 1024)}" ];
+  # ceiling (memoryMax, above; GPU jobs count under it) leaves the rest of pc it can take. Of pc's 15.5G
+  # that is 5.5G, and Jarvis's VM takes up to 3.5G of it, unswappable.
+  boot.kernelParams = [ "zfs.zfs_arc_max=${toString (1024 * 1024 * 1024)}" ];
 
   # Network
   networking.hostName = "pc";
@@ -138,7 +146,8 @@
   # User
   users.users.max = {
     isNormalUser = true;
-    extraGroups = [ "wheel" "docker" ];
+    # Not docker, whose members are root without a touch: `sudo docker` takes one.
+    extraGroups = [ "wheel" ];
     shell = pkgs.zsh;
     linger = true;
     openssh.authorizedKeys.keys = [
@@ -157,7 +166,8 @@
   nixpkgs.config.allowUnfree = true;
   nix.settings = {
     experimental-features = [ "nix-command" "flakes" ];
-    trusted-users = [ "max" ];
+    # No trusted-users: the daemon runs what a trusted user tells it to as root,
+    # without the touch sudo asks for.
     auto-optimise-store = true;
   };
 

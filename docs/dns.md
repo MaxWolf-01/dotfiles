@@ -12,7 +12,8 @@ it stopped answering on 2026-12-14. Two mechanisms deliver it:
 | phone | tailnet DNS: tailscaled forwards to Quad9 over DoH |
 | xmg19 | unfiltered beyond Quad9's malware list: Quad9 over opportunistic DoT, and the LAN router |
 | pc | unfiltered: the LAN router, via dhcpcd + resolvconf |
-| jarvis, yapit-prod | unfiltered: each VPS's own resolver |
+| jarvis | unfiltered: Quad9's `9.9.9.10`, which pc's `jarvis-vm-net` hands his VM |
+| yapit-prod | unfiltered: the VPS's own resolver |
 
 Quad9's services: <https://quad9.net/service/service-addresses-and-features>. The tailnet
 config lives in `secrets/tailscale/dns.json`, pushed with `tailnet dns push`
@@ -35,8 +36,10 @@ What follows from the shape:
 - A dead provider costs the same ~3 s per uncached lookup, answered by Control D.
 - Every failure path still blocks malware domains.
 - Queries carry the real source IP only while the tunnel path is failing.
-- `journalctl -u dnsproxy-direct` shows exactly the queries the tunnel path
-  failed — it is the tunnel-outage log.
+- `~/logs/runs/vpn-line.jsonl` is the record of when the tunnel failed: the loss
+  through the exit node and past it, a line per measurement (`vpn watch --help`).
+  `journalctl -u dnsproxy-direct` holds only the lookups that failed past the
+  tunnel too.
 - tailscaled runs `--accept-dns=false` (a stored preference, survives
   reboots). MagicDNS still works: the front routes `ts.net` to tailscaled's
   internal resolver, which answers regardless of that preference.
