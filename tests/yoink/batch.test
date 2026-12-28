@@ -1,0 +1,169 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+# tier: fast
+"""Check `yoink` with several links and with `-` on stdin: one line per link, failure isolation
+(including malformed URLs and missing tools), redirect base-href preservation, comment/blank skipping,
+and `--name` guard. Nothing touches the network.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+BIN = REPO / "bin" / "yoink"
+sys.path.insert(0, str(REPO / "tests"))
+
+from check import check, finish, uv_homes  # noqa: E402
+
+GOOD_HTML = (
+    "<!doctype html><html><head><title>Article</title></head>"
+    "<body><article><h1>Article</h1>"
+    "<p>This article contains plenty of readable words so that validation passes without issue.</p>"
+    "</article></body></html>"
+)
+
+FAKE_WITH_SECRETS = r"""#!/usr/bin/env bash
+set -eu
+if [ "$1" = "olostep" ]; then exit 1; fi
+shift # drop secret name (yapit)
+shift # drop yapit
+shift # drop fetch
+src="$1"; shift
+out=""; src_url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift ;;
+    --source-url) src_url="$2"; shift ;;
+  esac
+  shift
+done
+target="${src_url:-$src}"
+case "$target" in *broken*) echo "yapit: site refused" >&2; exit 1 ;; esac
+slug=$(basename "${target%%#*}")
+slug="${slug%.html}"
+mkdir -p "$out/$slug"
+if [ -f "$src" ]; then cp "$src" "$out/$slug/uploaded.html"; fi
+printf -- '---\nsource: "%s"\n---\n\nThis extracted article has plenty of readable text for the library.\n' "$target" > "$out/$slug/$slug.md"
+echo "$out/$slug"
+"""
+
+SSH_OK = f"""#!/usr/bin/env bash
+case "$*" in
+  *broken*) echo "xmg19 refused" >&2; exit 255 ;;
+  *short.link*)
+    printf '%s\\n' '{json.dumps({"status": 200, "content_type": "text/html; charset=utf-8", "url": "https://blog.example/post/"})}'
+    printf '%s' '{GOOD_HTML}'
+    exit 0
+    ;;
+esac
+printf '%s\\n' '{json.dumps({"status": 200, "content_type": "text/html; charset=utf-8", "url": "https://example.com/first"})}'
+printf '%s' '{GOOD_HTML}'
+"""
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    stubs, state, lib = root / "stubs", root / "state", root / "lib"
+    stubs.mkdir()
+    for name, text in (("with-secrets", FAKE_WITH_SECRETS), ("ssh", SSH_OK)):
+        (stubs / name).write_text(text)
+        (stubs / name).chmod(0o755)
+
+    # Pre-seed one article already in the library
+    (lib / "old").mkdir(parents=True)
+    (lib / "old" / "old.md").write_text('---\nsource: "https://example.com/old"\n---\n\nbody\n')
+
+    uv_env = uv_homes()
+
+    def run(*args: str, stdin: str | None = None, path: str | None = None) -> subprocess.CompletedProcess:
+        env = {k: v for k, v in os.environ.items() if k != "OLOSTEP_API_KEY"}
+        env |= uv_env | {
+            "HOME": str(root),
+            "XDG_STATE_HOME": str(state),
+            "PATH": path if path is not None else f"{stubs}:{os.environ['PATH']}",
+        }
+        return subprocess.run([str(BIN), *args], input=stdin, env=env, capture_output=True, text=True)
+
+    # 1. Multiple positional links: ok, exists, malformed URL, unplaceable, failed fetch, redirect, ok after failures
+    r = run(
+        "https://example.com/first",
+        "https://example.com/old",
+        "http://[bad/x",
+        "https://vimeo.com/12345",
+        "https://example.com/broken",
+        "https://short.link/x",
+        "https://example.com/last",
+        "--output-dir", str(lib),
+        "--home-interval", "0",
+    )
+    lines = r.stdout.splitlines()
+    check("multi-link exits 1 when any link fails", 1, r.returncode)
+    check("multi-link prints strictly one line per link", 7, len(lines))
+    check("first link saved via home", f"ok\thttps://example.com/first\t{lib / 'first'}", lines[0])
+    check("saved note records original --source-url", True, 'source: "https://example.com/first"' in (lib / "first" / "first.md").read_text())
+    log_entries = [json.loads(line) for line in (state / "yoink" / "fetches.jsonl").read_text().splitlines()]
+    check("fetch log confirms first link came from home", "home", log_entries[0]["fetcher"])
+    check("existing link reported as exists", f"exists\thttps://example.com/old\t{lib / 'old'}", lines[1])
+    check("malformed URL fails cleanly without aborting the batch", True, lines[2].startswith("fail\thttp://[bad/x\t"))
+    check("unplaceable link reported as fail without stopping", True, lines[3].startswith("fail\thttps://vimeo.com/12345\t"))
+    check("failed fetch reported as fail without stopping", True, lines[4].startswith("fail\thttps://example.com/broken\t"))
+    check("redirected page keeps typed source URL and injects final <base href>",
+          (f"ok\thttps://short.link/x\t{lib / 'x'}", True, True),
+          (lines[5], 'source: "https://short.link/x"' in (lib / "x" / "x.md").read_text(),
+           '<base href="https://blog.example/post/">' in (lib / "x" / "uploaded.html").read_text()))
+    check("link after failures still runs and succeeds", f"ok\thttps://example.com/last\t{lib / 'last'}", lines[6])
+
+    # 2. Stdin `-` with comments, blank lines, and URL fragment
+    stdin_file = (
+        "# reading list\n"
+        "\n"
+        "  https://example.com/from-stdin#section  \n"
+        "# skipped comment\n"
+        "https://example.com/old\n"
+    )
+    r = run("-", "--output-dir", str(lib), "--home-interval", "0", stdin=stdin_file)
+    lines = r.stdout.splitlines()
+    check("stdin - exits 0 when all links succeed or exist", 0, r.returncode)
+    check("stdin - skips comments and blanks and prints one line per link",
+          [
+              f"ok\thttps://example.com/from-stdin#section\t{lib / 'from-stdin'}",
+              f"exists\thttps://example.com/old\t{lib / 'old'}",
+          ],
+          lines)
+
+    # 3. Stdin `-` with a single link still uses one-line status format
+    r = run("-", "--output-dir", str(lib), "--home-interval", "0", stdin="https://example.com/one-stdin\n")
+    check("single link via stdin prints status line",
+          (0, [f"ok\thttps://example.com/one-stdin\t{lib / 'one-stdin'}"]),
+          (r.returncode, r.stdout.splitlines()))
+
+    # 4. Empty / comment-only stdin exits 0 with no output
+    r = run("-", "--output-dir", str(lib), stdin="# nothing here\n\n")
+    check("empty stdin exits 0 and prints nothing", (0, ""), (r.returncode, r.stdout))
+
+    # 5. Missing with-secrets produces fail lines instead of a traceback
+    no_ws = root / "no-ws"
+    no_ws.mkdir()
+    (no_ws / "ssh").write_text(SSH_OK)
+    (no_ws / "ssh").chmod(0o755)
+    r = run("https://example.com/a", "https://example.com/b", "--output-dir", str(lib), "--home-interval", "0",
+            path=f"{no_ws}:{os.environ['PATH']}")
+    check("missing with-secrets prints two fail lines and no traceback",
+          (1, 2, True, False),
+          (r.returncode, len(r.stdout.splitlines()), all(l.startswith("fail\t") for l in r.stdout.splitlines()), "Traceback" in r.stderr))
+
+    # 6. --name refused with multiple links, and bare `yoink` with no links fails cleanly
+    r = run("https://example.com/a", "https://example.com/b", "--name", "shared", "--output-dir", str(lib))
+    check("--name with multiple links is refused", (True, True), (r.returncode != 0, "--name" in r.stderr))
+    r = run()
+    check("yoink with no links fails with a message", (True, True), (r.returncode != 0, "no link given" in r.stderr))
+
+finish()

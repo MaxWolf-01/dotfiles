@@ -12,6 +12,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import NamedTuple
 
+TOKENS = ("input", "cache_read", "cache_write", "output")
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path.home()
 HERE = os.uname().nodename
@@ -47,6 +48,14 @@ class Run(NamedTuple):
     ticket: str
     session: str
     """The id its transcript is found by, empty where its line names none."""
+    cost: float | None = None
+    """Dollars its line says it cost alone."""
+    tokens: tuple[int, ...] = ()
+    """As its line counts them, in the order of TOKENS."""
+    ran: tuple[str, ...] = ()
+    """The models that answered."""
+    model: str = ""
+    """The one asked for, which may be a short name."""
 
     @property
     def span(self) -> tuple[float, float]:
@@ -115,15 +124,20 @@ def read_runs(homes: list[Home], theirs: Profile) -> list[Run]:
     left_out = {d["id"] for h, ds in lines.items() if h.account == theirs.name for d in ds}
     sessions = {session for h in homes for account, f, session in transcripts(h)
                 if h.account == theirs.name or theirs.has_transcript(account, f)}
-    runs = {}
-    for d in (d for ds in lines.values() for d in ds):
+    by_id = {d["id"]: d for ds in lines.values() for d in ds}
+    front_end()  # whose directory holds the module
+    log = importlib.import_module("model_runs")
+    costs = {d["id"]: d["cost_usd"] for d in log.own_costs([log.BLANK | d for d in by_id.values()])}
+    runs = []
+    for d in by_id.values():
         repo, seconds = d.get("repo") or "", d.get("duration_s")
         if (d["id"] in left_out or d.get("session") in sessions or theirs.has_repo(repo) or d.get("site") in STUDIES
                 or not seconds or not d.get("at")):
             continue
         start = epoch(d["at"])
-        runs[d["id"]] = Run(d["id"], start, start + seconds, d.get("site") or "", repo, d.get("ticket") or "", d.get("session") or "")
-    return list(runs.values())
+        runs.append(Run(d["id"], start, start + seconds, d.get("site") or "", repo, d.get("ticket") or "", d.get("session") or "", costs[d["id"]],
+                        tuple((d.get("tokens") or {}).get(kind) or 0 for kind in TOKENS), tuple(filter(None, d.get("ran") or ())), d.get("model") or ""))
+    return runs
 
 
 def parsed(line: str) -> dict | None:

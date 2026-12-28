@@ -1,0 +1,102 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: full-path (nix, tmux, mx's job, OpenSSH's software security key)
+# /// script
+# requires-python = ">=3.12"
+# ///
+"""Drive touch-receipt from a caller with no terminal, as an agent's is: `register` makes a key, `ask` and `run` prompt
+in a job's pane, and the packaged command checks the receipt. sudo-touch/rig.nix's sk-dummy stands in for the YubiKey:
+it signs once the file $SK_DUMMY_TOUCH exists, and gives up after 2 s without it. Run it directly; no framework.
+"""
+
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from check import BIN, check, fail, finish, mx_adapters, needs, until  # noqa: E402
+
+needs("nix", "tmux", "ssh-keygen")
+REPO = BIN.parent
+job = mx_adapters().parent / "bin/job"
+built = subprocess.run(["nix", "build", "--no-link", "--print-out-paths", "--impure", "--expr", f"""
+  let pkgs = (builtins.getFlake "git+file://{REPO}").inputs.nixpkgs.legacyPackages.${{builtins.currentSystem}};
+  in [ (import {REPO}/tests/sudo-touch/rig.nix {{ inherit pkgs; }}).skDummy (pkgs.callPackage {REPO}/nix/touch-receipt.nix {{ }}) ]"""],
+                       capture_output=True, text=True)
+if built.returncode:
+    fail("the software security key and the package build", built.stderr[-2000:])
+    finish()
+package, dummy = sorted(built.stdout.split(), key=lambda path: "sk-dummy" in path)
+
+scratch = Path(tempfile.mkdtemp())
+for made in ("bin", "tmux", "hidraw/hidraw3/device"):
+    (scratch / made).mkdir(parents=True)
+(scratch / "bin/job").symlink_to(job)
+(scratch / "hidraw/hidraw3/device/uevent").write_text("HID_ID=0003:00001050:00000402\n")
+signers, touch, receipt = scratch / "signers", scratch / "touch", scratch / "receipt"
+signers.touch()
+env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE", "JOB_TMUX_SOCKET")} | {
+    "HOME": str(scratch), "PATH": f"{scratch}/bin:{os.environ['PATH']}", "TMUX_TMPDIR": str(scratch / "tmux"),
+    "JOB_STATE_DIR": str(scratch / "jobs"), "XDG_STATE_HOME": str(scratch / "state"),
+    "SSH_SK_PROVIDER": f"{dummy}/lib/sk-dummy.so", "SSH_SK_HIDRAW": str(scratch / "hidraw"), "SK_DUMMY_TOUCH": str(touch)}
+
+
+def tmux(*args: str) -> str:
+    return subprocess.run(["tmux", *args], env=env, capture_output=True, text=True).stdout
+
+
+def start(*args: str) -> subprocess.Popen:
+    return subprocess.Popen([BIN / "touch-receipt", args[0], "--signers", str(signers), *args[1:]], env=env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def pane_shows(what: str) -> str:
+    """The prompt's session, once its pane shows what is waited for."""
+    until(lambda: what in tmux("capture-pane", "-p", "-J", "-t", (tmux("ls", "-F", "#{session_name}").split() or ["none"])[0]),
+          f"the pane to show {what!r}", within=10)
+    return tmux("ls", "-F", "#{session_name}").split()[0]
+
+
+try:
+    touch.touch()
+    made = start("register", "keychain")
+    said = made.communicate(timeout=30)
+    if made.returncode:
+        raise RuntimeError(f"no key to go on with: {said}")
+    check("register makes the key and lists it", (0, 1), (made.returncode, signers.read_text().count("touch-receipt keychain")))
+    start("register", "keychain").communicate(timeout=30)
+    check("again, it takes the earlier one's place", 1, signers.read_text().count("touch-receipt keychain"))
+
+    touch.unlink()
+    asking = start("ask", "send it", "--why", "a test", "-o", str(receipt))
+    pane = pane_shows("Enter asks the YubiKey")
+    check("a caller with no terminal has the prompt in a job's pane", True, pane.startswith("job-touch-"))
+    tmux("send-keys", "-t", pane, "Enter")
+    pane_shows("No touch: ")
+    check("a missed touch leaves no receipt, and asks again", (None, False), (asking.poll(), receipt.exists()))
+    touch.touch()
+    tmux("send-keys", "-t", pane, "Enter")
+    said = asking.communicate(timeout=30)
+    check("the touch writes the receipt", (0, True, ""), (asking.returncode, receipt.exists(), said[0]))
+    check("and the job is gone", "", tmux("ls"))
+    checking = subprocess.run([f"{package}/bin/touch-receipt", "verify", receipt, "--signers", signers], env=env,
+                              capture_output=True, text=True)
+    check("the packaged command takes it", (0, True), (checking.returncode, "| send it\n" in checking.stdout))
+    unlisted = subprocess.run([f"{package}/bin/touch-receipt", "verify", receipt], env=env, capture_output=True, text=True)
+    check("and reads the repo's own signers file unless told", True, f"{package}/nix/yubikey/touch-receipt-signers" in unlisted.stderr)
+
+    ran = scratch / "ran"
+    running = start("run", "--why", "a test", "--", "touch", str(ran))
+    tmux("send-keys", "-t", pane_shows("Enter asks the YubiKey"), "C-c")
+    running.communicate(timeout=30)
+    check("a refused command does not run", (125, False), (running.returncode, ran.exists()))
+    stopped = start("ask", "send it", "--why", "a test")
+    pane_shows("Enter asks the YubiKey")
+    stopped.terminate()
+    stopped.communicate(timeout=30)
+    check("an ask that is stopped takes its prompt with it", (125, ""), (stopped.returncode, tmux("ls")))
+finally:
+    tmux("kill-server")
+    subprocess.run(["rm", "-r", scratch], check=True)
+finish()

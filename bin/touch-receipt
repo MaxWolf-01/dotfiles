@@ -1,0 +1,510 @@
+#!/usr/bin/env python3
+"""Ask max to confirm an exact statement or command with a touch of his YubiKey, and check the receipt that leaves.
+
+A receipt is the text max was shown, signed by the YubiKey he touched. It names the statement, the session that asked,
+why, when, and until when it holds. Any machine with this command can check it, offline.
+
+What a touch proves: max was at the YubiKey, and this text was what his terminal was given to show him.
+What it does not prove: that the machine he sat at was honest. A program that controls his screen can show one thing
+and have another signed. Nor does it cover what a command reads once it runs: its environment, or the content of a
+script it names.
+
+The prompt comes up in the terminal the command runs in, or, where it has none, in the pane of a `job run --tty`,
+whose desktop notification calls max. The text is shown whole, a page at a time where it is longer than the terminal,
+and the YubiKey is asked only after an Enter there. max refuses by doing nothing.
+
+In the text, `| ` starts a line of the statement and `+ ` goes on with a long one. Whatever is not a plain character
+is an escape: \\\\ is a backslash, \\xNN and \\u{NNNN} are characters by their number. So is a long run of spaces, and a
+space that ends a line.
+
+Exit codes: 0 confirmed, or a good receipt; 125 not confirmed, or a receipt refused, with the reason on stderr;
+2 a command line that cannot be read. `run` ends with its command's own code once that has started.
+
+Examples:
+
+    touch-receipt ask "Send the 2026 tax return to office@example.org" --why "a mail asked for it" -o tax.receipt
+    touch-receipt verify tax.receipt
+    touch-receipt run --why "the disk is full" -- rm -r /srv/old-backups
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import getpass
+import glob
+import json
+import os
+import re
+import secrets
+import select
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+NAMESPACE = "touch-receipt@mwolf.dev"
+SIGNER = "max"
+KEYS = "~/.ssh/id_ed25519_sk_touch-receipt_"
+SIGNERS = Path(__file__).resolve().parents[1] / "nix/yubikey/touch-receipt-signers"
+NOT_CONFIRMED = 125
+
+
+class Refused(Exception):
+    """No touch came, or a receipt does not hold; the message says why."""
+
+
+# --- the command line
+
+
+def main() -> int:
+    # The command of `run` is cut off here: argparse drops a `--` of its own.
+    own, command = sys.argv[1:], []
+    if own[:1] == ["run"] and "--" in own:
+        at = own.index("--")
+        own, command = own[:at], own[at + 1:]
+    top = parser()
+    args = top.parse_args(own)
+    if args.does is run and not command:
+        top.error("run: give the command after --")
+    args.command = command
+    # SIGINT by name too: a process a shell started in the background ignores it, and Ctrl-C is how max refuses.
+    for stop in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(stop, stopped)
+    try:
+        args.does(args)
+        return 0
+    except (Refused, OSError, UnicodeError) as why:
+        print(f"touch-receipt: {'refused' if args.does is verify else 'not confirmed'}: {why}", file=sys.stderr)
+        return NOT_CONFIRMED
+
+
+def stopped(signum: int, _) -> None:
+    raise Refused(f"stopped by {signal.Signals(signum).name}")
+
+
+def parser() -> argparse.ArgumentParser:
+    top = argparse.ArgumentParser(prog="touch-receipt", description=__doc__,
+                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    verbs = top.add_subparsers(required=True, metavar="VERB")
+
+    def verb(does, name: str, help: str, more: str = "", **kwargs) -> argparse.ArgumentParser:
+        sub = verbs.add_parser(name, help=help, description=f"{help}\n\n{more}".strip(),
+                               formatter_class=argparse.RawDescriptionHelpFormatter, **kwargs)
+        sub.set_defaults(does=does)
+        sub.add_argument("--signers", type=Path, default=SIGNERS, metavar="FILE",
+                         help="the public keys receipts are taken from, in ssh-keygen's allowed-signers format "
+                              "(default: %(default)s)")
+        return sub
+
+    def asks(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument("--why", required=True, help="why max is asked, shown to him and signed")
+        sub.add_argument("--good-for", type=minutes, default=24 * 60, metavar="MINUTES",
+                         help="how long the receipt holds, from the asking on; a day at most (default: %(default)s)")
+        sub.add_argument("--wait", type=minutes, default=24 * 60, metavar="MINUTES",
+                         help="how long the ask stays open for max (default: %(default)s)")
+
+    sub = verb(ask, "ask", "Ask max to confirm a statement, and write the receipt.")
+    sub.add_argument("statement", type=not_empty, help="the exact statement")
+    asks(sub)
+    sub.add_argument("-o", "--output", metavar="FILE", help="where the receipt goes, written only once max has touched "
+                                                            "(default: stdout)")
+
+    sub = verb(run, "run", "Run a command once max has touched for it.", """\
+Without a touch nothing runs. max is shown the command, the file it runs and the directory it runs in.
+The command is run as given, by no shell; it takes over this process, its input and its output.""",
+               usage="touch-receipt run --why WHY [options] -- COMMAND [ARG ...]")
+    asks(sub)
+
+    sub = verb(verify, "verify", "Check a receipt, use it up, and print what max confirmed.", """\
+Refused, each with its reason: a receipt that was altered, was signed by a key not in the signers file or without a
+touch, has expired, or was used before on this machine by this user. Another machine does not know of that use.
+Whether the statement covers the act at hand is for the caller to read.
+
+JSON schema (--json):
+
+    {"kind": "statement|command", "text": "str", "session": "str", "host": "user@host", "why": "str",
+     "made": "ISO 8601", "expires": "ISO 8601", "id": "str", "program": "str", "directory": "str"}
+
+`text` is the statement itself, nothing in it escaped; `program` and `directory` are empty but for a command.""")
+    sub.add_argument("receipt", help="the receipt's file, or - for stdin")
+    sub.add_argument("--keep", action="store_true", help="do not use it up, and take one that is")
+    sub.add_argument("--json", action="store_true", help="print JSON")
+
+    sub = verb(register, "register", "Make a YubiKey's confirmation key: its FIDO2 PIN, where it has one, and one touch, on the laptop.", f"""\
+Plug in that YubiKey alone. Its handle, of no use without the YubiKey, goes to {KEYS}LABEL,
+and its public half into the signers file, in place of an earlier one of the same label.
+Run it once for each of the two YubiKeys, then commit the signers file. After a reinstall, or with a new YubiKey, run
+it again.""")
+    sub.add_argument("label", choices=["keychain", "backup"], help="which YubiKey it is")
+
+    sub = verb(pane, "pane", "Prompt for a text already rendered; `ask` and `run` start it in a job's pane.")
+    sub.add_argument("text", type=Path, help="the file holding the text")
+    sub.add_argument("signature", type=Path, help="where the signature goes")
+    sub.add_argument("--deadline", type=float, required=True, help="when to give up, in seconds since the epoch")
+    return top
+
+
+def minutes(raw: str) -> int:
+    if not raw.isdecimal() or not 1 <= int(raw) <= 24 * 60:
+        raise argparse.ArgumentTypeError("expected whole minutes, from 1 to 1440")
+    return int(raw)
+
+
+def not_empty(raw: str) -> str:
+    if not raw.strip():
+        raise argparse.ArgumentTypeError("nothing to confirm")
+    return raw
+
+
+# --- the commands
+
+
+def ask(args: argparse.Namespace) -> None:
+    receipt = confirmed(new_request(args, "statement", args.statement), waits_until(args))
+    checked(receipt, args.signers)
+    if not args.output:
+        print(receipt, end="")
+        return
+    part = Path(f"{args.output}.part")
+    part.write_text(receipt)
+    part.replace(args.output)
+
+
+def run(args: argparse.Namespace) -> None:
+    program = shutil.which(args.command[0])
+    if not program:
+        raise Refused(f"no command {args.command[0]!r} to run")
+    request = new_request(args, "command", shlex.join(args.command), program=os.path.abspath(program),
+                          directory=os.getcwd())
+    # What runs is read back from the receipt, so it is what max was shown.
+    signed = checked(confirmed(request, waits_until(args)), args.signers)
+    os.execv(signed.program, signed.argv())
+
+
+def verify(args: argparse.Namespace) -> None:
+    receipt = sys.stdin.read() if args.receipt == "-" else Path(args.receipt).read_text()
+    request = checked(receipt, args.signers)
+    if not args.keep:
+        spend(request)
+    if args.json:
+        print(json.dumps(asdict(request) | {name: getattr(request, name).isoformat() for name in TIMES}))
+    else:
+        print(render(request), end="")
+
+
+def pane(args: argparse.Namespace) -> None:
+    text = args.text.read_text()
+    parse(text)
+    signature = prompt(text, args.deadline)
+    part = args.signature.with_suffix(".part")
+    part.write_text(signature)
+    part.replace(args.signature)
+
+
+def register(args: argparse.Namespace) -> None:
+    key = Path(f"{KEYS}{args.label}").expanduser()
+    comment = f"touch-receipt {args.label}"
+    if not os.access(args.signers, os.W_OK):
+        raise Refused(f"{args.signers} cannot be written: run this from the dotfiles checkout")
+    with tempfile.TemporaryDirectory(prefix="touch-receipt-") as scratch:
+        made = Path(scratch, "key")
+        print(f"Touch the {args.label} YubiKey when it blinks.", file=sys.stderr)
+        if subprocess.run(["ssh-keygen", "-q", "-t", "ed25519-sk", "-O", f"device={yubikey(args.label)}", "-O",
+                           "application=ssh:touch-receipt", "-N", "", "-C", comment, "-f", str(made)]).returncode:
+            raise Refused("ssh-keygen made no key")
+        public = made.with_suffix(".pub").read_text()
+        key.parent.mkdir(mode=0o700, exist_ok=True)
+        for source, target in ((made, key), (made.with_suffix(".pub"), key.with_suffix(".pub"))):
+            shutil.copy(source, target)
+    kept = [line for line in args.signers.read_text().splitlines(keepends=True) if not line.endswith(f" {comment}\n")]
+    args.signers.write_text("".join(kept) + f'{SIGNER} namespaces="{NAMESPACE}" {public}')
+    print(f"The {args.label} key's handle is {key}, its public half is in {args.signers}.\n"
+          "Commit that file; the other machines take receipts of this key once they have the commit.")
+
+
+def yubikey(label: str) -> str:
+    """The FIDO device of the one YubiKey plugged in. Unnamed, ssh-keygen asks for a touch more, to choose between
+    the key's USB and smart-card interfaces."""
+    found = [Path(uevent).parts[-3] for uevent in
+             glob.glob(f"{os.environ.get('SSH_SK_HIDRAW', '/sys/class/hidraw')}/hidraw*/device/uevent")
+             if re.search(r"^HID_ID=0003:00001050:", Path(uevent).read_text(), re.M | re.I)]
+    if len(found) != 1:
+        raise Refused(f"{len(found)} YubiKeys are plugged in: plug in the {label} one, and no other")
+    return f"/dev/{found[0]}"
+
+
+def new_request(args: argparse.Namespace, kind: str, text: str, **more: str) -> Request:
+    now = dt.datetime.now().astimezone().replace(microsecond=0)
+    return Request(kind=kind, text=text, session=asking_session(), host=f"{getpass.getuser()}@{socket.gethostname()}",
+                   why=args.why, made=now, expires=now + dt.timedelta(minutes=args.good_for), id=secrets.token_hex(8),
+                   **more)
+
+
+def waits_until(args: argparse.Namespace) -> float:
+    return time.time() + 60 * min(args.wait, args.good_for)
+
+
+def asking_session() -> str:
+    """The agent's session this runs in, which mx's session-message knows for every base harness."""
+    if not shutil.which("session-message"):
+        return "unknown (no session-message on PATH)"
+    said = subprocess.run(["session-message", "address"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    return next(iter(said.stdout.splitlines()), "none, a shell")
+
+
+# --- the text max is shown, which is what the key signs
+
+
+@dataclass(frozen=True)
+class Request:
+    kind: str
+    """`statement` or `command`."""
+    text: str
+    """The statement, or the command as a shell would read it."""
+    session: str
+    host: str
+    why: str
+    made: dt.datetime
+    expires: dt.datetime
+    id: str
+    program: str = ""
+    """The file a command runs."""
+    directory: str = ""
+    """Where a command runs."""
+
+    def argv(self) -> list[str]:
+        return shlex.split(self.text)
+
+
+TITLE = "max confirms by touch (touch-receipt 1)"
+FIELDS = {"statement": ("session", "host", "why", "made", "expires", "id")}
+FIELDS["command"] = (*FIELDS["statement"], "program", "directory")
+TIMES = ("made", "expires")
+
+
+def render(request: Request) -> str:
+    values = {name: getattr(request, name) for name in FIELDS[request.kind]}
+    values |= {name: values[name].isoformat(timespec="seconds") for name in TIMES}
+    body = request.text.split("\n")
+    lines = [TITLE, *(f"{name}: {escape(value)}" for name, value in values.items()),
+             f"{request.kind}, {len(body)} line{'s' * (len(body) != 1)}:", *(f"| {escape(line)}" for line in body)]
+    return "".join(f"{row}\n" for line in lines for row in wrap(line))
+
+
+def parse(text: str) -> Request:
+    """The request a text was rendered from. Any other text is refused, so each text reads one way."""
+    try:
+        title, *lines = text.replace("\n+ ", "").split("\n")
+        start = next(i for i, line in enumerate(lines) if re.match(r"(statement|command), ", line))
+        kind = lines[start].split(",")[0]
+        values = {name: unescape(value) for name, _, value in (line.partition(": ") for line in lines[:start])}
+        values |= {name: dt.datetime.fromisoformat(values[name]) for name in TIMES}
+        request = Request(kind=kind, text="\n".join(unescape(line[2:]) for line in lines[start + 1:-1]), **values)
+        if render(request) == text and re.fullmatch(r"[0-9a-f]{16}", request.id) and request.expires.tzinfo:
+            return request
+    except (StopIteration, KeyError, TypeError, ValueError, OverflowError):
+        pass
+    raise Refused("this is not the text of a receipt")
+
+
+WIDTH = 76
+
+
+def wrap(line: str) -> list[str]:
+    """The line cut to rows of at most WIDTH, each after the first marked: a row the terminal wrapped by itself could
+    pass for one of the prompt's own."""
+    rest = range(WIDTH, len(line), WIDTH - 2)
+    return [line[:WIDTH], *(f"+ {line[i:i + WIDTH - 2]}" for i in rest)]
+
+
+# Listed rather than ruled out: what a terminal draws as nothing, as a blank, over its neighbour or right to left is
+# spread over all of Unicode.
+PLAIN = {chr(c) for c in (*range(0x20, 0x7F), *range(0xA1, 0x100))} - {"\\", "\xad"} | set("–—‘’‚“”„…€→")
+# Up to this many spaces in a row stay as they are, as a command's indentation; more could push text out of sight.
+INDENT = 16
+
+
+def escape(line: str) -> str:
+    line = "".join(c if c in PLAIN else "\\\\" if c == "\\" else code(c) for c in line)
+    return re.sub(rf" {{{INDENT + 1},}}| $", lambda spaces: code(" ") * len(spaces[0]), line)
+
+
+def code(c: str) -> str:
+    return f"\\x{ord(c):02x}" if ord(c) < 0x100 else f"\\u{{{ord(c):x}}}"
+
+
+def unescape(line: str) -> str:
+    return re.sub(r"\\(?:x([0-9a-f]{2})|u\{([0-9a-f]+)\}|\\)",
+                  lambda m: chr(int(m[1] or m[2], 16)) if m[1] or m[2] else "\\", line)
+
+
+# --- asking for the touch
+
+
+def confirmed(request: Request, deadline: float) -> str:
+    """The receipt of a request max touched for."""
+    text = render(request)
+    ask = prompt if os.isatty(0) else prompt_in_a_job
+    return text + ask(text, deadline)
+
+
+# Rows of the terminal that the prompt's own lines take beside a page.
+OWN_ROWS = 6
+
+
+def prompt(text: str, deadline: float) -> str:
+    """The signature of the text, once max has been shown it in this terminal and touched a key."""
+    with open("/dev/tty", "rb+", buffering=0) as tty:
+        def say(line: str) -> None:
+            tty.write(line.encode())
+
+        def enter(ask: str) -> None:
+            # What was typed before the question is no answer to it.
+            termios.tcflush(tty, termios.TCIFLUSH)
+            say(ask)
+            if not select.select([tty], [], [], max(0, deadline - time.time()))[0]:
+                raise Refused("max did not answer in time")
+            answer = os.read(tty.fileno(), 4096)
+            # A terminal in raw mode, as a crashed full-screen program leaves it, sends Ctrl-C as this byte.
+            if not answer or b"\x03" in answer:
+                raise Refused("max refused, or his terminal closed")
+
+        while True:
+            size = os.get_terminal_size(tty.fileno())
+            if size.columns < WIDTH or size.lines < 2 * OWN_ROWS:
+                enter(f"\nThis terminal is {size.columns}x{size.lines}; {WIDTH}x{2 * OWN_ROWS} is the least that shows "
+                      "you what you confirm.\nMake it larger, then press Enter.")
+                continue
+            lines = text.splitlines(keepends=True)
+            pages = ["".join(lines[i:i + size.lines - OWN_ROWS]) for i in range(0, len(lines), size.lines - OWN_ROWS)]
+            say("\n==== max, please confirm ====\n")
+            for number, page in enumerate(pages[:-1], 1):
+                say(page)
+                enter(f"==== page {number} of {len(pages)}: Enter shows the next ====")
+            say(pages[-1])
+            enter("==== that is all of it ====\nEnter asks the YubiKey. To refuse, do nothing or press Ctrl-C. ")
+            say("Touch the YubiKey to confirm.\n")
+            try:
+                signature = sign(text, deadline)
+                say("Confirmed.\n")
+                return signature
+            except NoTouch as why:
+                say(f"No touch: {escape(str(why))}\n")
+
+
+class NoTouch(Exception):
+    """No key signed, which another try may change."""
+
+
+def sign(text: str, deadline: float) -> str:
+    keys = sorted(key for key in glob.glob(f"{os.path.expanduser(KEYS)}*") if not key.endswith(".pub"))
+    if not keys:
+        raise Refused(f"no key at {KEYS}*: `touch-receipt register --help` says how one is made")
+    # An agent's key would sign in place of the one named.
+    env = {k: v for k, v in os.environ.items() if k != "SSH_AUTH_SOCK"}
+    said = []
+    # A key whose YubiKey is not plugged in fails at once.
+    for key in keys:
+        try:
+            done = subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-n", NAMESPACE, "-f", key], input=text.encode(),
+                                  capture_output=True, env=env, timeout=max(0, deadline - time.time()))
+        except subprocess.TimeoutExpired:
+            raise Refused("max did not touch in time") from None
+        if done.returncode == 0:
+            return done.stdout.decode()
+        said.append((done.stderr.decode(errors="replace").strip().splitlines() or ["ssh-keygen failed"])[-1])
+    raise NoTouch("; ".join(said))
+
+
+def prompt_in_a_job(text: str, deadline: float) -> str:
+    if not shutil.which("job"):
+        raise Refused("no terminal here to ask max in, and no `job` on PATH to open one (mx has it in its bin/)")
+    job = f"touch-{parse(text).id}"
+    with tempfile.TemporaryDirectory(prefix="touch-receipt-") as scratch:
+        asked, signature = Path(scratch, "text"), Path(scratch, "signature")
+        asked.write_text(text)
+        # job's own lines go to stderr: stdout is the receipt's.
+        try:
+            subprocess.run(["job", "run", job, "--tty", "--", str(Path(__file__).resolve()), "pane", str(asked),
+                            str(signature), "--deadline", str(deadline)], stdout=sys.stderr)
+            subprocess.run(["job", "wait", job, "--deadline", str(max(1, int(deadline - time.time()) + 5))],
+                           stdout=sys.stderr)
+        finally:
+            subprocess.run(["job", "rm", job], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not signature.exists():
+            raise Refused("max did not confirm it in the job's pane")
+        return signature.read_text()
+
+
+# --- checking a receipt
+
+ARMOR = "-----BEGIN SSH SIGNATURE-----\n"
+
+
+def checked(receipt: str, signers: Path) -> Request:
+    """The request a good receipt confirms."""
+    text, armor, signature = receipt.rpartition(ARMOR)
+    if not armor:
+        raise Refused("this is not a receipt: it holds no signature")
+    if not signers.is_file() or not re.search(r"^[^#\s]", signers.read_text(), re.M):
+        raise Refused(f"no confirmation key is registered in {signers}")
+    with tempfile.NamedTemporaryFile("w", prefix="touch-receipt-") as file:
+        file.write(armor + signature)
+        file.flush()
+
+        def accepts(*how: str) -> bool:
+            return subprocess.run(["ssh-keygen", "-Y", *how, "-n", NAMESPACE, "-s", file.name], input=text.encode(),
+                                  capture_output=True).returncode == 0
+
+        if not accepts("check-novalidate"):
+            raise Refused("it was altered: the signature does not fit the text")
+        if not touched(signature):
+            raise Refused("its key signed without a touch")
+        if not accepts("verify", "-f", str(signers), "-I", SIGNER):
+            raise Refused(f"it was signed by a key that is not in {signers}")
+    request = parse(text)
+    if dt.datetime.now(dt.UTC) >= request.expires:
+        raise Refused(f"it expired at {request.expires.isoformat()}")
+    return request
+
+
+def touched(armored: str) -> bool:
+    """Whether a security key's signature says the key was touched. The key signs that flag, and leaves it off for a
+    program that asks it for a signature without a touch, which not every OpenSSH refuses here.
+    The layout is OpenSSH's PROTOCOL.sshsig and PROTOCOL.u2f."""
+    blob = base64.b64decode("".join(armored.split("-----END")[0].split()))
+
+    def strings(data: bytes):
+        while data:
+            size = struct.unpack(">I", data[:4])[0]
+            yield data[4:4 + size]
+            data = data[4 + size:]
+
+    # After the magic and the version: public key, namespace, reserved, hash, signature.
+    signature = list(strings(blob[len("SSHSIG") + 4:]))[4]
+    algorithm = next(strings(signature))
+    # The flags, one byte, and a counter, four, end a security key's signature. Other keys have neither.
+    return not algorithm.startswith(b"sk-") or bool(signature[-5] & 1)
+
+
+def spend(request: Request) -> None:
+    used = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state", "touch-receipt/used")
+    used.mkdir(parents=True, exist_ok=True)
+    try:
+        (used / request.id).touch(exist_ok=False)
+    except FileExistsError:
+        raise Refused("it was used already on this machine") from None
+
+
+if __name__ == "__main__":
+    sys.exit(main())

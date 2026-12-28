@@ -31,7 +31,8 @@ comes. With both keys lost, or his tailnet down, the way in is his VM's console,
 which pc's root opens: `sudo jarvis-vm console` on pc.
 
 The keys are the two YubiKeys, the keychain one and the backup. Register both at
-every step that registers a key.
+every step that registers a key: here, and at `touch-receipt register`, whose keys
+confirm what an agent asks max (`touch-receipt --help`).
 
 ## Setting it up
 

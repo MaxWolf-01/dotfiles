@@ -52,6 +52,16 @@ if [ -d "$HOME/data/github-traffic" ]; then
     cp -a "$HOME/data/github-traffic/." "$gh_traffic_stage/"
 fi
 
+# --- job run logs -----------------------------------------------------------
+# One line per run of each of pc's scheduled jobs. Appended to while this copies,
+# so the last line can be cut short, which every reader of them passes over.
+run_logs_stage="$stage/run-logs"
+rm -rf "$run_logs_stage"
+mkdir -p "$run_logs_stage"
+if [ -d "$HOME/logs/runs" ]; then
+    cp -a "$HOME/logs/runs/." "$run_logs_stage/"
+fi
+
 # --- sftpgo (file drop) ----------------------------------------------------
 # Accounts, quotas, shares and event rules — none of it reproducible from the
 # Nix config. SFTPGo's own dump is the right unit: it is exactly what `loaddata`

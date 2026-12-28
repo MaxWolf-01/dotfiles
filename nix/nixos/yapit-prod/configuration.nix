@@ -33,6 +33,7 @@
   systemd.services.sync-cf-firewall = {
     description = "Sync Cloudflare's IP ranges into the Hetzner firewall";
     path = with pkgs; [ bash coreutils curl jq hcloud util-linux ];
+    restartIfChanged = false;
     serviceConfig = {
       Type = "oneshot";
       ExecStart = "${pkgs.bash}/bin/bash /opt/yapit/sync-cf-firewall.sh /opt/yapit/.env.firewall";
