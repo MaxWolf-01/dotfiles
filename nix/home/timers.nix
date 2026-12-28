@@ -3,6 +3,7 @@
 let
   home = config.home.homeDirectory;
   dotfiles = "${home}/.dotfiles";
+  agents = "${home}/repos/github/MaxWolf-01/agents";
   secrets = "${dotfiles}/secrets";
 
   backupPath = lib.makeBinPath (with pkgs; [
@@ -10,19 +11,21 @@ let
   ]);
 
   ytCookiePath = lib.makeBinPath (with pkgs; [
-    bash coreutils yt-dlp openssh
+    bash coreutils yt-dlp openssh jq # jq: bin/run-log builds its line with it
   ]);
 
   # uv runs lifelog for the collectors' last runs jarvis-sync ships, and the
   # `clawd quota` report it ships; jq because bin/run-log builds its line with it;
-  # sops and gnugrep for with-secrets, which that report reads its org keys through;
+  # antigravity-cli for agy's plan in that report;
+  # sops and gnugrep for with-secrets, which it reads its org keys through;
   # util-linux for the flock it copies the lifelog folder under, google-health-collect's lock.
   syncPath = lib.makeBinPath (with pkgs; [
-    bash coreutils rsync openssh uv jq curl sops gnugrep util-linux
+    bash coreutils rsync openssh uv jq curl sops gnugrep util-linux antigravity-cli
   ]);
 
   mirrorPath = lib.makeBinPath (with pkgs; [
     bash coreutils gnugrep git gh openssh jq # jq: bin/run-log builds its line with it
+    git-lfs # an LFS repo's git hooks call git-lfs by name, and fail a clone without it
   ]);
 
   recorderPath = lib.makeBinPath (with pkgs; [
@@ -47,8 +50,17 @@ let
   # The retros' units: claude for the retro's stages, uv for its scripts, jq for both run logs.
   retroPath = "${home}/.nix-profile/bin:${home}/.claude/local:${home}/.local/bin:/usr/local/bin:/usr/bin:/bin";
 
+  # Whether the retros' stages run on a free worker host of the personal account, reached with the ssh
+  # agent's key, instead of on this laptop (`retro --help`, --place).
+  placeRetros = false;
+  retroEnv = [ "PATH=${retroPath}${lib.optionalString placeRetros ":${agents}/mx/bin"}" ownLogin ] # `hosts`
+    ++ lib.optional placeRetros "SSH_AUTH_SOCK=${sshAuthSock}"
+    # Work sessions stay out of the part on how max prompts, which commits his messages (`retro --help`, --unprompted).
+    ++ [ "RETRO_UNPROMPTED=${home}/work:${home}/.claude-helferline" ];
+  placed = lib.optionalString placeRetros " --place personal";
+
   # The repos ./repo-retros lists, read when this module is built, so a change to the list reaches
-  # the timeout on the next switch; bin/workflow-retro reads the list itself at each run.
+  # the timeout on the next switch; workflow-retro reads the list itself at each run.
   repoRetros = builtins.filter (line: line != "")
     (map (line: lib.trim (builtins.head (lib.splitString "#" line)))
       (lib.splitString "\n" (builtins.readFile ./repo-retros)));
@@ -108,6 +120,18 @@ let
     bash coreutils uv openssh rsync sops jq
   ]);
 
+  # phone-usage-collect and qingping-pull are uv scripts; ssh and rsync reach the
+  # phone and pc; jq for bin/run-log.
+  phoneUsagePath = lib.makeBinPath (with pkgs; [
+    bash coreutils uv openssh rsync jq
+  ]);
+
+  # locations-collect is a uv script; with-secrets runs sops exec-env for the endpoint's
+  # read token; jq for bin/run-log.
+  locationsPath = lib.makeBinPath (with pkgs; [
+    bash coreutils uv sops jq
+  ]);
+
   # sops for the Bridge password, uv for lifelog's header index, jq for bin/run-log.
   mailPath = lib.makeBinPath (with pkgs; [
     bash coreutils isync notmuch sops uv jq
@@ -120,6 +144,13 @@ let
     bash coreutils gnused uv notmuch poppler-utils curl sops jq
   ]);
 
+  # The instagram-saves unit: ssh and rsync carry its store to and from pc, grep
+  # picks the ledger lines pc lacks, uv runs the script, jq builds bin/run-log's
+  # line, sops, curl and sed are what bin/alert-send needs.
+  instagramPath = lib.makeBinPath (with pkgs; [
+    bash coreutils gnugrep openssh rsync uv jq sops curl gnused
+  ]);
+
   # hv fetch is node running the hypervisor's own TypeScript, and ssh with the
   # hypervisor's mailbox key, so it needs no ssh agent.
   hvFetchPath = lib.makeBinPath (with pkgs; [
@@ -127,6 +158,13 @@ let
   ]);
 
   sshAuthSock = "/run/user/1000/ssh-agent";
+
+  # A running backup holds off GNOME's idle suspend (sleep-inactive-*-timeout in
+  # gnome.nix), which would otherwise cut it off half an hour into an idle
+  # session, the very time backup-wait-idle starts it. Closing the lid still
+  # suspends: logind's LidSwitchIgnoreInhibited is on by default. The host's own
+  # systemd-inhibit, since this module only runs on the laptop, which is Ubuntu.
+  inhibitSleep = who: "/usr/bin/systemd-inhibit --what=sleep:idle --mode=block --who=${who} --why=backup";
 in
 {
   # TimeoutStartSec on the restic services: Type=oneshot disables the start
@@ -140,15 +178,14 @@ in
   systemd.user.services.working-rsyncnet = {
     Unit = {
       Description = "Restic backup to rsync.net (working data)";
-      X-SwitchMethod = "keep-old";
-      After = [ "network-online.target" "ssh-agent.service" ];
-      Wants = [ "network-online.target" "ssh-agent.service" ];
+      After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
     Service = {
       Type = "oneshot";
       TimeoutStartSec = "2h";
       Environment = [ "PATH=${backupPath}" "SSH_AUTH_SOCK=${sshAuthSock}" ];
-      ExecStart = "${dotfiles}/backup/restic_backup.sh ${secrets}/backup/restic/working/rsyncnet.conf";
+      ExecStart = "${inhibitSleep "working-rsyncnet"} ${dotfiles}/backup/restic_backup.sh ${secrets}/backup/restic/working/rsyncnet.conf";
     };
   };
 
@@ -165,15 +202,14 @@ in
   systemd.user.services.working-pc = {
     Unit = {
       Description = "Restic backup to PC (working data)";
-      X-SwitchMethod = "keep-old";
-      After = [ "network-online.target" "ssh-agent.service" ];
-      Wants = [ "network-online.target" "ssh-agent.service" ];
+      After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
     Service = {
       Type = "oneshot";
       TimeoutStartSec = "2h";
       Environment = [ "PATH=${backupPath}" "SSH_AUTH_SOCK=${sshAuthSock}" ];
-      ExecStart = "${dotfiles}/backup/restic_backup.sh ${secrets}/backup/restic/working/pc.conf";
+      ExecStart = "${inhibitSleep "working-pc"} ${dotfiles}/backup/restic_backup.sh ${secrets}/backup/restic/working/pc.conf";
     };
   };
 
@@ -190,15 +226,14 @@ in
   systemd.user.services.working-xmg19 = {
     Unit = {
       Description = "Restic backup to xmg19 (working data)";
-      X-SwitchMethod = "keep-old";
-      After = [ "network-online.target" "ssh-agent.service" ];
-      Wants = [ "network-online.target" "ssh-agent.service" ];
+      After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
     Service = {
       Type = "oneshot";
       TimeoutStartSec = "2h";
       Environment = [ "PATH=${backupPath}" "SSH_AUTH_SOCK=${sshAuthSock}" ];
-      ExecStart = "${dotfiles}/backup/restic_backup.sh ${secrets}/backup/restic/working/xmg19.conf";
+      ExecStart = "${inhibitSleep "working-xmg19"} ${dotfiles}/backup/restic_backup.sh ${secrets}/backup/restic/working/xmg19.conf";
     };
   };
 
@@ -212,67 +247,35 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
-  # --- Jarvis VPS workspace → rsync.net (via SSHFS) ---
-
-  systemd.user.services.jarvis-rsyncnet = {
+  # Every backup above and below waits on this, which returns once max has left
+  # the laptop alone (backup/wait_until_idle.py --help says what that is). The
+  # backups share the one wait a timer starts, as a start job joins a unit
+  # already starting; Wants rather than Requires, so a wait that fails lets
+  # them go ahead.
+  #
+  # Ten idle minutes: well inside GNOME's 30 on battery, after which it
+  # suspends and nothing would start. Four awake hours or a day at most, which
+  # keeps a daily backup inside every overdue bound (three days and up).
+  #
+  # On a metered connection, the phone's hotspot, it holds 36 hours at most:
+  # the next timer fires within 25 hours of a backup's last run, and that run
+  # takes 2 hours at most, so a backup held the whole time still lands within
+  # 63 hours of the one before, inside the shortest bound, yapit's three days.
+  # TimeoutStartSec is the backstop on a wait that never returns, past the
+  # hold's 36 hours, which counts suspended time and so outlasts any awake
+  # stretch inside it. It sets keep-old itself, because timer-keep-old.nix
+  # covers only units a timer starts directly.
+  systemd.user.services.backup-wait-idle = {
     Unit = {
-      Description = "Restic backup to rsync.net (jarvis workspace via SSHFS)";
+      Description = "Wait until the laptop is idle, for the backups";
       X-SwitchMethod = "keep-old";
-      After = [ "network-online.target" "ssh-agent.service" ];
-      Wants = [ "network-online.target" "ssh-agent.service" ];
     };
     Service = {
       Type = "oneshot";
-      TimeoutStartSec = "2h";
-      Environment = [
-        "PATH=${backupPath}:${lib.makeBinPath [ pkgs.sshfs ]}:/usr/bin"
-        "SSH_AUTH_SOCK=${sshAuthSock}"
-      ];
-      ExecStart = "${dotfiles}/backup/sshfs_backup.sh ${secrets}/backup/restic/jarvis/rsyncnet.conf";
+      TimeoutStartSec = "37h";
+      Environment = [ "PATH=${uvScriptPath}" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus" ];
+      ExecStart = "${dotfiles}/backup/wait_until_idle.py --idle 600 --deadline 14400 --latest 86400 --metered-limit 129600";
     };
-  };
-
-  systemd.user.timers.jarvis-rsyncnet = {
-    Unit.Description = "Daily backup to rsync.net (jarvis workspace)";
-    Timer = {
-      OnCalendar = "daily";
-      Persistent = true;
-      RandomizedDelaySec = "20m";
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
-  # --- Jarvis VPS workspace → PC (via SSHFS) ---
-  # A copy on tank/max/restic, which the cold disks carry. It mounts jarvis at
-  # a path of its own (base_path in jarvis/pc.conf), so it can run beside
-  # jarvis-rsyncnet.
-
-  systemd.user.services.jarvis-pc = {
-    Unit = {
-      Description = "Restic backup to PC (jarvis workspace via SSHFS)";
-      X-SwitchMethod = "keep-old";
-      After = [ "network-online.target" "ssh-agent.service" ];
-      Wants = [ "network-online.target" "ssh-agent.service" ];
-    };
-    Service = {
-      Type = "oneshot";
-      TimeoutStartSec = "2h";
-      Environment = [
-        "PATH=${backupPath}:${lib.makeBinPath [ pkgs.sshfs ]}:/usr/bin"
-        "SSH_AUTH_SOCK=${sshAuthSock}"
-      ];
-      ExecStart = "${dotfiles}/backup/sshfs_backup.sh ${secrets}/backup/restic/jarvis/pc.conf";
-    };
-  };
-
-  systemd.user.timers.jarvis-pc = {
-    Unit.Description = "Daily backup to PC (jarvis workspace)";
-    Timer = {
-      OnCalendar = "daily";
-      Persistent = true;
-      RandomizedDelaySec = "40m";
-    };
-    Install.WantedBy = [ "timers.target" ];
   };
 
   # --- yapit prod → rsync.net (dumps staged on the VPS, then via SSHFS) ---
@@ -280,9 +283,8 @@ in
   systemd.user.services.yapit-rsyncnet = {
     Unit = {
       Description = "Restic backup to rsync.net (yapit prod via SSHFS)";
-      X-SwitchMethod = "keep-old";
-      After = [ "network-online.target" "ssh-agent.service" ];
-      Wants = [ "network-online.target" "ssh-agent.service" ];
+      After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
     Service = {
       Type = "oneshot";
@@ -291,7 +293,7 @@ in
         "PATH=${backupPath}:${lib.makeBinPath [ pkgs.sshfs ]}:/usr/bin"
         "SSH_AUTH_SOCK=${sshAuthSock}"
       ];
-      ExecStart = "${dotfiles}/backup/sshfs_backup.sh ${secrets}/backup/restic/yapit/rsyncnet.conf";
+      ExecStart = "${inhibitSleep "yapit-rsyncnet"} ${dotfiles}/backup/sshfs_backup.sh ${secrets}/backup/restic/yapit/rsyncnet.conf";
     };
   };
 
@@ -316,9 +318,9 @@ in
   # This target becomes active only once every backup it pulled in has ended,
   # as a target waits on what it wants, and StopWhenUnneeded stops it then (no
   # unit wants it), so a switch never finds it active. Each backup it lists
-  # carries X-SwitchMethod=keep-old, so a switch lets a running one finish
-  # rather than stop it, start it again and wait on it; a changed backup applies
-  # from its next run.
+  # gets X-SwitchMethod=keep-old from ./timer-keep-old.nix, so a switch lets a
+  # running one finish rather than stop it, start it again and wait on it; a
+  # changed backup applies from its next run.
 
   systemd.user.targets.backup-catchup = {
     Unit = {
@@ -328,8 +330,6 @@ in
         "working-rsyncnet.service"
         "working-pc.service"
         "working-xmg19.service"
-        "jarvis-rsyncnet.service"
-        "jarvis-pc.service"
         "yapit-rsyncnet.service"
       ];
     };
@@ -353,6 +353,7 @@ in
         set -uo pipefail
         tmp=$(mktemp)
         trap "rm -f $tmp" EXIT
+        log() { ${dotfiles}/bin/run-log youtube-cookies-export "$@"; }
 
         # Seed with Netscape header (yt-dlp reads before writing)
         echo "# Netscape HTTP Cookie File" > "$tmp"
@@ -363,12 +364,16 @@ in
           --skip-download "https://www.youtube.com/watch?v=jNQXAC9IVRw" >/dev/null 2>&1 || true
 
         # Verify cookies were written, then push to PC
-        if [ "$(wc -l < "$tmp")" -gt 10 ]; then
-          scp -q "$tmp" pc:/home/max/.local/secrets/youtube-cookies.txt
-        else
+        if [ "$(wc -l < "$tmp")" -le 10 ]; then
           echo "Cookie export produced no data" >&2
+          log fail --reason "yt-dlp exported no cookies from Firefox"
           exit 1
         fi
+        if ! scp -q "$tmp" pc:/home/max/.local/secrets/youtube-cookies.txt; then
+          log fail --reason "copying the cookies to pc failed"
+          exit 1
+        fi
+        log ok
       '';
     };
   };
@@ -383,9 +388,88 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
+  # --- Instagram saved posts that need a login ---
+  # The posts the logged-out pass found unavailable, requested logged in as the
+  # account whose Instagram session max's Firefox holds. From the laptop because
+  # that session is used from here: from another IP it looks stolen to Instagram.
+  # The ledger and the media stay in pc's store; each run copies the ledger here,
+  # and carries back the media it fetched and the ledger lines it appended. The
+  # pace is what keeps the account from being locked: a few minutes per post and
+  # a small cap per day. The job is finite and mails once nothing is left.
+
+  systemd.user.services.instagram-saves = {
+    Unit = {
+      Description = "Download saved Instagram posts that need a login, a few a day";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      # 2 is a refused session and 1 a post that will be retried; the script
+      # records the refusal itself, and a run that breaks outright exits 3.
+      SuccessExitStatus = "1 2";
+      Environment = [
+        "PATH=${instagramPath}"
+        "SSH_AUTH_SOCK=${sshAuthSock}"
+      ];
+      ExecStart = pkgs.writeShellScript "instagram-saves" ''
+        set -uo pipefail
+        store=data/encrypted/instagram-saves # on pc, from its home
+        # Kept until carried: a run killed partway leaves it for the next one to carry first.
+        work=${home}/.cache/instagram-saves
+        log() { ${dotfiles}/bin/run-log instagram-saves "$@"; }
+        # The media before the ledger lines pc lacks, so a line on pc never names a file
+        # it lacks; a line is unique by its timestamp, so carrying twice adds nothing.
+        carry() {
+          [ -e "$work/ledger.tsv" ] || return 0
+          rsync -a --ignore-existing --exclude=/ledger.tsv --exclude=/saved.tsv --exclude=/pc-ledger.tsv \
+              "$work/" "pc:$store/" &&
+            rsync -a "pc:$store/ledger.tsv" "$work/pc-ledger.tsv" &&
+            { grep -vxFf "$work/pc-ledger.tsv" "$work/ledger.tsv" || [ $? = 1 ]; } |
+              ssh pc "cat >> $store/ledger.tsv" &&
+            rm -rf "$work"
+        }
+
+        ssh -o BatchMode=yes pc mountpoint -q data/encrypted
+        case $? in
+          0) ;;
+          255) log skip --reason "pc is not reachable"; exit 0 ;;
+          *) log skip --reason "pc's ~/data/encrypted is not mounted"; exit 0 ;;
+        esac
+        if ! carry; then
+          log fail --reason "carrying an earlier run's downloads in $work to pc:$store failed"; exit 3
+        fi
+        mkdir -p "$work"
+        if ! rsync -a "pc:$store/saved.tsv" "pc:$store/ledger.tsv" "$work/"; then
+          log fail --reason "copying the ledger from pc:$store failed"; exit 3
+        fi
+
+        ${secrets}/scripts/instagram-saves fetch "$work/saved.tsv" --dest "$work" --record \
+          --logged-in ${home}/.mozilla/firefox/default --limit 60 --pause 180 360
+        status=$?
+
+        if ! carry; then
+          log fail --reason "carrying this run's downloads to pc:$store failed; the next run carries them from $work"
+          exit 3
+        fi
+        exit "$status"
+      '';
+    };
+  };
+
+  systemd.user.timers.instagram-saves = {
+    Unit.Description = "Daily batch of the logged-in saved-post download";
+    Timer = {
+      OnCalendar = "*-*-* 10:00";
+      Persistent = true;
+      RandomizedDelaySec = "2h";
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
   # --- Talks playlist → library ---
 
-  # bin/yoink-playlist hands each new video to yoink-talk, which needs with-secrets, uv,
+  # `yoink playlist` (bin/yoink) hands each new video to yoink, which needs with-secrets, uv,
   # ffmpeg and claude; the wrapper in .nix-profile picks claude's login (see ownLogin).
   # ssh reaches pc, where the download goes when YouTube refuses the VPN's address.
   systemd.user.services.yoink-playlist = {
@@ -403,7 +487,7 @@ in
         ownLogin
         "SSH_AUTH_SOCK=${sshAuthSock}"
       ];
-      ExecStart = "${dotfiles}/bin/yoink-playlist ${secrets}/backup/yoink-playlists.txt --record";
+      ExecStart = "${dotfiles}/bin/yoink playlist ${secrets}/backup/yoink-playlists.txt --record";
     };
   };
 
@@ -447,7 +531,7 @@ in
   # mx's retros, run from the agents repo's checkout and checked every night: the workflow retro,
   # of the agents repo and every Claude Code session, then the repo retro of each repo on
   # ./repo-retros, one after another, each only when `retro --help`'s --after-merges says it is due.
-  # bin/workflow-retro says what each records. Persistent: a laptop asleep at 02:00 checks on
+  # `workflow-retro --help`, in mx's services/, says what each records. Persistent: a laptop asleep at 02:00 checks on
   # waking. The repo retros wait for the workflow retro to end.
   # Both are oneshots, which have no start timeout by default, so a wedged run would leave the unit
   # activating and every later night a silent no-op. On TERM the retro gives its stage a minute to
@@ -464,8 +548,8 @@ in
       Type = "oneshot";
       TimeoutStartSec = "12h"; # a real run takes an hour or two
       TimeoutStopSec = "3min";
-      Environment = [ "PATH=${retroPath}" ownLogin ];
-      ExecStart = "${dotfiles}/bin/workflow-retro ${home}/repos/github/MaxWolf-01/agents";
+      Environment = retroEnv;
+      ExecStart = "${agents}/mx/services/workflow-retro --run-log ${dotfiles}/bin/run-log ${agents}${placed}";
     };
   };
 
@@ -481,7 +565,7 @@ in
   # The weekly flake lock bump: bin/update-review builds every host with it and
   # has Claude rate it; the update dot shows the rating, and max applies it.
   # nix from the system profile, the claude wrapper from ~/.nix-profile (ownLogin),
-  # and the ssh agent for fetching master from GitHub.
+  # model-runs from mx/bin, which the review runs through, and the ssh agent for fetching master from GitHub.
   systemd.user.services.update-review = {
     Unit = {
       Description = "Bump the flake lock, build every host, and review it";
@@ -493,7 +577,7 @@ in
       TimeoutStartSec = "6h"; # every host's system builds twice, NVIDIA modules included
       Nice = 10;
       Environment = [
-        "PATH=${home}/.nix-profile/bin:${home}/.local/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/usr/bin:/bin"
+        "PATH=${home}/.nix-profile/bin:${home}/repos/github/MaxWolf-01/agents/mx/bin:${home}/.local/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/usr/bin:/bin"
         "SSH_AUTH_SOCK=${sshAuthSock}"
         ownLogin
       ];
@@ -510,6 +594,36 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
+  # What the agents' hours were for: Sonnet sorts a sample (`sort-purposes --help`), here because this host holds every
+  # machine's transcripts (sessionCopies.workerHosts). The hub's homepage starts the same unit at a press, and systemd
+  # starts no unit twice at once.
+  systemd.user.services.sort-purposes = {
+    Unit = {
+      Description = "Sort a sample of the agents' hours by purpose";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      TimeoutStartSec = "30min"; # a oneshot has none of its own, and a hung one would hold the button
+      Nice = 10;
+      Environment = [
+        "PATH=${home}/.nix-profile/bin:${home}/repos/github/MaxWolf-01/agents/mx/bin:${home}/.local/bin:/run/current-system/sw/bin:/usr/bin:/bin"
+        ownLogin
+      ];
+      ExecStart = "${dotfiles}/bin/sort-purposes --record";
+    };
+  };
+
+  systemd.user.timers.sort-purposes = {
+    Unit.Description = "Sort a sample of the agents' hours by purpose (Mondays 06:00)";
+    Timer = {
+      OnCalendar = "Mon *-*-* 06:00:00";
+      Persistent = true;
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
   systemd.user.services.repo-retros = {
     Unit = {
       Description = "Repo retros, each when it is due";
@@ -518,10 +632,10 @@ in
     };
     Service = {
       Type = "oneshot";
-      TimeoutStartSec = "${toString (2 * builtins.length repoRetros)}h"; # up to two hours a repo
+      TimeoutStartSec = "${toString ((if placeRetros then 4 else 2) * builtins.length repoRetros)}h"; # up to two hours a repo, and two more waiting for a worker host
       TimeoutStopSec = "3min";
-      Environment = [ "PATH=${retroPath}" ownLogin ];
-      ExecStart = "${dotfiles}/bin/workflow-retro --repos ${home}/repos/github/MaxWolf-01/agents";
+      Environment = retroEnv;
+      ExecStart = "${agents}/mx/services/workflow-retro --run-log ${dotfiles}/bin/run-log --repos ${dotfiles}/nix/home/repo-retros ${agents}${placed}";
     };
   };
 
@@ -913,6 +1027,110 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
+  # --- Phone app usage → the lifelog record ---
+  # ActivityWatch's sync folder, pulled from the phone the way whatsapp-mirror
+  # pulls its backup. What a run records, and what counts as a skip or a fail:
+  # `phone-usage-collect --help`.
+  # Five to the hour: ahead of jarvis-sync's :05, and clear of the other hourly
+  # jobs' minutes.
+
+  systemd.user.services.phone-usage-collect = {
+    Unit = {
+      Description = "Record the phone's app sessions and unlocks from ActivityWatch";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      Environment = [
+        "PATH=${phoneUsagePath}"
+        "SSH_AUTH_SOCK=${sshAuthSock}"
+      ];
+      ExecStart = "${secrets}/scripts/phone-usage-collect pull --record";
+      # A hung oneshot would make every later firing a silent no-op.
+      TimeoutStartSec = "10min";
+      Nice = 10;
+      IOSchedulingClass = "idle";
+    };
+  };
+
+  systemd.user.timers.phone-usage-collect = {
+    Unit.Description = "Phone usage collection (hourly)";
+    Timer = {
+      OnCalendar = "*:55:00";
+      Persistent = true;
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
+  # --- Location fixes → the lifelog record ---
+  # Every fix the location endpoint (secrets/location-endpoint) stored since the last
+  # pull. What a run records, and what counts as a skip or a fail:
+  # `locations-collect --help`. Fifty-two past: ahead of jarvis-sync's :05, and on a
+  # minute no other job takes.
+
+  systemd.user.services.locations-collect = {
+    Unit = {
+      Description = "Record the location endpoint's new fixes into the lifelog store";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      Environment = [ "PATH=${locationsPath}" ];
+      ExecStart = "${dotfiles}/bin/with-secrets location ${secrets}/scripts/locations-collect pull --record";
+      # A pull is a page per thousand fixes, each answered in seconds; a run this long has hung.
+      TimeoutStartSec = "10min";
+      Nice = 10;
+      IOSchedulingClass = "idle";
+    };
+  };
+
+  systemd.user.timers.locations-collect = {
+    Unit.Description = "Location fixes collection (hourly)";
+    Timer = {
+      OnCalendar = "*:52:00";
+      Persistent = true;
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
+  # --- The flat's air → the lifelog record ---
+  # The air monitor's readings pc holds, the broker's frames (../nixos/pc/qingping.nix)
+  # and what qingping-cloud-collect read from Qingping's cloud (qingping-cloud.nix),
+  # copied whole; what a run records, and what counts as a skip or a fail:
+  # `qingping-pull --help`. Forty-eight past: ahead of jarvis-sync's :05, and on a
+  # minute no other job takes.
+
+  systemd.user.services.qingping-pull = {
+    Unit = {
+      Description = "Copy the air monitor's readings from pc";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      Environment = [
+        "PATH=${phoneUsagePath}"
+        "SSH_AUTH_SOCK=${sshAuthSock}"
+      ];
+      ExecStart = "${secrets}/scripts/qingping-pull --record";
+      # A hung oneshot would make every later firing a silent no-op.
+      TimeoutStartSec = "10min";
+      Nice = 10;
+      IOSchedulingClass = "idle";
+    };
+  };
+
+  systemd.user.timers.qingping-pull = {
+    Unit.Description = "Air monitor readings from pc (hourly)";
+    Timer = {
+      OnCalendar = "*:48:00";
+      Persistent = true;
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
   # --- Officebuddy invoices → a scan-to-pay mail each ---
   # Reads the mirror's copy (above); what it mails and when: bin/officebuddy-invoice.
   # Daily is plenty against a 14-day payment term.
@@ -984,6 +1202,8 @@ in
   systemd.user.services.slack-archive-push = {
     Unit = {
       Description = "Copy the Slack archive to pc";
+      # timer-keep-old.nix covers only units a timer starts directly.
+      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" ];
       Wants = [ "network-online.target" ];
     };
@@ -1013,7 +1233,7 @@ in
 
   systemd.user.services.jarvis-sync = {
     Unit = {
-      Description = "Sync selected dirs to jarvis VPS (read-only mirror)";
+      Description = "Sync selected dirs to Jarvis (read-only mirror)";
       After = [ "network-online.target" ];
       Wants = [ "network-online.target" ];
     };
@@ -1037,9 +1257,9 @@ in
   };
 
   # --- Jarvis → hypervisor ---
-  # The VPS cannot open a connection to the laptop, so Jarvis leaves the
+  # Jarvis's machine cannot open a connection to the laptop, so he leaves the
   # hypervisor's messages in an outbox there, and this pulls them into the
-  # hypervisor's inbox. While the laptop sleeps, they wait on the VPS.
+  # hypervisor's inbox. While the laptop sleeps, they wait there.
 
   systemd.user.services.hv-fetch = {
     Unit = {
@@ -1066,7 +1286,7 @@ in
   # The offset makes pc alert first and this host stay quiet, so a healthy setup
   # notifies once. /usr/bin for journalctl: this host's own, not a nix build, so
   # it reads a journal written by the same systemd that wrote it. uv runs
-  # bin/hosts, which says which host runs each backup.
+  # mx's `hosts`, which says which host runs each backup.
 
   systemd.user.services.overdue-check = {
     Unit = {
@@ -1287,10 +1507,22 @@ Don't hibernate or suspend until then. The kernel logged: $line"
     Install.WantedBy = [ "default.target" ];
   };
 
+  # GNOME's own low-battery warning says neither that the laptop hibernates
+  # itself at UPower's action level nor when (docs/zephyrus.md, Battery).
+  systemd.user.services.battery-hibernate-warning = {
+    Unit.Description = "Warn at the low battery level when the laptop will hibernate";
+    Service.Environment = "PATH=${pkgs.glib.bin}/bin:${pkgs.libnotify}/bin:/usr/bin:/bin"; # busctl is Ubuntu's
+    Service.ExecStart = "${dotfiles}/bin/battery-hibernate-warning";
+    # Also retries a missing UPower config until `./setup critical_battery` writes it.
+    Service.Restart = "on-failure";
+    Service.RestartSec = 60;
+    Install.WantedBy = [ "default.target" ];
+  };
+
   # --- Tailnet Lock: keep Mullvad exit nodes signed ---
   # A user timer suffices here: zephylux grants max the tailscale operator role,
-  # which carries the write access `lock sign` needs. pc has no operator, so its
-  # equivalent is a root service in nix/nixos/pc/tailnet-lock.nix.
+  # which carries the write access `lock sign` needs. pc's equivalent is a system
+  # service running as max, in nix/nixos/pc/tailnet-lock.nix.
 
   systemd.user.services.tailnet-lock-sign = {
     Unit = {

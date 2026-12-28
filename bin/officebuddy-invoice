@@ -13,6 +13,12 @@ and the invoice PDF. An invoice it cannot read with certainty is mailed as
 unreadable instead, with no code, naming the message. Either way the message is
 then tagged officebuddy-mailed, so the next run leaves it alone.
 
+Anybody can send a mail, so a code is only made for the account the first invoice
+named, kept in ~/.local/state/officebuddy-invoice/iban. An invoice naming another
+one is mailed without a code; delete that file once you know the change is real.
+A mail whose From only mentions the invoice address, in its display name say, is
+no invoice.
+
 The tag lives in the notmuch index, which is rebuilt from the Maildir and so can
 lose it; --days bounds what a rebuilt index mails again.
 
@@ -51,6 +57,7 @@ UNIT = "officebuddy-invoice"
 TAG = "officebuddy-mailed"
 SENDER = "rechnung@buddy.at"
 BIN = Path(__file__).resolve().parent
+KNOWN_IBAN = Path.home() / ".local/state/officebuddy-invoice/iban"
 
 
 @dataclass
@@ -203,7 +210,7 @@ The invoice is attached.
 
 def unreadable_summary(mail: EmailMessage, message_id: str, why: str) -> tuple[str, str]:
     subject = f"⚠️ Officebuddy invoice unreadable: {mail['Subject']}"
-    body = f"""An invoice from {SENDER} could not be read, so it carries no payment code. Pay it by hand.
+    body = f"""An invoice from {SENDER} carries no payment code, for the reason below. Check it before you pay it by hand.
 
 Why:        {why}
 Subject:    {mail["Subject"]}
@@ -233,8 +240,27 @@ def id_term(message_id: str) -> str:
 def new_invoices(days: int) -> list[str]:
     since = int((datetime.now(timezone.utc) - timedelta(days=days)).timestamp())
     # A PDF sent as application/octet-stream still has a .pdf filename.
-    query = f"from:{SENDER} and (mimetype:application/pdf or attachment:pdf) and date:@{since}.. and not tag:{TAG}"
+    # Proton files a mail that fails its sender's authentication under Spam, and the mirror carries that folder too.
+    query = f"from:{SENDER} and not folder:Spam and (mimetype:application/pdf or attachment:pdf) and date:@{since}.. and not tag:{TAG}"
     return json.loads(notmuch("search", "--output=messages", "--format=json", "--sort=oldest-first", query))
+
+
+def from_sender(mail: EmailMessage) -> bool:
+    """Whether the mail's one From address is SENDER: notmuch's from: also matches a display name."""
+    return [a.addr_spec.lower() for header in mail.get_all("From", []) for a in header.addresses] == [SENDER]
+
+
+def check_account(iban: str) -> None:
+    known = KNOWN_IBAN.read_text().strip() if KNOWN_IBAN.exists() else iban
+    if iban != known:
+        raise Unreadable(f"it names the account {iban}, and the invoices before it {known}; "
+                         f"if Officebuddy confirms the change, delete {KNOWN_IBAN}")  # fmt: skip
+
+
+def remember_account(iban: str) -> None:
+    if not KNOWN_IBAN.exists():
+        KNOWN_IBAN.parent.mkdir(parents=True, exist_ok=True)
+        KNOWN_IBAN.write_text(iban + "\n")
 
 
 def pdfs(mail: EmailMessage) -> list[tuple[str, bytes]]:
@@ -259,12 +285,16 @@ class Outgoing:
     body: str
     inline: Path | None
     attach: Path | None
-    readable: bool
+    iban: str | None
+    """The account the code pays; None on an unreadable invoice, which has no code."""
 
 
-def prepare(message_id: str, work: Path) -> Outgoing:
+def prepare(message_id: str, work: Path) -> Outgoing | None:
+    """What to mail for a message, or None when it is not from SENDER."""
     mail = email.message_from_bytes(notmuch("show", "--format=raw", id_term(message_id)), policy=email.policy.default)
     assert isinstance(mail, EmailMessage)
+    if not from_sender(mail):
+        return None
     attach = None
     try:
         found = pdfs(mail)
@@ -275,11 +305,12 @@ def prepare(message_id: str, work: Path) -> Outgoing:
         attach = work / (name if re.fullmatch(r"[\w .-]+\.pdf", name, re.IGNORECASE) else "invoice.pdf")
         attach.write_bytes(content)
         invoice = parse(pdf_text(attach))
+        check_account(invoice.iban)
         qr = work / f"girocode-{invoice.number}.png"
         write_qr(epc_payload(invoice), qr)
     except Unreadable as e:
-        return Outgoing(*unreadable_summary(mail, message_id, str(e)), None, attach, readable=False)
-    return Outgoing(*summary(invoice), qr, attach, readable=True)
+        return Outgoing(*unreadable_summary(mail, message_id, str(e)), None, attach, iban=None)
+    return Outgoing(*summary(invoice), qr, attach, iban=invoice.iban)
 
 
 def send(out: Outgoing) -> int:
@@ -314,6 +345,9 @@ def run(args: Args) -> tuple[str, str | None, dict]:
             except RUN_ERRORS as e:
                 failures.append(f"{message_id}: {type(e).__name__}: {e}")
                 continue
+            if out is None:
+                print(f"{UNIT}: {message_id} only looks like it is from {SENDER}; left alone", file=sys.stderr)
+                continue
             if args.dry_run:
                 print(f"{out.subject}\n\n{out.body}")
                 continue
@@ -321,8 +355,10 @@ def run(args: Args) -> tuple[str, str | None, dict]:
                 undelivered += 1
                 failures.append(f"{message_id}: alert-send exited {code}")
                 continue
-        stats["mailed" if out.readable else "unreadable"] += 1
+        stats["mailed" if out.iban else "unreadable"] += 1
         try:
+            if out.iban:
+                remember_account(out.iban)
             notmuch("tag", f"+{TAG}", "--", id_term(message_id))
         except RUN_ERRORS as e:
             # Mailed but untagged: the next run mails it again, and this says why.

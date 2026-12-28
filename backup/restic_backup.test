@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # tier: full-path (restic, and this host's sshd)
+# runs outside the namespace: ssh, whose config files the namespace shows as owned by nobody
 # Drive backup/restic_backup.sh against throwaway repos and check what it does
 # with a repository probe that fails. Run it directly; no framework.
 #
@@ -81,10 +82,10 @@ password_command="cat $work/pw"
 backup_dirs_file="$work/dirs.txt"
 base_path="$work"
 compression="auto"
-keep_last="1"
-keep_daily="1"
-keep_weekly="1"
-keep_monthly="1"
+keep_within="10d"
+keep_within_daily="30d"
+keep_within_weekly="84d"
+keep_within_monthly="12m"
 CONF
 }
 
@@ -124,6 +125,19 @@ check "a missing repository still runs to a green backup" 0 "$(run_case missing)
 check "it was initialised" "yes" "$([ -f "$work/fresh-repo/config" ] && echo yes || cat "$work/out.txt")"
 check "the run is logged ok" ok "$(jq -r .outcome <<<"$(last_line missing)")"
 check "a green run sends nothing" "" "$(cat "$ALERTS_SENT")"
+
+# --- a copy off rsync.net is pruned after the run, by the config's durations; tests/rsyncnet/logins.test has rsync.net's
+
+write_config pruned "$work/pruned-repo"
+in_pruned() { restic --repo "$work/pruned-repo" --password-file "$work/pw" "$@" 2>/dev/null; }
+in_pruned init >/dev/null
+for when in "400 days ago 12:00" "20 days ago 09:00" "20 days ago 12:00" "3 days ago 09:00" "3 days ago 12:00"; do
+    in_pruned backup --time "$(date -d "$when" '+%F %T')" "$work/src" >/dev/null
+done
+check "a run into it goes through" 0 "$(run_case pruned)"
+check "it keeps every snapshot of the last days, a day's last one after that, and none past every duration" \
+    "$(for when in "20 days ago 12:00" "3 days ago 09:00" "3 days ago 12:00"; do date -d "$when" '+%FT%H:%M'; done)" \
+    "$(in_pruned snapshots --json | jq -r '.[].time[:16]' | head -n -1)"
 
 # --- 4. an existing repository under an exclusive lock left by a dead run
 #
@@ -348,6 +362,11 @@ real_restic=$(command -v restic)
 cat >"$work/stub/restic" <<STUB
 #!/usr/bin/env bash
 if [ "\$1" = check ] && [ -e "$work/drop-the-check" ]; then
+    if [ -s "$work/drop-the-check" ]; then
+        cat "$work/drop-the-check" >&2
+        rm "$work/drop-the-check"
+        exit 1
+    fi
     rm "$work/drop-the-check"
     echo "subprocess ssh: Read from remote host backup.example.net: Connection reset by peer" >&2
     echo "Load(<data/e3720a11f6>, 16959570, 0) failed: ssh command exited: exit status 255" >&2
@@ -372,6 +391,19 @@ check "but what dropped it, in ssh's words" \
 check "and the output kept" \
     "yes" "$([ -s "$(jq -r .stats.check_log <<<"$line")" ] && echo yes || echo no)"
 check "it sends nothing" "" "$(cat "$ALERTS_SENT")"
+
+# The same over rclone, as restic 0.20.0 printed it with its ssh killed mid-check.
+cat >"$work/drop-the-check" <<'LOG'
+rclone: Timeout, server backup.example.net not responding.
+Load(<data/241106289f>, 18671533, 0) failed: rclone stdio connection already closed
+The repository is damaged and must be repaired.
+Fatal: repository contains errors
+LOG
+check "so does one dropped over rclone" "0 ok null" \
+    "$(run_case dropped) $(jq -r '.outcome + " " + (.stats.check | tostring)' <<<"$(last_line dropped)")"
+check "in ssh's words too" "Timeout, server backup.example.net not responding." \
+    "$(jq -r .stats.check_interrupted <<<"$(last_line dropped)")"
+check "and sends nothing either" "" "$(cat "$ALERTS_SENT")"
 check "a check that passes carries no interruption" \
     null "$(jq -r .stats.check_interrupted <<<"$(last_line missing)")"
 rm -f "$work/stub/restic"
@@ -398,5 +430,53 @@ check "and is a failure" fail "$(jq -r .outcome <<<"$(last_line nokeypath)")"
 check "whose run log names the missing variable" "SOPS_AGE_KEY_FILE is not set" \
     "$(jq -r .reason <<<"$(last_line nokeypath)")"
 export SOPS_AGE_KEY_FILE="$saved_key"
+
+# --- the read-back another host makes, started once the run is done
+#
+# A conf naming read_back_host has the run start that host's <unit>-check over
+# ssh after its own check. A stub ssh stands in for the host: it records what it
+# was asked and answers as the case needs. Only for these cases, because the
+# unreachable probe above runs the real one.
+
+: >"$ALERTS_SENT"
+cat >"$work/stub/ssh" <<STUB
+#!/usr/bin/env bash
+echo "\$*" >>"$work/ssh-calls"
+echo ssh >>"$work/calls"
+[ -z "\${SSH_STUB_REFUSE:-}" ] || { echo "ssh: connect to host pc port 22: Connection refused" >&2; exit 255; }
+STUB
+chmod +x "$work/stub/ssh"
+# And a restic that notes each command in the same log, so the order shows.
+real_restic=$(command -v restic)
+cat >"$work/stub/restic" <<STUB
+#!/usr/bin/env bash
+echo "restic \$*" >>"$work/calls"
+exec "$real_restic" "\$@"
+STUB
+chmod +x "$work/stub/restic"
+
+write_config readback "$work/fresh-repo"
+echo 'read_back_host="pc"' >>"$work/readback/case.conf"
+check "a run that starts a read-back exits 0" 0 "$(run_case readback)"
+check "it asks the host to start the check unit without waiting for it" yes \
+    "$(grep -q ' pc systemctl --user start --no-block readback-case-check$' "$work/ssh-calls" && echo yes || cat "$work/ssh-calls")"
+check "and its run log says so" "started readback-case-check on pc" "$(jq -r .stats.read_back <<<"$(last_line readback)")"
+check "only once the run's last restic command, its check, has ended" "yes ssh" \
+    "$(awk '/^ssh$/ { print (prev ~ /^restic (.* )?check( |$)/ ? "yes" : prev) } { prev = $0 }' "$work/calls") $(tail -1 "$work/calls")"
+
+SSH_STUB_REFUSE=1 run_case readback >/dev/null
+line=$(last_line readback)
+check "a host that cannot be reached leaves the backup ok" ok "$(jq -r .outcome <<<"$line")"
+check "and its run log names why the read-back did not start" \
+    "could not start readback-case-check on pc: ssh: connect to host pc port 22: Connection refused" \
+    "$(jq -r .stats.read_back <<<"$line")"
+check "and nothing is sent" "" "$(cat "$ALERTS_SENT")"
+
+: >"$work/ssh-calls"
+write_config noreadback "$work/fresh-repo"
+run_case noreadback >/dev/null
+check "a conf naming no host starts no read-back" "" "$(cat "$work/ssh-calls")"
+check "and its run log carries none" null "$(jq -r .stats.read_back <<<"$(last_line noreadback)")"
+rm -f "$work/stub/ssh" "$work/stub/restic"
 
 finish

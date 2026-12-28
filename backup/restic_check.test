@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# tier: full-path (restic)
+# runs outside the namespace: ssh, whose config files the namespace shows as owned by nobody
+# Drive backup/restic_check.sh against throwaway repositories: a sound one
+# passes in silence, a damaged one notifies, and a check that could not happen
+# (another run's lock, a target that cannot be reached) is a skip, not damage. Run it directly; no framework.
+
+set -uo pipefail
+
+script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/restic_check.sh"
+. "$(dirname "${BASH_SOURCE[0]}")/../tests/check.sh"
+needs restic jq ssh-agent
+
+work=$(mktemp -d)
+# Its own agent holding its own key, so the sftp cases get past the agent gate
+# whatever the caller's session holds.
+eval "$(ssh-agent -a "$work/agent.sock" -s)" >/dev/null
+agent_pid=$SSH_AGENT_PID
+trap 'kill $(jobs -p) "$agent_pid" 2>/dev/null; rm -rf "$work"' EXIT
+ssh-keygen -q -t ed25519 -N "" -C restic-check-test -f "$work/key"
+ssh-add "$work/key" 2>/dev/null
+
+export HOME="$work/home"
+export RUN_LOG_DIR="$work/runs"
+export SOPS_AGE_KEY_FILE="$work/age-key.txt"
+export PATH="$work/stub:$PATH"
+mkdir -p "$HOME/.dotfiles/secrets/monitoring" "$work/stub" "$work/src" "$work/working"
+touch "$SOPS_AGE_KEY_FILE"
+printf 'testpw\n' >"$work/pw"
+head -c 200000 /dev/urandom >"$work/src/a.bin"
+
+# Alerts go through the real bin/alert-send onto a stub curl, as in
+# restic_backup.test: each one leaves its subject in $ALERTS_SENT.
+cat >"$HOME/.dotfiles/secrets/monitoring/alert.conf" <<'CONF'
+smtp_url="smtp://localhost:587"
+smtp_user="test@example.invalid"
+password_command="echo test-token"
+mail_from="test@example.invalid"
+mail_to="test@example.invalid"
+CONF
+cat >"$work/stub/curl" <<'STUB'
+#!/usr/bin/env bash
+prev=""
+for a in "$@"; do
+    [ "$prev" = "--upload-file" ] && sed -n 's/^Subject: =?UTF-8?B?\(.*\)?=$/\1/p' "$a" | base64 -d >>"$ALERTS_SENT"
+    prev="$a"
+done
+exit 0
+STUB
+chmod +x "$work/stub/curl"
+export ALERTS_SENT="$work/alerts.log"
+: >"$ALERTS_SENT"
+
+repo="$work/repo"
+restic init --repo "$repo" --password-file "$work/pw" >/dev/null 2>&1
+restic backup --repo "$repo" --password-file "$work/pw" "$work/src" >/dev/null 2>&1
+
+# The config's directory and stem make the unit: working/pc.conf is working-pc-check.
+# 100 %, so the damaged pack below is read whichever packs a subset would draw.
+conf="$work/working/pc.conf"
+cat >"$conf" <<CONF
+repo_path="sftp:pc:/nowhere"
+repo_path_local="$repo"
+password_command="cat $work/pw"
+read_back_data="100%"
+CONF
+
+last_line() { tail -1 "$RUN_LOG_DIR/working-pc-check.jsonl" 2>/dev/null; }
+
+# --- a sound repository
+
+"$script" "$conf" >"$work/out.txt" 2>&1
+check "a sound repository exits 0" 0 "$?"
+check "and is logged ok as working-pc-check" ok "$(jq -r .outcome <<<"$(last_line)")"
+check "with what it read" "100% of data" "$(jq -r .stats.check_scope <<<"$(last_line)")"
+check "and sends nothing" "" "$(cat "$ALERTS_SENT")"
+
+# --- a repository reached by repo_path, as xmg19's is from pc
+
+cat >"$work/working/xmg19.conf" <<CONF
+repo_path="$repo"
+password_command="cat $work/pw"
+read_back_data="100%"
+CONF
+"$script" "$work/working/xmg19.conf" >"$work/out.txt" 2>&1
+check "a config with no repo_path_local reads repo_path" ok \
+    "$(jq -r .outcome <<<"$(tail -1 "$RUN_LOG_DIR/working-xmg19-check.jsonl")")"
+
+# --- a target that cannot be reached: nothing listens on the port
+
+cat >"$work/working/away.conf" <<CONF
+repo_path="sftp://max@127.0.0.1:2222//tmp/does-not-matter"
+password_command="cat $work/pw"
+read_back_data="1%"
+CONF
+"$script" "$work/working/away.conf" >"$work/out.txt" 2>&1
+check "an unreachable target exits 0" 0 "$?"
+line=$(tail -1 "$RUN_LOG_DIR/working-away-check.jsonl")
+check "and is a skip naming it" yes \
+    "$(jq -r 'if .outcome == "skip" and (.reason | test("^target unreachable")) then "yes" else tostring end' <<<"$line")"
+check "that sends nothing" "" "$(cat "$ALERTS_SENT")"
+
+# --- another run holds the exclusive lock
+#
+# A real restic holds it: `key passwd` locks before it reads the new password,
+# and reads it from a fifo, so the test decides when it lets go.
+
+mkfifo "$work/new-password"
+restic --repo "$repo" --password-file "$work/pw" key passwd --new-password-file "$work/new-password" >/dev/null 2>&1 &
+holder=$!
+deadline=$(( $(date +%s) + 60 ))
+# restic writes a lock under a -tmp- name and renames it once it is whole.
+until ls "$repo/locks/" 2>/dev/null | grep -qv -- -tmp-; do
+    [ "$(date +%s)" -lt "$deadline" ] || { fail "the holder took the lock" "$(ls -la "$repo/locks" 2>&1)"; finish; }
+    sleep 0.2
+done
+
+"$script" "$conf" >"$work/out.txt" 2>&1
+check "a locked repository exits 0" 0 "$?"
+check "and is a skip, not damage" "repository locked by another run" "$(jq -r 'select(.outcome == "skip") | .reason' <<<"$(last_line)")"
+check "that sends nothing" "" "$(cat "$ALERTS_SENT")"
+cat "$work/pw" >"$work/new-password"
+wait "$holder"
+
+# --- a damaged pack
+
+pack=$(find "$repo/data" -type f | head -1)
+chmod u+w "$pack"
+printf 'X' | dd of="$pack" bs=1 seek=100 conv=notrunc status=none
+"$script" "$conf" >"$work/out.txt" 2>&1
+check "a damaged repository exits 1" 1 "$?"
+check "and is logged fail" fail "$(jq -r .outcome <<<"$(last_line)")"
+check "naming what was read" "100% of data integrity check failed" "$(jq -r .reason <<<"$(last_line)")"
+check "and notifies, naming the unit" "⚠️ working-pc-check - Integrity Check Failed" "$(cat "$ALERTS_SENT")"
+check "and the run log says the alert was delivered" delivered "$(jq -r .stats.alert <<<"$(last_line)")"
+
+# --- the link to the repository drops under the check
+#
+# restic 0.19.1 never reconnects and calls everything after that unreadable;
+# the lines it prints then, from restic_backup.test's case of the same.
+
+real_restic=$(command -v restic)
+cat >"$work/stub/restic" <<STUB
+#!/usr/bin/env bash
+case " \$* " in
+    *" check "*) echo "subprocess ssh: Connection to xmg19 closed by remote host."
+                 echo "ssh command exited: exit status 255"; exit 1 ;;
+esac
+exec "$real_restic" "\$@"
+STUB
+chmod +x "$work/stub/restic"
+: >"$ALERTS_SENT"
+"$script" "$conf" >"$work/out.txt" 2>&1
+check "a dropped link exits 0" 0 "$?"
+check "and is a skip naming it, not damage" yes \
+    "$(jq -r 'if .outcome == "skip" and (.reason | test("^interrupted: ssh command exited")) then "yes" else tostring end' <<<"$(last_line)")"
+check "that sends nothing" "" "$(cat "$ALERTS_SENT")"
+rm "$work/stub/restic"
+
+# --- an ssh agent that holds no key yet, as on every boot of pc
+
+ssh-agent -a "$work/empty-agent.sock" -s >"$work/empty-agent.env"
+empty_agent_pid=$(sed -n 's/^SSH_AGENT_PID=\([0-9]*\);.*/\1/p' "$work/empty-agent.env")
+SSH_AUTH_SOCK="$work/empty-agent.sock" "$script" "$work/working/away.conf" >"$work/out.txt" 2>&1
+check "an empty agent exits 0" 0 "$?"
+check "and is a skip naming the key" "ssh agent holds no key" \
+    "$(jq -r 'select(.outcome == "skip") | .reason' <<<"$(tail -1 "$RUN_LOG_DIR/working-away-check.jsonl")")"
+check "that sends nothing" "" "$(cat "$ALERTS_SENT")"
+kill "$empty_agent_pid" 2>/dev/null
+
+# --- a check that never reaches the data is not damage
+
+: >"$ALERTS_SENT"
+cat >"$work/working/nowhere.conf" <<CONF
+repo_path="$work/no-repo-here"
+password_command="cat $work/pw"
+read_back_data="1%"
+CONF
+"$script" "$work/working/nowhere.conf" >"$work/out.txt" 2>&1
+check "a missing repository exits 1" 1 "$?"
+check "and its run log names it, not damage" "no repository at $work/no-repo-here" \
+    "$(jq -r .reason <<<"$(tail -1 "$RUN_LOG_DIR/working-nowhere-check.jsonl")")"
+check "and it notifies as a failed check" "❌ working-nowhere-check - Check Failed" "$(cat "$ALERTS_SENT")"
+
+: >"$ALERTS_SENT"
+printf 'not-the-password\n' >"$work/wrong-pw"
+sed "s|cat $work/pw|cat $work/wrong-pw|" "$conf" >"$work/working/wrongpw.conf"
+"$script" "$work/working/wrongpw.conf" >"$work/out.txt" 2>&1
+check "a wrong password exits 1" 1 "$?"
+check "and its run log names it, not damage" "wrong password for $repo" \
+    "$(jq -r .reason <<<"$(tail -1 "$RUN_LOG_DIR/working-wrongpw-check.jsonl")")"
+
+: >"$ALERTS_SENT"
+SSH_AUTH_SOCK="$work/no-agent-here" "$script" "$work/working/away.conf" >"$work/out.txt" 2>&1
+check "an sftp repository with no ssh agent exits 1" 1 "$?"
+check "and its run log names the agent, not damage" "no ssh agent at $work/no-agent-here" \
+    "$(jq -r .reason <<<"$(tail -1 "$RUN_LOG_DIR/working-away-check.jsonl")")"
+
+# --- a config that names no subset to read
+
+grep -v read_back_data "$conf" >"$work/working/bare.conf"
+: >"$ALERTS_SENT"
+"$script" "$work/working/bare.conf" >"$work/out.txt" 2>&1
+check "a config without read_back_data exits 1" 1 "$?"
+check "and its run log names the variable" "missing config variable read_back_data" \
+    "$(jq -r .reason <<<"$(tail -1 "$RUN_LOG_DIR/working-bare-check.jsonl")")"
+check "and it notifies" "❌ working-bare-check - Check Failed" "$(cat "$ALERTS_SENT")"
+
+# --- the age key still encrypted
+
+rm "$SOPS_AGE_KEY_FILE"
+: >"$ALERTS_SENT"
+"$script" "$conf" >"$work/out.txt" 2>&1
+check "a locked age key exits 0" 0 "$?"
+check "and is a skip" skip "$(jq -r .outcome <<<"$(last_line)")"
+check "that sends nothing" "" "$(cat "$ALERTS_SENT")"
+
+finish

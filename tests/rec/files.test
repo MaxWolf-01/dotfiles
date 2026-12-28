@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+# tier: fast
+"""Drive bin/rec against a made-up microphone, without waiting on the clock. Run it directly; no framework.
+
+The promises here: the best microphone plugged in is taken, a USB one over the laptop's own, and none whose device
+says nothing is plugged into it, such as the dock's empty headset jack; a second rec while one
+runs starts nothing and says so; rec status exits 1 when nothing runs; rec add takes a file in unchanged, and once
+however often it is added; a phone recording starts when its name says, else its length before its tag; rec ls reads for a person and for a program, and rec
+path finds a recording; a recording whose recorder was killed is closed with the files it left.
+The recording itself, in real time, is tests/rec/recording.test.
+"""
+
+import hashlib
+import json
+import os
+import pty
+import re
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from stage import AT_HOME, BLUETOOTH, DOCK_HEADSET, EMPTY_DOCK, LAPTOP, RODE, SPEAKERS, Stage, described  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from check import BIN, check, finish, needs  # noqa: E402
+
+needs("ffmpeg", "ffprobe")
+
+
+def tone(path: Path, seconds: float, *metadata: str) -> Path:
+    """An audio file; an .m4a keeps every tag given, as Android's own recorder writes them."""
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", f"sine=f=440:r=44100:d={seconds}",
+                    *[a for m in metadata for a in ("-metadata", m)],
+                    *(["-movflags", "use_metadata_tags"] if path.suffix == ".m4a" else []), str(path)], check=True)
+    return path
+
+
+def at(iso: str) -> float:
+    return datetime.fromisoformat(iso).timestamp()
+
+
+def near(expected: float, actual: float) -> float:
+    """0 where two times agree to the millisecond a recording.json keeps, else how far apart they are."""
+    return 0 if abs(expected - actual) < 0.002 else actual - expected
+
+
+# --- the microphone
+
+plugged = {
+    "the laptop's own, the dock's empty jack and the RØDE, as pw-dump lists them": (AT_HOME + RODE, RODE),
+    "the RØDE listed first": (RODE + AT_HOME, RODE),
+    "a headset in the dock and the RØDE": (SPEAKERS + LAPTOP + DOCK_HEADSET + RODE, RODE),
+    "the RØDE and then a headset in the dock": (SPEAKERS + LAPTOP + RODE + DOCK_HEADSET, RODE),
+    "a headset in the dock": (SPEAKERS + LAPTOP + DOCK_HEADSET, DOCK_HEADSET),
+    "the RØDE and a Bluetooth headset": (AT_HOME + BLUETOOTH + RODE, RODE),
+    "a Bluetooth headset": (AT_HOME + BLUETOOTH, BLUETOOTH),
+    "nothing plugged in but the dock": (AT_HOME, LAPTOP),
+}
+for plugged_in, (nodes, mic) in plugged.items():
+    expected = described(mic)
+    stage = Stage(nodes)
+    started = stage.rec()
+    check(f"with {plugged_in}, rec says it records {expected}", True, expected in started.stdout)
+    check(f"with {plugged_in}, rec status names {expected}", expected,
+          json.loads(stage.rec("status", "--json").stdout)["microphone"])
+    stage.rec("stop")
+
+stage = Stage(SPEAKERS + EMPTY_DOCK)
+refused = stage.rec()
+check("with no microphone but the dock's empty jack, rec starts nothing and says so", (1, "rec: no microphone is plugged in\n"),
+      (refused.returncode, refused.stderr))
+check("with no microphone, no recording is made", [], stage.recordings())
+
+# --- one recording at a time
+
+stage = Stage(AT_HOME)
+check("rec status exits 1 when nothing runs", (1, "no recording runs\n"), (stage.rec("status").returncode,
+                                                                          stage.rec("status").stdout))
+first = stage.rec()
+second = stage.rec()
+check("a second rec while one runs fails", 1, second.returncode)
+check("a second rec says which recording runs", True, second.stderr.startswith("rec: recording ") and
+      "nothing new was started" in second.stderr)
+check("a second rec makes no second recording", 1, len(stage.recordings()))
+check("a running recording stays open in rec ls", None, stage.recordings()[0]["end"])
+check("rec status exits 0 while one runs", 0, stage.rec("status", "--quiet").returncode)
+stopped = stage.rec("stop")
+check("rec stop ends it, and says so", (0, True), (stopped.returncode, stopped.stdout.startswith("stopped ")))
+check("a stopped recording has an end", True, stage.recordings()[0]["end"] is not None)
+check("rec status exits 1 once it ended", 1, stage.rec("status", "--quiet").returncode)
+check("rec stop with nothing running exits 1", 1, stage.rec("stop").returncode)
+
+# --- rec add
+
+stage = Stage(AT_HOME)
+tagged = tone(stage.root / "Recording_0412.m4a", 2.5, "creation_time=2026-12-19T18:04:12.000000Z")
+before = (hashlib.sha256(tagged.read_bytes()).hexdigest(), tagged.stat().st_mtime_ns)
+added = stage.rec("add", str(tagged))
+again = stage.rec("add", str(tagged))
+check("rec add leaves the file as it was", before, (hashlib.sha256(tagged.read_bytes()).hexdigest(),
+                                                    tagged.stat().st_mtime_ns))
+check("adding the same file twice succeeds", (0, 0), (added.returncode, again.returncode))
+[recording] = stage.recordings()
+check("adding the same file twice makes one recording", 1, len(stage.recordings()))
+check("an added file's start is its creation_time tag", at("2026-12-19T18:04:12Z"), at(recording["start"]))
+check("an added file's machine defaults to the phone", "phone", recording["machine"])
+check("an added file's id is its start, on the local clock, and machine", "2026-12-19-190412-phone", recording["id"])
+check("an added file's length is the audio's", 2.5, round(recording["files"][0]["seconds"], 2))
+check("an added recording has ended", at("2026-12-19T18:04:14.5Z"), at(recording["end"]))
+check("an added file is copied in unchanged", before[0],
+      hashlib.sha256((Path(stage.rec("path", recording["id"]).stdout.strip()) / tagged.name).read_bytes()).hexdigest())
+
+phone = Stage(AT_HOME)
+
+
+def from_phone(name: str, seconds: float, ended: str, *tags: str) -> dict:
+    """The recording rec add makes of a file an Android phone wrote, tagged with when it ended."""
+    before = {r["id"] for r in phone.recordings()}
+    phone.rec("add", str(tone(phone.root / name, seconds, f"creation_time={ended}", "com.android.version=17", *tags)))
+    [new] = [r for r in phone.recordings() if r["id"] not in before]
+    return new
+
+
+# "Voice 261129_134527.m4a", 138.7 min, was tagged 2026-11-29T15:04:15Z: Android tags a recording when it ends.
+check("an Android phone's file starts its length before its creation_time tag", "2026-12-19-190412-phone",
+      from_phone("Recording_0413.m4a", 1.5, "2026-12-19T18:04:14.000000Z")["id"])
+# "Voice 261212_122114.m4a" holds 9.5 min and was tagged 27 min after the start its name gives.
+paused = from_phone("Voice 261219_122114.m4a", 2.0, "2026-12-19T11:48:18.000000Z")
+check("a phone recording paused on the way starts when its name says, to the second", ("2026-12-19-122114-phone", at("2026-12-19T11:21:14Z")),
+      (paused["id"], at(paused["start"])))
+check("and ends when its tag says", at("2026-12-19T11:48:18Z"), at(paused["end"]))
+check("a suffix a copy was given leaves the start its name says", "2026-12-19-162526-phone",
+      from_phone("Voice 261219_162526 - SEMF1.m4a", 2.5, "2026-12-19T16:50:30.000000Z")["id"])
+check("a name read on the phone's clock abroad is the start there", at("2026-12-19T15:00:00Z"),
+      at(from_phone("Voice 261219_100000.m4a", 3.0, "2026-12-19T15:20:00.000000Z", "com.samsung.android.utc_offset=-0500")["start"]))
+# 8 of max's 12 were not paused: name and tag agree but for the second each drops.
+check("a phone recording that was not paused starts when its name says", "2026-12-19-201500-phone",
+      from_phone("Voice 261219_201500.m4a", 2.5, "2026-12-19T19:15:02.000000Z")["id"])
+check("a name later than the tag allows is not the start", at("2026-12-19T17:00:00Z"),
+      at(from_phone("Voice 261219_180005.m4a", 4.0, "2026-12-19T17:00:04.000000Z")["start"]))
+
+untagged = tone(stage.root / "memo.flac", 1.5)
+written = at("2026-12-19T10:00:00Z")
+os.utime(untagged, (written, written))
+stage.rec("add", str(untagged), "--from", "watch")
+memo = next(r for r in stage.recordings() if r["machine"] == "watch")
+check("an untagged file starts when it was last written, less its length", 0, near(written - 1.5, at(memo["start"])))
+moved = stage.root / "memo (1).flac"
+moved.write_bytes(untagged.read_bytes())
+again = stage.rec("add", str(moved), "--from", "watch")
+check("the same audio added again under another name and time makes no second recording", (0, 2),
+      (again.returncode, len(stage.recordings())))
+
+# --- rec ls and rec path
+
+listing = stage.rec("ls").stdout.splitlines()
+check("rec ls prints one line per recording, oldest first", [memo["id"], recording["id"]],
+      [line.split("\t")[0] for line in listing])
+check("rec ls shows when a recording started and ended", "2026-12-19 10:59 to 2026-12-19 11:00", listing[0].split("\t")[1])
+check("rec ls shows a recording's length", "0:00:02", listing[1].split("\t")[2])
+
+
+def on_a_terminal(stage: Stage, *args: str) -> list[str]:
+    """What rec prints to a terminal, its colours taken out."""
+    reader, writer = pty.openpty()
+    subprocess.run([str(BIN / "rec"), *args], env=stage.env,
+                   stdout=writer, stderr=subprocess.DEVNULL, timeout=60)
+    os.close(writer)
+    out = b""
+    while True:
+        try:
+            chunk = os.read(reader, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out += chunk
+    os.close(reader)
+    return re.sub(r"\x1b\[[0-9;]*m", "", out.decode()).splitlines()
+
+
+table = on_a_terminal(stage, "ls")
+check("on a terminal, rec ls lines its columns up", [memo["id"], recording["id"]], [line.split("  ")[0] for line in table[:2]])
+check("on a terminal, rec ls ends with how many recordings hold how long", "2 recordings, 0:00:04", table[-1].strip())
+one = Stage(AT_HOME)
+one.rec("add", str(untagged))
+check("on a terminal, rec ls counts one recording as one", "1 recording, 0:00:01", on_a_terminal(one, "ls")[-1].strip())
+check("rec path prints a recording's folder", str(stage.data / memo["id"]), stage.rec("path", memo["id"]).stdout.strip())
+check("rec path of an unknown id exits 1", 1, stage.rec("path", "2020-01-01-000000-nowhere").returncode)
+
+# --- a recording whose recorder was killed
+
+stage = Stage(AT_HOME)
+folder = stage.data / "2026-12-19-190412-zephylux"
+folder.mkdir(parents=True)
+tone(folder / "0001.flac", 1.0)
+tone(folder / "0002.flac", 0.75)
+(folder / "recording.json").write_text(
+    '{"id": "2026-12-19-190412-zephylux", "machine": "zephylux", "microphone": "RØDE Wireless MICRO", '
+    '"start": "2026-12-19T19:04:12.000+01:00", "end": null, '
+    '"files": [{"file": "0001.flac", "start": "2026-12-19T19:04:12.000+01:00", "seconds": 1.0}]}')
+killed = os.stat(folder / "0002.flac").st_mtime
+[closed] = stage.recordings()
+check("a killed recording lists the file it was writing, with its length",
+      ["0001.flac", "0002.flac", 0.75], [f["file"] for f in closed["files"]] + [closed["files"][1]["seconds"]])
+check("that file's start is when it was last written, less its length", 0,
+      near(killed - 0.75, at(closed["files"][1]["start"])))
+check("a killed recording ends where its last file does", 0, near(killed, at(closed["end"])))
+
+finish()

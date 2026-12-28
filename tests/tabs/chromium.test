@@ -1,0 +1,168 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: full-path (nix, xvfb-run, Chromium and Brave)
+# /// script
+# requires-python = ">=3.11"
+# ///
+"""Drive bin/tabs against Chromium and Brave as Home Manager installs them, built from this checkout: the wrapped
+browser, which loads desktop/tabs-chromium, and its native messaging host, linked where Home Manager links it, in a
+home of its own, on a virtual display, with pages of known titles. Run it directly; no framework.
+
+Example:
+
+    tests/tabs/chromium.test
+"""
+
+import json
+import os
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.dont_write_bytecode = True  # ports.py sits in the checkout
+from check import check, finish, needs, settles, uv_homes
+from ports import reachable, tree
+
+REPO = Path(__file__).resolve().parents[2]
+CLI = REPO / "bin" / "tabs"
+PAGES = ["Alpha", "Beta", "Gamma", "Délta"]
+CONFIG = {"chromium": ".config/chromium", "brave": ".config/BraveSoftware/Brave-Browser"}
+"""Each browser's configuration directory, under which Home Manager links the native messaging hosts."""
+
+
+def build(attribute: str) -> Path:
+    """A store path of zephyrus's Home Manager configuration, built from the checkout as it stands."""
+    expr = f'let p = (builtins.getFlake "git+file://{REPO}").homeConfigurations.zephyrus.config.programs; in {attribute}'
+    return Path(subprocess.run(["nix", "build", "--no-link", "--print-out-paths", "--impure", "--expr", expr],
+                               check=True, capture_output=True, text=True).stdout.strip())
+
+
+def start(browser: str, package: Path, home: Path, urls: list[str]) -> subprocess.Popen:
+    log = (home / f"{browser}.log").open("a")
+    return subprocess.Popen(["xvfb-run", "-a", str(package / "bin" / browser), "--no-first-run",
+                             "--no-default-browser-check", "--ozone-platform=x11", *urls],
+                            env={**os.environ, "HOME": str(home)}, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                            start_new_session=True)
+
+
+def stop(running: subprocess.Popen) -> None:
+    """The browser and its display, all of its session."""
+    try:
+        os.killpg(running.pid, signal.SIGTERM)
+        running.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        os.killpg(running.pid, signal.SIGKILL)
+        running.wait()
+    except ProcessLookupError:
+        pass
+
+
+needs("nix", "xvfb-run")
+with tempfile.TemporaryDirectory() as tmp:
+    scratch = Path(tmp)
+    pages = scratch / "pages"
+    pages.mkdir()
+    urls = []
+    for i, title in enumerate(PAGES):
+        (pages / f"page{i}.html").write_text(f"<meta charset=utf-8><title>{title}</title>{title}")
+        urls.append((pages / f"page{i}.html").as_uri())
+
+    for browser, letter in (("chromium", "c"), ("brave", "b")):
+        package = build(f"p.{browser}.finalPackage")
+        manifests = build(f"builtins.head p.{browser}.nativeMessagingHosts") / "etc/chromium/native-messaging-hosts"
+        home = scratch / browser
+        hosts = home / CONFIG[browser] / "NativeMessagingHosts"
+        hosts.mkdir(parents=True)
+        for manifest in manifests.iterdir():
+            (hosts / manifest.name).symlink_to(manifest)
+        env = {**os.environ, "HOME": str(home), **uv_homes()}
+        name = browser.capitalize()
+
+        def tabs_cli(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run([str(CLI), *args], env=env, capture_output=True, text=True, timeout=60)
+
+        def tabs() -> list[dict]:
+            return json.loads(tabs_cli("list", "--json").stdout or "[]")
+
+        def titles() -> list[str]:
+            return [t["title"] for t in tabs()]
+
+        running = start(browser, package, home, urls)
+        try:
+            sock = home / ".local/state/tabs" / browser / "socket"
+            settles(f"{name}: the socket appears once the browser has started", True, sock.exists, within=60)
+            settles(f"{name}: every page opened is listed, in order", PAGES, titles, within=30)
+
+            mode = sock.stat().st_mode
+            check(f"{name}: the channel is a Unix socket only its owner can open", (True, 0o600),
+                  (stat.S_ISSOCK(mode), stat.S_IMODE(mode)))
+            check(f"{name}: its directory is its owner's alone", 0o700, stat.S_IMODE(sock.parent.stat().st_mode))
+            check(f"{name}: the browser and its host open no port another process could reach", [],
+                  reachable(tree(running.pid)))
+
+            first = {t["title"]: t for t in tabs()}
+            ids = {title: first[title]["id"] for title in PAGES}
+            check(f"{name}: every tab has an id of its own, naming the browser", (len(PAGES), {letter}),
+                  (len(set(ids.values())), {i[0] for i in ids.values()}))
+            check(f"{name}: each tab lists its page's URL and the browser", (urls, {browser}),
+                  ([first[t]["url"] for t in PAGES], {t["browser"] for t in first.values()}))
+            alpha, beta, gamma, delta = (ids[t] for t in PAGES)
+
+            new_window = tabs_cli("move", gamma, beta, "--window", "new").stdout.strip()
+            now = tabs()
+            check(f"{name}: move --window new puts the tabs in a new window, in the order named",
+                  ["Gamma", "Beta"], [t["title"] for t in now if t["window"] == new_window])
+            check(f"{name}: a tab keeps its id across a move", ids, {t["title"]: t["id"] for t in now})
+
+            tabs_cli("group", beta, gamma, "--name", "later")
+            check(f"{name}: group puts the tabs in a native tab group of that name",
+                  {"Alpha": None, "Beta": "later", "Gamma": "later", "Délta": None},
+                  {t["title"]: t["group"] for t in tabs()})
+
+            tabs_cli("move", delta, "--window", new_window)
+            now = {t["title"]: t for t in tabs()}
+            check(f"{name}: move into a window appends the tab there", (new_window, 2),
+                  (now["Délta"]["window"], now["Délta"]["index"]))
+            tabs_cli("focus", delta)
+            refused = tabs_cli("unload", delta)
+            check(f"{name}: unload refuses the tab its window shows", (1, False),
+                  (refused.returncode, {t["title"]: t for t in tabs()}["Délta"]["unloaded"]))
+            tabs_cli("focus", gamma)
+            tabs_cli("unload", delta)
+            now = {t["title"]: t for t in tabs()}
+            check(f"{name}: focus selects the tab", True, now["Gamma"]["selected"])
+            check(f"{name}: unload leaves the tab open and unloaded", True, now["Délta"]["unloaded"])
+            check(f"{name}: a tab keeps its id across an unload", ids, {t: now[t]["id"] for t in PAGES})
+
+            [host] = [pid for pid in tree(running.pid) if "host.py" in Path(f"/proc/{pid}/cmdline").read_text()]
+            os.kill(host, signal.SIGKILL)
+            settles(f"{name}: a host that dies is started again, and the tabs keep their ids", ids,
+                    lambda: {t["title"]: t["id"] for t in tabs()}, within=30)
+
+            gone = f"{letter}{1 + max(int(i[1:]) for i in ids.values())}"
+            refused = tabs_cli("close", gone, alpha)
+            check(f"{name}: an id no open tab has is refused and named", (1, True),
+                  (refused.returncode, f"no open tab has id {gone}" in refused.stderr))
+            check(f"{name}: a refused command acts on none of the tabs it names", PAGES,
+                  sorted(titles(), key=PAGES.index))
+            tabs_cli("close", alpha)
+            check(f"{name}: close closes the tabs named", ["Beta", "Délta", "Gamma"], sorted(titles()))
+
+            stop(running)
+            check(f"{name}: the host removes its socket as the browser quits", False, sock.exists())
+            refused = tabs_cli("close", gamma)
+            check(f"{name}: with the browser stopped, a command that acts refuses", (1, True),
+                  (refused.returncode, f"{name} is not running" in refused.stderr))
+
+            running = start(browser, package, home, urls[:1])
+            settles(f"{name}: a browser started again serves again", True, lambda: len(tabs()) >= 1, within=60)
+            check(f"{name}: after a restart no tab has an id from before it", set(),
+                  {t["id"] for t in tabs()} & set(ids.values()))
+        finally:
+            stop(running)
+
+finish()

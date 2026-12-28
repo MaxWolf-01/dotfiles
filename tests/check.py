@@ -4,10 +4,12 @@ Examples are checked with check() and settles(), properties registered with prop
 and finish() ends the file. What the runner makes of the exit code and the skip lines: the Makefile's header.
 """
 
+import importlib
 import importlib.util
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import time
 import traceback
@@ -15,6 +17,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from types import ModuleType
 from typing import NoReturn
 
 SKIPPED = 77
@@ -41,6 +44,16 @@ def settles(what: str, expected, read: Callable[[], object], within: float = 10)
     check(what, expected, actual)
 
 
+def until(read: Callable[[], object], what: str, within: float = 30):
+    """What read() returns once it is truthy; a scenario that never gets there stops, saying what it waited for."""
+    deadline = time.monotonic() + within
+    while not (got := read()):
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"gave up waiting for {what}")
+        time.sleep(0.05)
+    return got
+
+
 def passed(what: str) -> None:
     print(f"ok   {what}", file=OUT)
 
@@ -64,6 +77,30 @@ def needs(*tools: str) -> None:
     for tool in tools:
         if not shutil.which(tool):
             skip(f"{tool} is not on PATH")
+
+
+def mx_adapters() -> Path:
+    """mx's adapters, in the agents checkout: $MX_ADAPTERS, else the worktree a dispatched run holds beside this one,
+    else where every machine keeps it. Skips the file where there is none."""
+    here = Path(__file__).resolve().parents[1]
+    named = os.environ.get("MX_ADAPTERS")
+    places = [Path(named)] if named else [here.parent / here.name.replace("dotfiles-", "agents-", 1) / "mx/adapters",
+                                          Path.home() / "repos/github/MaxWolf-01/agents/mx/adapters"]
+    return next((p for p in places if (p / "front_end.py").is_file()), None) or skip("no agents checkout with mx/adapters/front_end.py")
+
+
+def hub_fakes() -> ModuleType:
+    """The agents repo's tests/container-hub/fakes.py: a hub on a HOME of its own, and what sessions leave on disk. It
+    imports the `check` of its own repo."""
+    tests = mx_adapters().parents[1] / "tests"
+    if not (tests / "container-hub/fakes.py").is_file():
+        skip("no tests/container-hub/fakes.py in the agents checkout")
+    own, path = sys.modules.pop("check"), sys.path[:]
+    sys.path[:0] = [str(tests), str(tests / "container-hub")]
+    try:
+        return importlib.import_module("fakes")
+    finally:
+        sys.modules["check"], sys.path[:] = own, path
 
 
 def skipped(what: str, why: str) -> None:
@@ -97,6 +134,14 @@ def bin_module(name: str, module: str = ""):
     finally:
         sys.dont_write_bytecode = writes
     return loaded
+
+
+def uv_homes() -> dict[str, str]:
+    """uv's cache and Python installs where they are now, for an environment that moves $XDG_DATA_HOME or $HOME:
+    without them, uv run downloads a Python into the scratch home before every script starts, or, offline, finds none
+    where uv is told to use only the Pythons it installed."""
+    return {k: subprocess.run(["uv", *a], capture_output=True, text=True, check=True).stdout.strip()
+            for k, a in (("UV_CACHE_DIR", ("cache", "dir")), ("UV_PYTHON_INSTALL_DIR", ("python", "dir")))}
 
 
 def free_port() -> int:

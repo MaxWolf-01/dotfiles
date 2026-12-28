@@ -20,7 +20,9 @@
 #                    workers. Without its key a machine gets "Permission denied
 #                    (publickey)" from these users, and `hosts` shows
 #                    that message in place of the host's state.
-{ memoryMax, sessionsReserve, slots, dispatcherKeys }:
+#   closedPorts      TCP ports of the host's own services, which the workers
+#                    have no business with and would reach over loopback
+{ memoryMax, sessionsReserve, slots, dispatcherKeys, closedPorts ? [ ] }:
 { pkgs, lib, ... }:
 
 let
@@ -50,7 +52,11 @@ let
     # REJECT rather than DROP: a blocked worker fails immediately instead of
     # hanging until some timeout.
     "OUTPUT -o tailscale0 -m owner --uid-owner ${name} -j REJECT"
-  ]) names;
+  ] ++ map (port:
+    # Every address of the host's own, its tailnet one included: a connection to
+    # that goes over lo, and never meets the rule above or the tailnet policy.
+    "OUTPUT -p tcp --dport ${toString port} -m addrtype --dst-type LOCAL -m owner --uid-owner ${name} -j REJECT --reject-with tcp-reset"
+  ) closedPorts) names;
 in
 {
   imports = [ (import ./room.nix { workers = names; }) ];
@@ -101,6 +107,8 @@ in
   # The slots (`host-slots --help`), in a directory every worker user shares.
   # Only the workers take slots, so only they get the tool.
   home-manager.users = lib.genAttrs names (_: { home.packages = [ host-slots ]; });
+  # The same tool, for what else counts the slots without taking one: max's container hub (pc/container-hub.nix).
+  _module.args.hostSlots = host-slots;
   systemd.tmpfiles.rules = [
     "d /run/host-slots 1777 root root -"
     "f /run/host-slots/lock 0644 root root -"
@@ -116,6 +124,12 @@ in
   # these triggering conditions, of which one has to hold.
   virtualisation.docker.rootless.enable = true;
   systemd.user.services.docker.unitConfig.ConditionUser = lib.mkForce (map (name: "|${name}") names);
+  # Docker's own default lets the build cache grow to three quarters of the disk. It holds the cache to this after
+  # each build, dropping what was used longest ago and nothing a build has open.
+  virtualisation.docker.rootless.daemon.settings.builder.gc = {
+    enabled = true;
+    policy = [ { all = true; maxUsedSpace = "20GB"; } ];
+  };
   # Its containers inherit this, as ssh-started processes inherit the same
   # value from nix/home/worker.nix.
   systemd.user.services.docker.serviceConfig.OOMScoreAdjust = 500;

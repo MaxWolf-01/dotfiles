@@ -6,8 +6,8 @@
 let
   # A key left untouched gives up after its own wait, which nothing here can
   # lengthen, so sudo asks this many times in a row: a missed touch is asked for
-  # again, and the password comes only after the last ask. Every ask raises its
-  # own notification on the laptop.
+  # again, and the password comes only after the last ask. The asks of one sudo
+  # share a notification on the laptop (ssh-sk-askpass.sh).
   asks = 5;
   rssh = config.security.pam.services.sudo.rules.auth.rssh;
 in

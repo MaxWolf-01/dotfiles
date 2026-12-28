@@ -15,16 +15,16 @@ set -uo pipefail
 # base_path - Base path to prepend to directories (e.g., $HOME or $HOME/data-mirror/laptop)
 # exclude_file - (optional) File containing exclude patterns
 # compression - Compression level (max, auto, off)
-# keep_last - Number of latest snapshots to keep
-# keep_daily - Number of daily snapshots to keep
-# keep_weekly - Number of weekly snapshots to keep
-# keep_monthly - Number of monthly snapshots to keep
+# keep_within, keep_within_daily, keep_within_weekly, keep_within_monthly - What a prune keeps,
+#                 as durations back from the newest snapshot (e.g. "30d")
+# rclone_program - (rclone: repositories) Command that reaches the server's rclone
 # check_data - (optional) "true", "false", or percentage like "5%" (default: false)
 # show_progress - (optional) "true" or "false" to show backup progress (default: false)
 # require_mount - (optional) Path that must be a mountpoint: missing before the run is a skip,
 #                 gone after it is a failure. Read from the environment as well as the config,
 #                 so a caller that owns the mount can pass it (backup/sshfs_backup.sh)
 # backup_opts - (optional) Extra flags for `restic backup`, word-split (e.g. "--ignore-inode")
+# read_back_host - (optional) ssh host whose <unit>-check this run starts once it is done
 
 # Reached relative to this script, not through PATH: the systemd units pin
 # their own PATH and none of them carries ~/bin.
@@ -74,7 +74,7 @@ source "$config_file"
 config_name="$("$bin_dir/restic-config-name" "$config_file")" || exit 1
 
 # Validate required variables before using them (set -u would exit silently otherwise)
-required_vars="repo_path password_command backup_dirs_file base_path compression keep_last keep_daily keep_weekly keep_monthly"
+required_vars="repo_path password_command backup_dirs_file base_path compression keep_within keep_within_daily keep_within_weekly keep_within_monthly"
 missing_vars=""
 for var in $required_vars; do
     if [ -z "${!var:-}" ]; then
@@ -171,6 +171,12 @@ format_duration() {
     fi
 }
 
+# Every restic command here runs against this config's repository.
+restic_repo() {
+    restic "$@" --repo "$repo_path" --password-command "$password_command" \
+        --option "rclone.program=${rclone_program:-rclone}"
+}
+
 log_dir="$HOME/logs/backup"
 mkdir -p "$log_dir"
 
@@ -178,11 +184,11 @@ mkdir -p "$log_dir"
 # a lock an interrupted run left behind must not read as a missing repository.
 timestamp=$(date +%Y%m%d_%H%M%S)
 repo_check_log="$log_dir/repo_check_${config_name}_${timestamp}.log"
-if ! restic --repo "$repo_path" --password-command "$password_command" --no-lock cat config >"$repo_check_log" 2>&1; then
+if ! restic_repo cat config --no-lock >"$repo_check_log" 2>&1; then
     # An unreachable target is expected: rsync.net down, pc off, no network.
     # Nobody is woken for it; the skip lands in the run log, which is where a
     # streak of them shows up.
-    if reason=$("$unreachable_reason" --repo "$repo_path" "$repo_check_log"); then
+    if reason=$("$unreachable_reason" --repo "$repo_path" --rclone-program "${rclone_program:-}" "$repo_check_log"); then
         echo "Skipping $config_name: cannot reach $repo_path ($reason)"
         log_run skip --reason "target unreachable: $reason"
         exit 0
@@ -208,7 +214,7 @@ Password command: $password_command"
 
     echo "Initializing restic repository at $repo_path"
     init_log="$log_dir/repo_init_${config_name}_${timestamp}.log"
-    if ! restic init --repo "$repo_path" --password-command "$password_command" >"$init_log" 2>&1; then
+    if ! restic_repo init >"$init_log" 2>&1; then
         error_details=$(cat "$init_log" "$repo_check_log" 2>/dev/null)
         fail_out "could not initialise repository at $repo_path" \
             "Failed to initialize restic repository at $repo_path
@@ -224,7 +230,7 @@ Password command: $password_command"
 fi
 
 # Remove stale locks (>30min unrefreshed or dead PID on same host)
-restic --repo "$repo_path" --password-command "$password_command" unlock 2>/dev/null
+restic_repo unlock 2>/dev/null
 
 backup_output=$(mktemp)
 error_log=$(mktemp)
@@ -257,10 +263,9 @@ if [ -n "${exclude_file:-}" ]; then
 fi
 
 sed "s|^|$base_path/|" "$backup_dirs_file" | \
-   restic --repo "$repo_path" backup \
+   restic_repo backup \
     --option compression="$compression" \
     --files-from-verbatim - \
-    --password-command "$password_command" \
     $exclude_opts \
     $scan_option \
     ${backup_opts:-} \
@@ -316,20 +321,12 @@ snapshot of each day, so a good run today supersedes this one and the next
 prune removes it. Nothing was pruned by this run."
     fi
 
-    # One retention pool per repository. restic's default groups snapshots by
-    # host and paths together, so editing a dirs.txt starts a fresh pool and
-    # strands the old one: its snapshots satisfy keep-last against each other
-    # forever, because every keep rule counts snapshots rather than days on the
-    # calendar. Each repository here backs up a single host, so host alone is
-    # the whole grouping.
-    echo "Pruning old snapshots..."
-    restic --repo "$repo_path" forget --prune \
-        --group-by host \
-        --keep-last "$keep_last" \
-        --keep-daily "$keep_daily" \
-        --keep-weekly "$keep_weekly" \
-        --keep-monthly "$keep_monthly" \
-        --password-command "$password_command" >/dev/null 2>&1
+    # On rsync.net this machine's login cannot delete: bin/restic-prune prunes there.
+    if [[ "$repo_path" != rclone:* ]]; then
+        echo "Pruning old snapshots..."
+        source "$(dirname "${BASH_SOURCE[0]}")/restic_retention.sh"
+        restic_repo forget --prune "${retention[@]}" >/dev/null || echo "The prune failed; the snapshot is made, and the next run prunes again." >&2
+    fi
 
     # The repository's own size, after this run's prune: what the backup costs at
     # rest, deduplicated and compressed. Nothing in the backup summary implies it
@@ -339,8 +336,7 @@ prune removes it. Nothing was pruned by this run."
     repo_size=null
     repo_snapshots=null
     # 2>&1 >file, in that order: stderr into the substitution, stdout into the file.
-    if stats_error=$(restic --repo "$repo_path" --password-command "$password_command" \
-            stats --mode raw-data --no-lock --json 2>&1 >"$repo_stats_out"); then
+    if stats_error=$(restic_repo stats --mode raw-data --no-lock --json 2>&1 >"$repo_stats_out"); then
         repo_size=$(jq -r '.total_size // empty' <"$repo_stats_out")
         repo_snapshots=$(jq -r '.snapshots_count // empty' <"$repo_stats_out")
     fi
@@ -367,7 +363,7 @@ ${stats_error:-nothing}" >&2
     fi
 
     # Remove stale locks before check (prune may leave one if interrupted)
-    restic --repo "$repo_path" --password-command "$password_command" unlock 2>/dev/null
+    restic_repo unlock 2>/dev/null
 
     # Run repository check, keeping everything restic prints: on a failure that
     # text — read error, hash mismatch, dropped connection — is the only record
@@ -381,25 +377,48 @@ ${stats_error:-nothing}" >&2
     # tmpfs here. On 2026-09-09 writes into it failed part-way through two runs,
     # and because restic reports a failed cache write as a failed load, both
     # repositories were reported damaged while being intact.
-    if restic check --repo "$repo_path" --password-command "$password_command" --cache-dir "$HOME/.cache/restic-check" $check_args >"$check_output" 2>&1; then
+    if restic_repo check --cache-dir "$HOME/.cache/restic-check" $check_args >"$check_output" 2>&1; then
         check_status="passed"
     else
         check_log="$log_dir/restic_check_${config_name}_$(date +%Y%m%d_%H%M%S).log"
         cp "$check_output" "$check_log"
         echo "Check log saved to: $check_log"
-        # restic 0.19.1 prints "ssh command exited" when its ssh process died
-        # under the check; it never reconnects, so every read after that fails
-        # and it calls a repository it cannot reach "damaged". Recorded as a
-        # check that did not happen: no verdict, and the run stays green.
-        if grep -q 'ssh command exited' "$check_output"; then
+        # What restic 0.19.1 prints when its ssh process died under the check,
+        # over sftp, and what 0.20.0 prints over rclone. It never reconnects, so
+        # every read after that fails and it calls a repository it cannot reach
+        # "damaged". Recorded as a check that did not happen: no verdict, and the
+        # run stays green.
+        dropped='ssh command exited|rclone stdio connection already closed'
+        if grep -qE "$dropped" "$check_output"; then
             check_status="interrupted"
-            check_interrupted=$(grep -m1 'subprocess ssh:' "$check_output" || grep -m1 'ssh command exited' "$check_output")
+            check_interrupted=$(grep -m1 'subprocess ssh:' "$check_output" \
+                || grep -m1 -iE '^rclone: .*(reset|closed|not responding|broken pipe)' "$check_output" \
+                || grep -m1 -E "$dropped" "$check_output")
             check_interrupted="${check_interrupted#subprocess ssh: }"
+            check_interrupted="${check_interrupted#rclone: }"
             echo "Check interrupted: $check_interrupted"
         else
             check_status="FAILED"
             backup_success=false
         fi
+    fi
+
+    # Where the conf names a host that reads this repository's data back
+    # (read_back_host), start that host's <unit>-check (backup/restic_check.sh)
+    # now, once every restic command here has let go of the lock: restic check
+    # locks the repository exclusively. A host that cannot be reached costs that
+    # day's read-back and nothing more; the watchdog bounds how long the check
+    # unit may go without a pass.
+    read_back=""
+    if [ -n "${read_back_host:-}" ]; then
+        read_back_unit="$config_name-check"
+        if read_back_error=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$read_back_host" \
+                systemctl --user start --no-block "$read_back_unit" 2>&1); then
+            read_back="started $read_back_unit on $read_back_host"
+        else
+            read_back="could not start $read_back_unit on $read_back_host: $(tail -1 <<<"$read_back_error")"
+        fi
+        echo "Read-back: $read_back"
     fi
 
     # Unreadable files are reported as JSON error lines, but other exit-3 causes
@@ -435,8 +454,10 @@ ${stats_error:-nothing}" >&2
         --argjson warnings "$warn_count" \
         --arg warning_log "$warning_log" \
         --arg check_log "$check_log" \
+        --arg read_back "$read_back" \
         '$ARGS.named
          | if .warning_log == "" then del(.warning_log) else . end
+         | if .read_back == "" then del(.read_back) else . end
          | if .check_log == "" then del(.check_log) else . end
          | if .check == "interrupted" then del(.check, .check_scope) else del(.check_interrupted) end
          | if .repo_size == null then del(.repo_size, .repo_snapshots) else . end

@@ -11,8 +11,9 @@
     type = lib.types.enum [ "profile" "switch" ];
     default = "profile";
     description = ''
-      profile: every profile runs on its account's token. switch: every profile
-      runs on its own /login unless `clawd use` switched the personal one.
+      profile: every profile runs on its account's token. switch: the personal
+      profile runs on its own /login unless `clawd use` switched it; every other
+      profile runs on its account's token.
     '';
   };
 

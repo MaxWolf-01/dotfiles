@@ -10,7 +10,9 @@
     ../container-hub.nix
     ../helferline-mirror.nix
     ../pc-timers.nix
+    ../qingping-cloud.nix
     ../queue.nix
+    ../script-logs.nix
   ];
 
   # No loopback port, since the dispatch workers run beside max here. The

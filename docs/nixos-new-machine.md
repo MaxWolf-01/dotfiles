@@ -11,7 +11,7 @@ Last updated 2026-10-18 after xmg19's reinstall. Re-verify before acting: tools 
 3. Note IP from console
 4. From any machine: `nix run github:nix-community/nixos-anywhere -- --flake .#hostname --target-host root@<ip>`
 5. Enter LUKS passphrase when prompted
-6. After install finishes: `ssh root@<ip> 'nixos-enter --root /mnt -c "echo max:max | chpasswd"'`
+6. After install finishes, set max's password, typed at the prompt: `ssh -t root@<ip> 'nixos-enter --root /mnt -c "passwd max"'`
 7. Reboot, select new drive in BIOS
 8. Log in, clone dotfiles, nswitch:
    ```bash
@@ -67,7 +67,7 @@ Before running nixos-anywhere, create these files:
 3. **`nix/nixos/<hostname>/configuration.nix`** — must include:
    - `hardware.facter.reportPath = ./facter.json;`
    - `environment.systemPackages = [ git firefox ];` (bootstrap)
-   - `users.users.max.initialPassword = "max";`
+   - no password: this repo is public, and step 6 sets one
    - `openssh.authorizedKeys.keys` with your current SSH pubkey
    - Import `./disk-config.nix`
 
