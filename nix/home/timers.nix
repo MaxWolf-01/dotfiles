@@ -43,6 +43,11 @@ let
     bash coreutils uv jq
   ]);
 
+  # nodejs for npm, which clears its own index; jq for bin/run-log.
+  staleCachesPath = lib.makeBinPath (with pkgs; [
+    bash coreutils findutils gawk gnugrep gnused jq nodejs
+  ]);
+
   # In a unit that runs claude: its profile's own login, whichever account `clawd use`
   # switched the personal profile's sessions to (nix/home/claude-token.sh).
   ownLogin = "CLAUDE_ACCOUNT_SWITCH=ignore";
@@ -333,6 +338,29 @@ in
         "yapit-rsyncnet.service"
       ];
     };
+  };
+
+  # --- uv's and npm's caches ---
+
+  systemd.user.services.stale-caches = {
+    Unit.Description = "Clear what nothing used lately from uv's and npm's caches";
+    Service = {
+      Type = "oneshot";
+      # oneshot has no start timeout of its own, and a hung run would make every later firing a silent no-op.
+      TimeoutStartSec = "2h";
+      Environment = [ "PATH=${staleCachesPath}" ];
+      ExecStart = "${dotfiles}/bin/stale-caches --record";
+      # Nice ranks a process only inside its own unit; CPUWeight ranks the unit among the others.
+      Nice = 19;
+      CPUWeight = "idle";
+      IOSchedulingClass = "idle";
+    };
+  };
+
+  systemd.user.timers.stale-caches = {
+    Unit.Description = "Clear uv's and npm's caches, daily";
+    Timer = { OnCalendar = "daily"; Persistent = true; };
+    Install.WantedBy = [ "timers.target" ];
   };
 
   # --- YouTube cookie export → PC ---
