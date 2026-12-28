@@ -9,10 +9,16 @@ The GPU, a GTX 1660 Ti with 6G, through CUDA from any process. It powers itself
 off while nothing has it open and wakes when a program opens it. Two jobs on 6G
 crash each other, so every GPU job runs through `gpu-run`, which queues it
 behind every user's and runs them one at a time:
-`job run train -- gpu-run --eta 2h -- python train.py`. `gpu-queue` shows
+`job run train -- gpu-run --eta 2h -- room run --needs 6G -- python train.py`. `gpu-queue` shows
 what runs, what waits, and when yours is expected to start; a long wait is a
 reason to do other work first, or to ask. `gpu-run --help` says the rest.
 Nothing enforces the queue: a job run without it can crash someone else's.
+
+A test suite, a build or any other command that fills the machine for minutes runs
+through `room run`, which waits until there is room:
+`room run --needs 4G -- make test`. What runs without it may hold 3G together
+with its shell or its `job`; the kernel ends it past that, and you are told so.
+`room list` shows what runs heavy here and what comes next.
 
 This is NixOS: `/usr/bin` holds `env` alone and `/bin` holds `sh` alone.
 System binaries are under `/run/current-system/sw/bin`, which a systemd unit

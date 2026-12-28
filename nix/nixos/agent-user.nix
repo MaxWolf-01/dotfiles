@@ -53,6 +53,8 @@ let
   ]) names;
 in
 {
+  imports = [ (import ./room.nix { workers = names; }) ];
+
   users.users = lib.mkMerge [
     (lib.mapAttrs (name: w: {
       isNormalUser = true;

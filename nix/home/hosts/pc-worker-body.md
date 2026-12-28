@@ -5,6 +5,12 @@ rootless `docker` confined to this user, `claude` with the `mx` plugin, and the
 public internet. Anything else a project needs comes from its own setup target,
 inside the worktree.
 
+A test suite, a build or any other command that fills the machine for minutes runs
+through `room run`, which waits until there is room:
+`room run --needs 4G -- make test`. What runs without it may hold 3G together
+with its shell or its `job`; the kernel ends it past that, and you are told so.
+`room list` shows what runs heavy here and what comes next.
+
 This is NixOS: `/usr/bin` holds `env` alone and `/bin` holds `sh` alone.
 System binaries are under `/run/current-system/sw/bin`, which a systemd unit
 or a script written for another host's PATH has to be given here.
@@ -18,7 +24,7 @@ or a script written for another host's PATH has to be given here.
   is here and nothing stops you, but a ticket runs on it only where it says to
   use pc's GPU; otherwise the work goes back. Where it does, every GPU job runs
   through `gpu-run`, which queues it behind every user's and runs them one at a
-  time: `job run train -- gpu-run --eta 2h -- python train.py`. `gpu-queue`
+  time: `job run train -- gpu-run --eta 2h -- room run --needs 6G -- python train.py`. `gpu-queue`
   shows what runs and what waits, and `gpu-run --help` says the rest.
 - **Work needing another machine on the network.** Only the orchestrator's side
   can reach one.
