@@ -2,7 +2,7 @@
 #
 # worker-leftovers [--dry-run]    --dry-run removes nothing and says what would go
 #
-#   uv environments   as `stale-caches uv` does
+#   uv environments   a script's environment no program has opened for 3 days and no process has open
 #   docker images     one neither tagged nor pulled for 7 days, unless a container uses it
 #   checkouts         a dispatched run's, once it ended 7 days ago and its base branch on this host
 #                     holds every commit of it; `dispatch-ctl cleanup` removes it, and refuses over
@@ -12,7 +12,7 @@
 #
 # Example: worker-leftovers --dry-run | grep checkout
 #
-# Env: stale-caches', DOCKER_HOST, and DISPATCH_STATE, dispatch's scratch directories (default
+# Env: UV_CACHE_DIR, DOCKER_HOST, and DISPATCH_STATE, dispatch's scratch directories (default
 # ~/.local/state/dispatch).
 
 dry='' failed=0

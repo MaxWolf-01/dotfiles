@@ -4,6 +4,7 @@
 set -uo pipefail
 # comm needs its lists in the order sort wrote them, which a locale's collation breaks.
 export LC_ALL=C
+shopt -s nullglob dotglob
 
 usage() {
     cat <<'USAGE'
@@ -48,10 +49,23 @@ if [ -n "$dry" ] && [ -n "$record" ]; then
     exit 2
 fi
 
-scratch=$(mktemp -d) || exit 1
-trap 'rm -rf "$scratch"' EXIT
+scratch='' logged='' problems='' environments=0 environments_bytes=0 downloads=0 downloads_bytes=0
 
-problems='' environments=0 environments_bytes=0 downloads=0 downloads_bytes=0
+log_run() { # <outcome> [<reason>]
+    [ -n "$record" ] || return 0
+    logged=1
+    # Reached relative to this script: the unit pins its own PATH without ~/bin.
+    "$(dirname "$(readlink -f "$0")")/run-log" stale-caches "$1" ${2:+--reason "$2"} --stats "$(jq -nc \
+        --argjson environments "$environments" --argjson environments_bytes "$environments_bytes" \
+        --argjson downloads "$downloads" --argjson downloads_bytes "$downloads_bytes" '$ARGS.named')"
+}
+
+ended() { # <exit code>
+    [ -n "$logged" ] || log_run fail "aborted with exit $1${problems:+; $problems}"
+    [ -z "$scratch" ] || rm -rf "$scratch"
+}
+trap 'ended $?' EXIT
+scratch=$(mktemp -d) || exit 1
 
 problem() {
     echo "stale-caches: $1" >&2
@@ -80,17 +94,17 @@ freed_by() {
         END { for (i in seen) if (seen[i] >= links[i]) sum += blocks[i]; printf "%.0f\n", sum * 512 }'
 }
 
-# The names of the environments some process runs from.
+# The names of the environments some process runs from. The kernel names a mapped file by where it was moved to.
 open_environments() {
     cat /proc/[0-9]*/{cmdline,environ,maps} 2>/dev/null |
-        grep -aoE 'environments-v2/[^/[:space:][:cntrl:]]+' | sed 's|.*/||' | sort -u
+        grep -aoE '(environments-v2|stale-caches-trash\.[^/[:space:][:cntrl:]]+)/[^/[:space:][:cntrl:]]+' |
+        sed 's|.*/||' | sort -u
 }
 
 clear_uv() {
-    local cache=${UV_CACHE_DIR:-$HOME/.cache/uv} old=$scratch/environments name
-    local envs=$cache/environments-v2 trash=$cache/stale-caches-trash
-    # What a run cut off while deleting left.
-    [ -n "$dry" ] || rm -rf "$trash" || problem "$trash could not be deleted"
+    local cache=${UV_CACHE_DIR:-$HOME/.cache/uv} old=$scratch/environments going=$scratch/going trash path name
+    local envs=$cache/environments-v2 moved
+    local -A open=()
     present "$envs" || return 0
     # Python reads pyvenv.cfg at every start, and relatime records a read at most 24 hours late.
     if ! find -H "$envs" -ignore_readdir_race -mindepth 2 -maxdepth 2 -name pyvenv.cfg -atime +2 -printf '%h\n' >"$old.found"; then
@@ -98,33 +112,39 @@ clear_uv() {
         return
     fi
     sed 's|.*/||' "$old.found" | sort | comm -23 - <(open_environments) >"$old"
-    [ -s "$old" ] || return 0
     if [ -n "$dry" ]; then
-        trash=$envs
+        while IFS= read -r name; do printf '%s\0' "$envs/$name"; done <"$old" >"$going"
     else
         # Renamed first: deleting takes minutes, in which uv would find an environment half gone.
-        if ! { mkdir -p "$trash" && (cd "$envs" && xargs -d '\n' mv -t "$trash" -- <"$old"); }; then
-            problem "not every uv environment could be moved to $trash"
-            [ -d "$trash" ] || return
+        if [ -s "$old" ] && ! { trash=$(mktemp -d "$cache/stale-caches-trash.XXXXXX") &&
+            (cd "$envs" && xargs -d '\n' mv -t "$trash" -- <"$old"); }; then
+            problem "not every old uv environment could be moved out of $envs"
         fi
-        # A program can have started in one since the look above; none can start in one now.
-        while IFS= read -r name; do
-            [ -d "$trash/$name" ] || continue
-            mv -T -- "$trash/$name" "$envs/$name" && continue
-            problem "$trash/$name is in use and could not be moved back, so nothing there is deleted"
+        # An earlier run's too, where it was cut off. No program can start in one of these now, but one can have
+        # since the look above, so this look comes after the listing.
+        moved=("$cache"/stale-caches-trash.*/*)
+        while IFS= read -r name; do open[$name]=1; done < <(open_environments)
+        for path in "${moved[@]}"; do
+            name=${path##*/}
+            if [ -z "${open[$name]:-}" ]; then
+                printf '%s\0' "$path"
+            # Where uv has made it anew, the program keeps the one it has until a run after its end.
+            elif [ ! -e "$envs/$name" ]; then
+                mv -T -- "$path" "$envs/$name" || problem "$path is in use and could not be moved back to $envs"
+            fi
+        done >"$going"
+    fi
+    if [ -s "$going" ]; then
+        environments=$(tr -dc '\0' <"$going" | wc -c)
+        environments_bytes=$(freed_by <"$going")
+        if [ -z "$dry" ] && ! xargs -0 rm -rf -- <"$going"; then
+            environments=0 environments_bytes=0
+            problem "not every old uv environment could be deleted from $cache"
             return
-        done < <(open_environments)
-        (cd "$trash" && ls -A) >"$old"
-        [ -s "$old" ] || return 0
+        fi
+        removed "$environments uv environments" "$environments_bytes"
     fi
-    environments=$(wc -l <"$old")
-    environments_bytes=$(while IFS= read -r name; do printf '%s/%s\0' "$trash" "$name"; done <"$old" | freed_by)
-    if [ -z "$dry" ] && ! rm -rf "$trash"; then
-        environments=0 environments_bytes=0
-        problem "$trash could not be deleted"
-        return
-    fi
-    removed "$environments uv environments" "$environments_bytes"
+    for trash in "$cache"/stale-caches-trash.*/; do rmdir --ignore-fail-on-non-empty "$trash"; done
 }
 
 clear_npm() {
@@ -159,12 +179,8 @@ clear_npm() {
 
 for cache in "${caches[@]}"; do "clear_$cache"; done
 
-if [ -n "$record" ]; then
-    outcome=(ok)
-    [ -z "$problems" ] || outcome=(fail --reason "$problems")
-    # Reached relative to this script: the unit pins its own PATH without ~/bin.
-    "$(dirname "$(readlink -f "$0")")/run-log" stale-caches "${outcome[@]}" --stats "$(jq -nc \
-        --argjson environments "$environments" --argjson environments_bytes "$environments_bytes" \
-        --argjson downloads "$downloads" --argjson downloads_bytes "$downloads_bytes" '$ARGS.named')" || exit 1
+if [ -n "$problems" ]; then
+    log_run fail "$problems"
+    exit 1
 fi
-[ -z "$problems" ]
+log_run ok
