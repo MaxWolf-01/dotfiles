@@ -12,6 +12,7 @@ Managed via [Nix Home Manager](https://github.com/nix-community/home-manager) �
 dotfiles
 ├── backup        # restic/rsync backup scripts (run logs; email alert on failure)
 ├── bin           # custom scripts
+├── blood         # programs in Blood, a compiled language: its compiler, the command-line library, proc-load
 ├── desktop       # icons, discord theme
 ├── docs          # dns, monitoring, sftpgo, new NixOS machines, cheatsheets
 ├── nix

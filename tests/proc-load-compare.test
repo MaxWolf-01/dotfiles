@@ -1,0 +1,120 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["tyro>=1.0.14"]
+# ///
+# tier: full-path (this machine's /proc and the days proc-load recorded on it)
+"""proc-load in Blood against bin/proc-load on real input: they print the same tables from the recorded days and write
+the same lines from copies of /proc. Then the program itself: `record` until its first line, and `top` on it."""
+
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ProcessPoolExecutor
+from datetime import datetime, timedelta
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from check import check, finish, skip, skipped, until
+from proc_load_programs import BUILT, NOT_BUILT, InBlood, InPython, pl, recorded
+
+SEED = int(os.environ.get("SEED") or time.time())
+
+
+def windows(day: datetime) -> list[dict]:
+    """The whole day, and stretches of it."""
+    rng = random.Random(f"{SEED} {day}")
+    whole = [{"since": "1d", "until": f"{day + timedelta(days=1):%Y-%m-%d %H:%M}", "by": by} for by in ("process", "name")]
+    parts = [{"since": rng.choice(["90s", "15m", "2h", "7h"]), "until": f"{day + timedelta(minutes=rng.randrange(1440)):%Y-%m-%d %H:%M}",
+              "by": rng.choice(["process", "name"])} for _ in range(6)]
+    return whole + parts
+
+
+def tables(days: Path, day: datetime) -> tuple[int, list[str]]:
+    """How many rows the two programs agree on for a day, and the windows they do not."""
+    now = datetime(day.year, day.month, day.day).timestamp() + 40 * 3600
+    blood, rows, differ = InBlood(BUILT), 0, []
+    for window in windows(day):
+        python, other = (p.top(days, now, limit=100000, **window) for p in (InPython(), blood))
+        rows += python.count("\n") - 2
+        if python != other:
+            line = next((a, b) for a, b in zip(python.split("\n"), other.split("\n")) if a != b)
+            differ.append(f"{window} (SEED={SEED})\npython: {line[0]}\nblood:  {line[1]}")
+    blood.close()
+    return rows, differ
+
+
+def same_tables(tmp: Path) -> None:
+    kept = pl.DEFAULT_DIR
+    dates = sorted(p.stem for p in kept.glob("procs/*.jsonl"))
+    if not dates:
+        return skipped("the recorded days", f"there are none in {kept}/procs")
+    # The recorder goes on writing today's files.
+    days = Path(shutil.copytree(kept, tmp / "days"))
+    parsed = [datetime.fromisoformat(d) for d in dates]
+    with ProcessPoolExecutor(max_workers=4) as pool:
+        for day, (rows, differ) in zip(parsed, pool.map(tables, [days] * len(parsed), parsed)):
+            check(f"the same tables from {day:%Y-%m-%d}, {rows} rows", [], differ)
+
+
+def copy_proc(to: Path) -> float:
+    """The files of /proc the recorder reads, and the uptime they were read at."""
+    uptime = float(Path("/proc/uptime").read_text().split()[0])
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            read = {name: (entry / name).read_bytes() for name in ("stat", "cmdline", "status")}
+        except OSError:  # exited since the listing
+            continue
+        (to / entry.name).mkdir(parents=True)
+        for name, data in read.items():
+            (to / entry.name / name).write_bytes(data)
+    return uptime
+
+
+def same_lines(tmp: Path) -> None:
+    programs = {InPython(): tmp / "python", InBlood(BUILT): tmp / "blood"}
+    root = tmp / "proc"
+    root.symlink_to("copy0")
+    for program, out in programs.items():
+        program.start(out, root)
+    begin = int(datetime(2026, 11, 2, 23, 58).timestamp())
+    for n in range(12):
+        uptime = copy_proc(tmp / f"copy{n}")
+        root.unlink()
+        root.symlink_to(f"copy{n}")
+        for program in programs:
+            program.reading(begin + 20 * n, uptime)
+    python, blood = (recorded(out) for out in programs.values())
+    processes = sum(line.count(":[") for text in python.values() for line in text.split("\n"))
+    check(f"the same lines from 12 copies of /proc, over midnight, {processes} entries", python, blood)
+    check("the lines are of two days", 2, len(python))
+
+
+def runs(tmp: Path) -> None:
+    program = f"{BUILT}/bin/proc-load"
+    recorder = subprocess.Popen([program, "record", "--dir", str(tmp), "--interval", "1"])
+    try:
+        until(lambda: any(p.stat().st_size for p in tmp.glob("procs/*.jsonl")) or recorder.poll() is not None,
+              "the first minute's line", within=90)
+        check("record goes on after its first line", None, recorder.poll())
+        table = subprocess.run([program, "top", "--dir", str(tmp), "--since", "5m", "--limit", "100000"],
+                               capture_output=True, text=True).stdout
+        check("top shows the recorder among what it recorded", True, f"{recorder.pid}  {program} record" in table)
+    finally:
+        recorder.kill()
+        recorder.wait()
+
+
+if __name__ == "__main__":
+    if not BUILT:
+        skip(NOT_BUILT)
+    for part in (same_tables, same_lines, runs):
+        with tempfile.TemporaryDirectory() as tmp:
+            part(Path(tmp))
+    finish()
