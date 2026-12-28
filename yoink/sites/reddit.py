@@ -3,7 +3,7 @@
 Olostep's rendered shreddit pages mix `<shreddit-post>` and `<shreddit-comment>` web components with
 `<shreddit-ad-post>` promoted posts; generic readability (including Defuddle run on stdin without a
 URL) frequently picks a promoted post as the main content. This site file extracts the actual post
-and its comment tree from shreddit HTML, old.reddit HTML, or Reddit JSON, ignoring promoted posts.
+and its comment tree from shreddit HTML or old.reddit HTML, ignoring promoted posts.
 """
 
 from __future__ import annotations
@@ -11,8 +11,7 @@ from __future__ import annotations
 import html
 import json
 import re
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse
 
@@ -36,11 +35,9 @@ POST_ID_RE = re.compile(r"/comments/([a-z0-9]+)", re.IGNORECASE)
 class Comment:
     author: str
     body: str
-    body_is_markdown: bool = False
     depth: int = 0
     score: str = ""
     date: str = ""
-    permalink: str = ""
 
 
 @dataclass(frozen=True)
@@ -53,7 +50,6 @@ class Thread:
     date: str = ""
     link_url: str = ""
     body: str = ""
-    body_is_markdown: bool = False
     comments: tuple[Comment, ...] = ()
 
 
@@ -71,12 +67,8 @@ def handle(url: str, ctx: site.SiteContext) -> site.SiteResult | str:
 
 
 def parse_thread(body: bytes, url: str, content_type: str = "") -> Thread | None:
-    """Extract a Reddit thread from JSON, shreddit HTML, or old.reddit HTML; None if unrecognized."""
+    """Extract a Reddit thread from shreddit HTML or old.reddit HTML; None if unrecognized."""
     text = chain.decode_body(body, content_type)
-    mime = content_type.split(";", 1)[0].strip().lower()
-    if "json" in mime or text.lstrip().startswith("["):
-        if thread := _parse_json_thread(text, url):
-            return thread
     if thread := _parse_shreddit(text, url):
         return thread
     if thread := _parse_old_reddit(text, url):
@@ -84,13 +76,10 @@ def parse_thread(body: bytes, url: str, content_type: str = "") -> Thread | None
     return None
 
 
-def _iso_date(raw: str | int | float | None) -> str:
-    if raw is None or raw == "":
+def _iso_date(raw: str | None) -> str:
+    if not raw:
         return ""
-    if isinstance(raw, (int, float)):
-        return datetime.fromtimestamp(float(raw), UTC).strftime("%Y-%m-%d")
-    s = str(raw).strip()
-    if m := re.match(r"(\d{4}-\d{2}-\d{2})", s):
+    if m := re.match(r"(\d{4}-\d{2}-\d{2})", raw.strip()):
         return m.group(1)
     return ""
 
@@ -134,84 +123,16 @@ def _truthy_attr(attrs: dict[str, str | None], *names: str) -> bool:
     return False
 
 
-# --- JSON parser
-
-
-def _parse_json_thread(text: str, url: str) -> Thread | None:
-    try:
-        data = json.loads(text)
-    except ValueError:
-        return None
-    if not isinstance(data, list) or not data:
-        return None
-    first = data[0]
-    if not isinstance(first, dict):
-        return None
-    children = (first.get("data") or {}).get("children") or []
-    post_data = next((c.get("data") for c in children if isinstance(c, dict) and c.get("kind") == "t3"), None)
-    if not isinstance(post_data, dict):
-        return None
-
-    subreddit = str(post_data.get("subreddit") or _subreddit_from_url(url))
-    permalink = str(post_data.get("permalink") or "")
-    canonical = f"https://www.reddit.com{permalink}" if permalink else url
-    raw_link = str(post_data.get("url") or "")
-    link_url = "" if post_data.get("is_self") or not _is_external_link(raw_link, canonical) else raw_link
-
-    comments: list[Comment] = []
-    if len(data) > 1 and isinstance(data[1], dict):
-        _walk_json_comments((data[1].get("data") or {}).get("children") or [], comments, depth=0)
-
-    score = post_data.get("score")
-    return Thread(
-        title=html.unescape(str(post_data.get("title") or "")).strip(),
-        subreddit=subreddit,
-        author=str(post_data.get("author") or ""),
-        url=canonical,
-        score=f"{score} points" if score is not None else "",
-        date=_iso_date(post_data.get("created_utc")),
-        link_url=link_url,
-        body=html.unescape(str(post_data.get("selftext") or "")).strip(),
-        body_is_markdown=True,
-        comments=tuple(comments),
-    )
-
-
-def _walk_json_comments(children: list, out: list[Comment], depth: int) -> None:
-    for child in children:
-        if not isinstance(child, dict) or child.get("kind") != "t1":
-            continue
-        d = child.get("data") or {}
-        body = html.unescape(str(d.get("body") or "")).strip()
-        author = str(d.get("author") or "")
-        if author or body:
-            score = d.get("score")
-            permalink = str(d.get("permalink") or "")
-            out.append(Comment(
-                author=author,
-                body=body,
-                body_is_markdown=True,
-                depth=depth,
-                score=f"{score} points" if score is not None else "",
-                date=_iso_date(d.get("created_utc")),
-                permalink=f"https://www.reddit.com{permalink}" if permalink else "",
-            ))
-        replies = d.get("replies")
-        if isinstance(replies, dict):
-            _walk_json_comments((replies.get("data") or {}).get("children") or [], out, depth + 1)
-
-
 # --- shreddit HTML parser
 
 
-class _ShredditCommentState:
-    def __init__(self, author: str, depth: int, score: str, date: str, permalink: str) -> None:
-        self.author = author
-        self.depth = depth
-        self.score = score
-        self.date = date
-        self.permalink = permalink
-        self.body_parts: list[str] = []
+@dataclass
+class _CommentBuf:
+    author: str
+    depth: int
+    score: str = ""
+    date: str = ""
+    body_parts: list[str] = field(default_factory=list)
 
 
 class _ShredditParser(HTMLParser):
@@ -241,8 +162,8 @@ class _ShredditParser(HTMLParser):
         self._capture_target: list[str] | None = None
         self._capture_depth = 0
 
-        self._comment_stack: list[_ShredditCommentState] = []
-        self.comments: list[_ShredditCommentState] = []
+        self._comment_stack: list[_CommentBuf] = []
+        self.comments: list[_CommentBuf] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
@@ -320,13 +241,11 @@ class _ShredditParser(HTMLParser):
             except ValueError:
                 depth = len(self._comment_stack)
             score = (amap.get("score") or "").strip()
-            permalink = (amap.get("permalink") or "").strip()
-            state = _ShredditCommentState(
+            state = _CommentBuf(
                 author=(amap.get("author") or "").strip(),
                 depth=max(0, depth),
                 score=f"{score} points" if score else "",
                 date=_iso_date(amap.get("created")),
-                permalink=f"https://www.reddit.com{permalink}" if permalink.startswith("/") else permalink,
             )
             self.comments.append(state)
             if not is_void:
@@ -398,11 +317,9 @@ def _parse_shreddit(text: str, url: str) -> Thread | None:
         Comment(
             author=c.author,
             body="".join(c.body_parts).strip(),
-            body_is_markdown=False,
             depth=c.depth,
             score=c.score,
             date=c.date,
-            permalink=c.permalink,
         )
         for c in parser.comments
         if c.author or "".join(c.body_parts).strip()
@@ -416,7 +333,6 @@ def _parse_shreddit(text: str, url: str) -> Thread | None:
         date=parser.post_date,
         link_url=link_url,
         body=body_html,
-        body_is_markdown=False,
         comments=comments,
     )
 
@@ -443,9 +359,9 @@ class _OldRedditParser(HTMLParser):
 
         self._in_commentarea = False
         self._commentarea_depth = 0
-        # Stack of (CommentState, div_depth_of_thing)
-        self._comment_stack: list[tuple[_ShredditCommentState, int]] = []
-        self.comments: list[_ShredditCommentState] = []
+        # Stack of (CommentBuf, div_depth_of_thing)
+        self._comment_stack: list[tuple[_CommentBuf, int]] = []
+        self.comments: list[_CommentBuf] = []
 
         self._capturing_title = False
         self._title_parts: list[str] = []
@@ -521,13 +437,9 @@ class _OldRedditParser(HTMLParser):
             if not is_void:
                 self._commentarea_depth += 1
             if "thing" in classes and "comment" in classes:
-                permalink = (amap.get("data-permalink") or "").strip()
-                state = _ShredditCommentState(
+                state = _CommentBuf(
                     author=(amap.get("data-author") or "").strip(),
                     depth=len(self._comment_stack),
-                    score="",
-                    date="",
-                    permalink=f"https://www.reddit.com{permalink}" if permalink.startswith("/") else permalink,
                 )
                 self.comments.append(state)
                 if not is_void:
@@ -606,11 +518,9 @@ def _parse_old_reddit(text: str, url: str) -> Thread | None:
         Comment(
             author=c.author,
             body="".join(c.body_parts).strip(),
-            body_is_markdown=False,
             depth=c.depth,
             score=c.score,
             date=c.date,
-            permalink=c.permalink,
         )
         for c in parser.comments
         if c.author or "".join(c.body_parts).strip()
@@ -624,7 +534,6 @@ def _parse_old_reddit(text: str, url: str) -> Thread | None:
         date=parser.post_date,
         link_url=link_url,
         body="".join(parser._post_body_parts).strip(),
-        body_is_markdown=False,
         comments=comments,
     )
 
@@ -828,14 +737,14 @@ def render_markdown(thread: Thread, *, frontmatter: bool = True) -> str:
     if thread.link_url:
         sections.append(f"Link: {thread.link_url}")
 
-    post_md = thread.body if thread.body_is_markdown else html_to_markdown(thread.body, thread.url)
+    post_md = html_to_markdown(thread.body, thread.url)
     if post_md:
         sections.append(post_md)
 
     if thread.comments:
         rendered_comments: list[str] = ["## Comments"]
         for c in thread.comments:
-            c_md = c.body if c.body_is_markdown else html_to_markdown(c.body, thread.url)
+            c_md = html_to_markdown(c.body, thread.url)
             author_label = f"**u/{c.author}**" if c.author else "**[deleted]**"
             c_meta_parts = [author_label]
             if c.score:
@@ -865,14 +774,12 @@ def render_html(thread: Thread) -> str:
         f'<p><a href="{esc(thread.link_url, quote=True)}">{esc(thread.link_url)}</a></p>' if thread.link_url else "",
     ]
     if thread.body:
-        body_html = f"<p>{esc(thread.body)}</p>" if thread.body_is_markdown else thread.body
-        parts.append(f'<div class="post-body">{body_html}</div>')
+        parts.append(f'<div class="post-body">{thread.body}</div>')
     if thread.comments:
         parts.append("<section><h2>Comments</h2>")
         for c in thread.comments:
-            c_html = f"<p>{esc(c.body)}</p>" if c.body_is_markdown else c.body
             meta = esc(" · ".join(p for p in (f"u/{c.author}" if c.author else "[deleted]", c.score, c.date) if p))
-            item = f"<p><strong>{meta}</strong></p>{c_html}"
+            item = f"<p><strong>{meta}</strong></p>{c.body}"
             for _ in range(c.depth):
                 item = f"<blockquote>{item}</blockquote>"
             parts.append(f"<div>{item}</div>")

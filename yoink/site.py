@@ -21,7 +21,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -262,7 +262,6 @@ class HttpSession:
         url: str,
         *,
         data: bytes | Mapping[str, object] | None = None,
-        json_body: object | None = None,
         headers: Mapping[str, str] | None = None,
         referer: str | None = None,
         timeout: float = 60.0,
@@ -273,10 +272,7 @@ class HttpSession:
         if headers:
             req_headers.update(headers)
         payload: bytes | None = None
-        if json_body is not None:
-            payload = json.dumps(json_body).encode("utf-8")
-            req_headers.setdefault("Content-Type", "application/json")
-        elif isinstance(data, Mapping):
+        if isinstance(data, Mapping):
             payload = urllib.parse.urlencode(data).encode("utf-8")
             req_headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
         elif isinstance(data, bytes):
@@ -310,12 +306,11 @@ class HttpSession:
         url: str,
         *,
         data: bytes | Mapping[str, object] | None = None,
-        json_body: object | None = None,
         headers: Mapping[str, str] | None = None,
         referer: str | None = None,
         timeout: float = 60.0,
     ) -> HttpResponse:
-        return self.request("POST", url, data=data, json_body=json_body, headers=headers, referer=referer, timeout=timeout)
+        return self.request("POST", url, data=data, headers=headers, referer=referer, timeout=timeout)
 
     def download(
         self,
@@ -363,12 +358,11 @@ def _maybe_gunzip(body: bytes) -> bytes:
 # ---------------------------------------------------------------- streaming command runner
 
 
-def run_streaming(cmd: Sequence[str], *, cwd: Path | None = None) -> tuple[int, str]:
+def run_streaming(cmd: Sequence[str]) -> tuple[int, str]:
     """Run a command, streaming combined output live to stderr while returning `(returncode, output)`."""
     try:
         proc = subprocess.Popen(
             list(cmd),
-            cwd=cwd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -411,11 +405,9 @@ class SiteContext:
     now: Callable[[], float] = time.time
     sleep: Callable[[float], None] = time.sleep
     http_handlers: tuple[urllib.request.BaseHandler, ...] = ()
-    fetch_fn: Callable[[str, bool, str | None, float], chain.Page] | None = None
     talk_fn: Callable[[str], str] | None = None
     article_save_fn: Callable[[str], SiteResult] | None = None
     article_upload_fn: Callable[[str, bytes, str], SiteResult] | None = None
-    read_html_fn: Callable[[bytes, str, str, bool], str] | None = None
     dispatch_fn: Callable[[str], SiteResult | str] | None = None
     run_streaming_fn: Callable[[Sequence[str]], tuple[int, str]] = run_streaming
     _cookie_cache: dict[tuple[str | None, str | None], list[tuple]] = field(default_factory=dict, repr=False)
@@ -440,8 +432,6 @@ class SiteContext:
         if container is not None:
             use_login = True
         interval = self.home_interval if min_interval is None else min_interval
-        if self.fetch_fn is not None:
-            return self.fetch_fn(url, use_login, eff_container, interval)
         if use_login:
             page, _ = chain.fetch_login(url, profile=self.profile, container=eff_container, state_dir=self.state_dir)
             return page
@@ -520,8 +510,6 @@ class SiteContext:
             if raw is None:
                 page = self.fetch(url)
                 raw, content_type, url = page.body, page.content_type, page.url
-            if self.read_html_fn is not None:
-                return self.read_html_fn(raw, url, content_type, self.frontmatter)
             return chain.defuddle_markdown(raw, url, content_type=content_type, frontmatter=self.frontmatter)
         if raw is not None:
             if self.article_upload_fn is None:
