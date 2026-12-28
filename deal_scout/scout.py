@@ -59,6 +59,16 @@ class Search:
     max_pages: int | None = None
 
 
+def _opt_float(v: Decimal | None) -> float | None:
+    return float(v) if v is not None else None
+
+
+def _opt_decimal(v: object) -> Decimal | None:
+    if isinstance(v, bool) or not isinstance(v, int | float | str):
+        return None
+    return Decimal(str(v))
+
+
 @dataclass(frozen=True)
 class MarketData:
     query: str
@@ -91,21 +101,17 @@ class MarketData:
 
     @classmethod
     def from_cache(cls, data: dict) -> MarketData:
-        def dec(key: str) -> Decimal | None:
-            v = data.get(key)
-            return Decimal(str(v)) if v is not None else None
-
         return cls(
             query=str(data.get("query") or ""),
             product_id=data.get("product_id"),
             product_name=data.get("product_name"),
             product_url=data.get("product_url"),
-            cheapest_new=dec("cheapest_new"),
+            cheapest_new=_opt_decimal(data.get("cheapest_new")),
             cheapest_shop=data.get("cheapest_shop"),
             in_stock=bool(data.get("in_stock", False)),
-            year_low=dec("year_low"),
-            year_median=dec("year_median"),
-            year_high=dec("year_high"),
+            year_low=_opt_decimal(data.get("year_low")),
+            year_median=_opt_decimal(data.get("year_median")),
+            year_high=_opt_decimal(data.get("year_high")),
             error=data.get("error"),
         )
 
@@ -119,7 +125,6 @@ class Evaluation:
     part_name: str = ""
     msrp: Decimal | None = None
     market: MarketData | None = None
-    skipped_triage: bool = False
     delivered: bool | None = None
 
 
@@ -178,15 +183,13 @@ def read_config(path: Path) -> list[Search]:
             if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1:
                 raise BadConfig(f"{path}: search {i} max_pages must be a positive integer, got {max_pages!r}")
         site_norm = site.strip().lower()
-        name = entry.get("name")
-        if name is not None and (not isinstance(name, str) or not name.strip()):
-            raise BadConfig(f"{path}: search {i} name must be a non-empty string")
-        label = name.strip() if isinstance(name, str) else f"{site_norm}:{category.strip()}:{query.strip()}"
+        cat_clean = category.strip()
+        query_clean = query.strip()
         searches.append(Search(
-            name=label,
+            name=f"{site_norm}:{cat_clean}:{query_clean}",
             site=site_norm,
-            query=query.strip(),
-            category=category.strip(),
+            query=query_clean,
+            category=cat_clean,
             note=note.strip(),
             max_pages=max_pages,
         ))
@@ -219,7 +222,7 @@ def append_seen(path: Path, evaluation: Evaluation, seen_at: str) -> None:
         "search": evaluation.search.name,
         "site": evaluation.listing.site,
         "title": evaluation.listing.title,
-        "price": float(evaluation.listing.price) if evaluation.listing.price is not None else None,
+        "price": _opt_float(evaluation.listing.price),
         "url": evaluation.listing.url,
         "deal": evaluation.deal,
         "mailed": evaluation.delivered,
@@ -533,7 +536,7 @@ def _listing_payload(listing: Listing) -> dict:
         "id": listing.id,
         "site": listing.site,
         "title": listing.title,
-        "price_eur": float(listing.price) if listing.price is not None else None,
+        "price_eur": _opt_float(listing.price),
         "url": listing.url,
         "snippet": listing.snippet[:400],
         "location": listing.location,
@@ -545,12 +548,12 @@ def _market_payload(market: MarketData) -> dict:
     return {
         "matched_product": market.product_name,
         "url": market.product_url,
-        "cheapest_new_eur": float(market.cheapest_new) if market.cheapest_new is not None else None,
+        "cheapest_new_eur": _opt_float(market.cheapest_new),
         "cheapest_shop": market.cheapest_shop,
         "in_stock": market.in_stock,
-        "year_low_eur": float(market.year_low) if market.year_low is not None else None,
-        "year_median_eur": float(market.year_median) if market.year_median is not None else None,
-        "year_high_eur": float(market.year_high) if market.year_high is not None else None,
+        "year_low_eur": _opt_float(market.year_low),
+        "year_median_eur": _opt_float(market.year_median),
+        "year_high_eur": _opt_float(market.year_high),
         "error": market.error,
     }
 
@@ -558,7 +561,7 @@ def _market_payload(market: MarketData) -> dict:
 # --- alert emails
 
 
-def _fmt_eur(amount: Decimal | None) -> str:
+def format_eur(amount: Decimal | None) -> str:
     if amount is None:
         return "n/a"
     if amount == amount.to_integral_value():
@@ -570,7 +573,7 @@ def format_deal_email(ev: Evaluation) -> tuple[str, str]:
     """Return (subject, body) for one deal alert email."""
     title = ev.listing.title.strip()
     short_title = title if len(title) <= 65 else title[:62].rstrip() + "..."
-    subject = f"💶 Deal: {short_title} — {_fmt_eur(ev.listing.price)} ({ev.listing.site})"
+    subject = f"💶 Deal: {short_title} — {format_eur(ev.listing.price)} ({ev.listing.site})"
 
     where_parts = [ev.listing.site, ev.search.category]
     if ev.listing.location:
@@ -578,7 +581,7 @@ def format_deal_email(ev: Evaluation) -> tuple[str, str]:
 
     lines = [
         title,
-        f"Price: {_fmt_eur(ev.listing.price)} ({', '.join(where_parts)})",
+        f"Price: {format_eur(ev.listing.price)} ({', '.join(where_parts)})",
         f"Link: {ev.listing.url}",
         "",
         f"Reason: {ev.reason}",
@@ -592,20 +595,20 @@ def format_deal_email(ev: Evaluation) -> tuple[str, str]:
             stock = f"at {m.cheapest_shop} (in stock)" if m.in_stock and m.cheapest_shop else (
                 "in stock" if m.in_stock else "listed, not currently in stock"
             )
-            lines.append(f"- Cheapest new today: {_fmt_eur(m.cheapest_new)} {stock}")
+            lines.append(f"- Cheapest new today: {format_eur(m.cheapest_new)} {stock}")
         else:
             lines.append("- Cheapest new today: none in stock")
         if any(v is not None for v in (m.year_low, m.year_median, m.year_high)):
             lines.append(
-                f"- Geizhals 1-year history: low {_fmt_eur(m.year_low)}, "
-                f"median {_fmt_eur(m.year_median)}, high {_fmt_eur(m.year_high)}"
+                f"- Geizhals 1-year history: low {format_eur(m.year_low)}, "
+                f"median {format_eur(m.year_median)}, high {format_eur(m.year_high)}"
             )
         else:
             lines.append("- Geizhals 1-year history: unavailable")
     else:
         lines.append("- Geizhals match: none found")
     if ev.msrp is not None:
-        lines.append(f"- Launch price (MSRP): {_fmt_eur(ev.msrp)}")
+        lines.append(f"- Launch price (MSRP): {format_eur(ev.msrp)}")
 
     lines.extend([
         "",
@@ -679,7 +682,6 @@ def _evaluate_search(
     now: Callable[[], float],
     dry_run: bool,
 ) -> None:
-    by_id = {item.id: item for item in unseen}
     candidates: list[tuple[Listing, str, str, Decimal | None]] = []
 
     # Stage A: triage broken/irrelevant listings and extract Geizhals queries
@@ -709,20 +711,17 @@ def _evaluate_search(
                     listing=item,
                     deal=False,
                     reason=str(triage.get("skip_reason") or "Skipped in triage.").strip(),
-                    skipped_triage=True,
                 )
                 report.evaluations.append(ev)
                 if not dry_run:
                     append_seen(seen_path, ev, _iso_now(now()))
                     seen.add(item.id)
             else:
-                msrp_raw = triage.get("msrp_eur")
-                msrp = Decimal(str(msrp_raw)) if isinstance(msrp_raw, int | float) else None
                 candidates.append((
                     item,
                     str(triage.get("part_name") or item.title).strip(),
                     str(triage.get("geizhals_query") or item.title).strip(),
-                    msrp,
+                    _opt_decimal(triage.get("msrp_eur")),
                 ))
 
     if not candidates:
@@ -747,7 +746,7 @@ def _evaluate_search(
                 {
                     **_listing_payload(item),
                     "part_name": part_name,
-                    "msrp_eur": float(msrp) if msrp is not None else None,
+                    "msrp_eur": _opt_float(msrp),
                     "geizhals": _market_payload(market),
                 }
                 for item, part_name, msrp, market in batch
@@ -766,15 +765,14 @@ def _evaluate_search(
             if verdict is None:
                 report.errors.append(f"{search.name}: judge omitted {item.id}")
                 continue
-            final_msrp_raw = verdict.get("msrp_eur")
-            final_msrp = Decimal(str(final_msrp_raw)) if isinstance(final_msrp_raw, int | float) else msrp
+            final_msrp = _opt_decimal(verdict.get("msrp_eur"))
             ev = Evaluation(
                 search=search,
-                listing=by_id[item.id],
+                listing=item,
                 deal=bool(verdict.get("deal")),
                 reason=str(verdict.get("reason") or "").strip(),
                 part_name=part_name,
-                msrp=final_msrp,
+                msrp=final_msrp if final_msrp is not None else msrp,
                 market=market,
             )
             report.judged += 1
@@ -827,10 +825,10 @@ def report_to_dict(report: RunReport) -> dict:
                 "site": e.listing.site,
                 "search": e.search.name,
                 "title": e.listing.title,
-                "price_eur": float(e.listing.price) if e.listing.price is not None else None,
+                "price_eur": _opt_float(e.listing.price),
                 "url": e.listing.url,
                 "part_name": e.part_name,
-                "msrp_eur": float(e.msrp) if e.msrp is not None else None,
+                "msrp_eur": _opt_float(e.msrp),
                 "geizhals": _market_payload(e.market) if e.market else None,
                 "reason": e.reason,
                 "delivered": e.delivered,

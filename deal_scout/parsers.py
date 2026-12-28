@@ -15,15 +15,10 @@ GEIZHALS_BASE = "https://geizhals.at"
 
 # Willhaben ATTRIBUTE_TREE category IDs under Computer / Software (5824).
 WILLHABEN_CATEGORIES: dict[str, str] = {
-    "gpu": "5882",           # Grafikkarten
-    "ssd": "5869",           # Interne Festplatten
-    "hdd": "5869",           # Interne Festplatten
-    "storage": "5867",       # Festplatten / Speicherkarten
-    "ram": "5887",           # RAM-Speicher / Arbeitsspeicher
-    "cpu": "5880",           # CPUs / Prozessoren
-    "mainboard": "5885",     # Mainboards
-    "psu": "5886",           # Netzteile
-    "components": "5878",    # PC-Komponenten
+    "gpu": "5882",  # Grafikkarten
+    "ssd": "5869",  # Interne Festplatten
+    "hdd": "5869",  # Interne Festplatten
+    "ram": "5887",  # RAM-Speicher / Arbeitsspeicher
 }
 
 
