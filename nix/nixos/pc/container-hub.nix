@@ -8,7 +8,7 @@
 # a dispatch worker (agent-user.nix) reaches max's hub through that address
 # and acts in his sessions. max's own processes reach it on the socket, or
 # through this address as the rule lets them.
-{ pkgs, hostSlots, ... }:
+{ pkgs, lib, hostSlots, ... }:
 let
   # The hub's port and socket, as nix/home/container-hub.nix gives them.
   port = 8377;
@@ -16,7 +16,14 @@ let
   # Locally sent, to an address of pc's own, from any user but max. tcp-reset:
   # the connection is refused at once rather than left to time out. The
   # firewall's reload re-runs extraCommands, so the delete has the exact shape.
-  rule = "OUTPUT -p tcp --dport ${toString port} -m addrtype --dst-type LOCAL -m owner ! --uid-owner max -j REJECT --reject-with tcp-reset";
+  own = "OUTPUT -p tcp --dport ${toString port} -m addrtype --dst-type LOCAL";
+  refuse = "-j REJECT --reject-with tcp-reset";
+  rules = [
+    "${own} -m owner ! --uid-owner max ${refuse}"
+    # Nor from a system unit that runs as max: copyparty and youtube-download open files from the web, and the hub
+    # would hand whatever takes one of them over the sessions their sandbox keeps from it.
+    "${own} -m cgroup --path system.slice ${refuse}"
+  ];
 in
 {
   # The slots the hub tab shows for a move to pc.
@@ -30,7 +37,7 @@ in
   ];
 
   networking.firewall = {
-    extraCommands = "ip46tables -A ${rule}";
-    extraStopCommands = "ip46tables -D ${rule} || true";
+    extraCommands = lib.concatMapStrings (rule: "ip46tables -A ${rule}\n") rules;
+    extraStopCommands = lib.concatMapStrings (rule: "ip46tables -D ${rule} || true\n") rules;
   };
 }

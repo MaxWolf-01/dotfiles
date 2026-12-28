@@ -14,7 +14,7 @@ from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor
 from operator import itemgetter
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from agent_time.acts import Known, act_of
 from agent_time.homes import HERE, Home, Profile, Run, epoch, front_end, parsed, transcripts
@@ -22,6 +22,8 @@ from agent_time.homes import HERE, Home, Profile, Run, epoch, front_end, parsed,
 Span = tuple[float, float]
 Piece = tuple[float, float, str]
 """From, to, and the key of the part in GROUPS it is."""
+Reply = Any
+"""One reply of a model with its tokens, as the `replies` of mx's adapters gives it (`Reply`, operation_show.py)."""
 
 
 class Part(NamedTuple):
@@ -71,13 +73,17 @@ class Session(NamedTuple):
     path: Path
     last: float
     """When its last entry was written, a turn under way included."""
+    replies: list[Reply]
+    """Its subagents' among them."""
 
 
 class Reading(NamedTuple):
-    """One transcript: the session max sat at, or None, and the pieces of the logged runs whose transcript it is."""
+    """One transcript: the session max sat at, or None, the pieces of the logged runs whose transcript it is, and, where a
+    run names its session, the replies in it."""
 
     session: Session | None
     runs: dict[Span, list[Piece]]
+    said: list[Reply]
 
 
 class Spent(NamedTuple):
@@ -86,6 +92,8 @@ class Spent(NamedTuple):
     """Every run, one that no transcript is found for as one piece that says so."""
     where: dict[str, Path]
     """The transcript of each session a run names, by the session's id."""
+    said: dict[str, list[Reply]]
+    """The replies in every transcript of each such session."""
 
 
 def read(homes: list[Home], runs: list[Run], theirs: Profile, since: float) -> Spent:
@@ -106,7 +114,7 @@ def read(homes: list[Home], runs: list[Run], theirs: Profile, since: float) -> S
             if home.account is None or session in of_session:
                 asked.append((path, session, home.account is None, naps if home.name.startswith(f"{HERE}/") else []))
     # a run's transcript that a machine's copy holds as well is read once, the longer one
-    jobs = [(path, session, may_be_his, [r.span for r in of_session.get(session, []) if longest[session][1] == path], away)
+    jobs = [(path, session, may_be_his, session in of_session, [r.span for r in of_session.get(session, []) if longest[session][1] == path], away)
             for path, session, may_be_his, away in asked]
     with ProcessPoolExecutor(min(6, os.cpu_count() or 1)) as pool:
         readings = list(pool.map(read_transcript, *zip(*jobs, strict=True), chunksize=8)) if jobs else []
@@ -114,32 +122,43 @@ def read(homes: list[Home], runs: list[Run], theirs: Profile, since: float) -> S
     sessions: dict[str, Session] = {}
     for session in (r.session for r in readings if r.session and not theirs.has_directory(r.session.cwd)):
         sessions[session.id] = joined(sessions[session.id], session) if session.id in sessions else session
+    said: dict[str, dict[str, Reply]] = {}
+    for (_, session, _, _), reading in zip(asked, readings, strict=True):
+        said.setdefault(session, {}).update((r.id, r) for r in reading.said)
     return Spent(list(sessions.values()),
                  {run: seen.get((run.session, run.span)) or [(run.start, run.end, "unseen")] for run in runs},
-                 {session: path for session, (_, path) in longest.items()})
+                 {session: path for session, (_, path) in longest.items()},
+                 {session: list(replies.values()) for session, replies in said.items()})
 
 
 def joined(one: Session, other: Session) -> Session:
     """A session that moved to another machine left a copy behind. A turn in both is `one`'s, which this host's own
     transcripts come first as: only theirs know when it slept."""
     fuller = max(one, other, key=lambda s: len(s.turns))
-    return fuller._replace(typed=one.typed + other.typed, turns=other.turns | one.turns, last=max(one.last, other.last))
+    return fuller._replace(typed=one.typed + other.typed, turns=other.turns | one.turns, last=max(one.last, other.last),
+                           replies=list({r.id: r for r in (*other.replies, *one.replies)}.values()))
 
 
-def read_transcript(path: Path, session: str, may_be_his: bool, runs: list[Span], naps: list[Span]) -> Reading:
-    """`may_be_his`: whether it is in a home of max's own, where a session that names no model run is his."""
+def read_transcript(path: Path, session: str, may_be_his: bool, named: bool, runs: list[Span], naps: list[Span]) -> Reading:
+    """`may_be_his`: whether it is in a home of max's own, where a session that names no model run is his. `named`: whether
+    a run names its session, though its pieces may be read from another transcript of it, and `runs` be empty."""
     adapter = front_end().of(path)
     cwd, person = adapter.started_in(path)
     his = may_be_his and person  # a model run's own is told by its line in the run log
+    if not his and not named:
+        return Reading(None, {}, [])
+    replies = adapter.replies(path)
     if not his and not runs:
-        return Reading(None, {})
+        return Reading(None, {}, replies)
     entries = said_in(path)
     marked = adapter is front_end().default()  # the transcript marks who typed a prompt and when a turn ended
     turns = (marked_turns(entries) if marked else turns_between(entries)) if his else []
     model, calls = at_work(entries)
     pieces = {span: cut(span, model, calls, naps) for span in {*turns, *runs}}
     typed = [] if cwd.startswith(TEMPORARY) else [epoch(e["timestamp"]) for e in entries if by_hand(e, marked)]
-    return Reading(Session(session, typed, {t: pieces[t] for t in turns}, cwd, path, epoch(entries[-1]["timestamp"]) if entries else 0.0) if his else None, {r: pieces[r] for r in runs})
+    last = epoch(entries[-1]["timestamp"]) if entries else 0.0
+    return Reading(Session(session, typed, {t: pieces[t] for t in turns}, cwd, path, last, replies) if his else None,
+                   {r: pieces[r] for r in runs}, replies if named else [])
 
 
 def said_in(path: Path) -> list[dict]:
