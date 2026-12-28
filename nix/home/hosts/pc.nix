@@ -10,6 +10,7 @@
     ../container-hub.nix
     ../helferline-mirror.nix
     ../pc-timers.nix
+    ../queue.nix
   ];
 
   # No loopback port, since the dispatch workers run beside max here. The
