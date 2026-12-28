@@ -14,7 +14,8 @@ Every voice is compared with everyone known by voice, listed or not; someone bec
 remakes nothing until --again voices.
 `me` is who the notes are written for, `context` what is known about the recording, `date`,
 `language` and `keyterms` what the transcription is told. `service` is who transcribes, elevenlabs
-(which it is without the line) or mai. `want` picks from transcript, notes, clean, slides and page;
+or mai; without the line it is mai for a talk and elevenlabs for recordings. `want` picks from
+transcript, notes, clean, slides and page;
 without it a project gets transcript, notes and page, and slides where a video is given.
 
 A project's time is the clock with the gaps taken out: its recordings and stretches are laid
@@ -55,7 +56,7 @@ from scribe import words as words_step
 from scribe.common import LOG, Failed, Progress, encode, hms, read_json, recording_date, run_cmd, sha256_of, slug, write_json
 from scribe.conversation import labels, people, shape_of, with_surnames
 from scribe.page import render_folder
-from scribe.services import DEFAULT, UNNAMED, Service, service
+from scribe.services import DEFAULT, TALKS, UNNAMED, Service, service
 
 
 STEPS = ["words", "voices", "clean", "notes", "slides", "page"]
@@ -111,8 +112,12 @@ def read_project(folder: Path) -> dict:
         raise Failed("project.toml names `recordings` or a `url`, one of the two")
     if set(p.get("want", [])) - WANTS:
         raise Failed(f"want holds {', '.join(sorted(set(p['want']) - WANTS))}; it can hold {', '.join(sorted(WANTS))}")
-    service(p.get("service", DEFAULT))
+    service(service_named(p))
     return p
+
+
+def service_named(p: dict) -> str:
+    return p.get("service") or (TALKS if p.get("url") else DEFAULT)
 
 
 def digest(*parts) -> str:
@@ -240,7 +245,7 @@ class Make:
     def words_of(self, name: str, audio: list, running: bool, span) -> dict:
         terms = self.p.get("keyterms", [])
         lang = self.p.get("language", "auto")
-        by = self.p.get("service", DEFAULT)
+        by = service_named(self.p)
         out = self.folder / "cache" / "words" / f"{slug(name, 80)}.json"
         key = digest([a.sha256 for a in audio], span, lang, terms, running, *([by] if by != UNNAMED else []))
 

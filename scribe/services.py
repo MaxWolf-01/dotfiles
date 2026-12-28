@@ -141,6 +141,8 @@ SERVICES = {
         trouble="https://azure.status.microsoft says whether the service is down"),
 }
 DEFAULT = "elevenlabs"
+TALKS = "mai"
+"""The service of a talk whose project names none."""
 UNNAMED = "elevenlabs"
 """The service of a kept transcription, or of a project's words, that names none: both are older than the choice."""
 
