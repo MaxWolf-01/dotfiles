@@ -153,9 +153,7 @@ SERVICES = {
         charge=lambda headers, seconds: (seconds / 3600 * MAI_USD_PER_HOUR, f"at ${MAI_USD_PER_HOUR:.2f} an hour, its price in December 2026"),
         trouble="https://azure.status.microsoft says whether the service is down"),
 }
-DEFAULT = "elevenlabs"
-TALKS = "mai"
-"""The service of a talk whose project names none."""
+DEFAULT = "mai"
 UNNAMED = "elevenlabs"
 """The service of a kept transcription, or of a project's words, that names none: both are older than the choice."""
 
