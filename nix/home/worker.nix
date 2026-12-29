@@ -40,6 +40,7 @@ let
     tmux
     uv
     xvfb-run
+    (pkgs.callPackage ../yoink.nix { })
   ];
 
   leftovers = pkgs.writeShellApplication {

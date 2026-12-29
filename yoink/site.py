@@ -459,6 +459,7 @@ class SiteContext:
             state_dir=self.state_dir,
             min_interval=interval,
             country=country,
+            fallback_defuddle=(self.mode == "read"),
             now=self.now,
             sleep=self.sleep,
         )
