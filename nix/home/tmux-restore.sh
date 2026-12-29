@@ -35,20 +35,21 @@ if "$tmux" list-sessions &>/dev/null; then
     exit 0
 fi
 
-# Power loss can leave `last` naming a save that was never flushed (0 bytes).
-if [ ! -s "$last" ]; then
+# Power loss can leave `last` naming a save that was never flushed (0 bytes), a server that died one without a pane.
+has_panes() { grep -q $'^pane\t' "$1" 2>/dev/null; }
+if ! has_panes "$last"; then
     for f in $(ls -t "$dir"/tmux_resurrect_*.txt 2>/dev/null); do
-        [ -s "$f" ] || continue
+        has_panes "$f" || continue
         ln -sfn "${f##*/}" "$last"
         ts=${f##*/tmux_resurrect_}
         ts=${ts%.txt}
         # A link, not a copy: tmux-save hardlinks the two, and cp refuses one file under two names.
         [ -s "$dir/pane_contents_$ts.tar.gz" ] && ln -f "$dir/pane_contents_$ts.tar.gz" "$dir/pane_contents.tar.gz"
-        echo "tmux-restore: 'last' save was empty/missing, restored from $ts" >&2
+        echo "tmux-restore: 'last' save had no panes, restored from $ts" >&2
         break
     done
 fi
-[ -s "$last" ] || exit 0
+has_panes "$last" || exit 0
 # The save this restore types its resumes from, which a save a minute on no longer holds where a resume failed:
 # tmux-resume-restored.sh types them again from it.
 ln -sfn "$(readlink "$last")" "$dir/restored"
