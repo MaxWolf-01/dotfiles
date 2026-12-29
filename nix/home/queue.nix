@@ -1,6 +1,6 @@
-# What starts the workers asked for on this machine (`queue --help`, of the mx plugin). The one whose entry in ./machines.nix
-# names a `queue` also keeps the order of every machine's; any other goes on without it while it is away.
-# The path unit starts `queue run` once something waits, and again after a boot; it ends by itself once nothing does.
+# What starts the workers asked for on this machine (`queue --help`, of the mx plugin).
+# The keeper, the machine whose entry in ./machines.nix has a `queue`, holds the order of every machine's workers; the others go on without it while it is away.
+# The path unit starts `queue run` once there is something to do, and again after a boot; it ends by itself once there is nothing.
 { config, pkgs, lib, ... }:
 {
   systemd.user.paths.mx-queue = {
@@ -25,7 +25,10 @@
       Environment = [
         "PATH=${lib.makeBinPath (with pkgs; [ bash coreutils git openssh uv ])}:${config.home.profileDirectory}/bin:/run/current-system/sw/bin:/usr/bin:/bin"
         "SSH_AUTH_SOCK=%t/ssh-agent"
+        "TMUX_TMPDIR=%t"
       ];
+      # A worker started on this machine may be the first in its tmux, whose server then runs in this unit and outlasts it.
+      KillMode = "process";
       Restart = "on-failure";
       RestartSec = 30;
     };
