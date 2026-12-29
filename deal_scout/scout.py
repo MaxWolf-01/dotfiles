@@ -33,6 +33,9 @@ from deal_scout.parsers import (
 SITES = frozenset({"willhaben", "amazon"})
 AMAZON_DEFAULT_MAX_PAGES = 3
 GEIZHALS_CACHE_TTL = 24 * 3600
+GEIZHALS_OLOSTEP_UNTIL = dt.date(2027, 1, 16)
+MIN_PRICE_DROP_EUR = Decimal("5")
+MIN_PRICE_DROP_RATIO = Decimal("0.05")
 DEFAULT_TIME_BUDGET = 90 * 60
 TRIAGE_BATCH_SIZE = 15
 JUDGE_BATCH_SIZE = 10
@@ -127,6 +130,7 @@ class Evaluation:
     part_name: str = ""
     msrp: Decimal | None = None
     market: MarketData | None = None
+    previous_price: Decimal | None = None
     delivered: bool | None = None
 
 
@@ -205,9 +209,9 @@ def read_config(path: Path) -> list[Search]:
 # --- state persistence
 
 
-def load_seen(path: Path) -> set[str]:
-    """Return every listing ID already recorded in seen.jsonl."""
-    seen: set[str] = set()
+def load_seen(path: Path) -> dict[str, Decimal | None]:
+    """Return each seen listing ID mapped to its last recorded price in seen.jsonl."""
+    seen: dict[str, Decimal | None] = {}
     if not path.is_file():
         return seen
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -215,8 +219,22 @@ def load_seen(path: Path) -> set[str]:
             continue
         rec = json.loads(line)
         if isinstance(rec, dict) and isinstance(rec.get("id"), str):
-            seen.add(rec["id"])
+            seen[rec["id"]] = _opt_decimal(rec.get("price"))
     return seen
+
+
+def should_evaluate(listing: Listing, seen: dict[str, Decimal | None]) -> bool:
+    """True for unseen listings, previously unpriced listings that now carry a price,
+    or seen listings whose price dropped by at least max(€5, 5%)."""
+    if listing.id not in seen:
+        return True
+    if listing.price is None:
+        return False
+    prev = seen[listing.id]
+    if prev is None:
+        return listing.price > 1
+    threshold = max(MIN_PRICE_DROP_EUR, prev * MIN_PRICE_DROP_RATIO)
+    return (prev - listing.price) >= threshold
 
 
 def append_seen(path: Path, evaluation: Evaluation, seen_at: str) -> None:
@@ -380,6 +398,11 @@ def _fetch_amazon_search(search: Search, fetch: Fetch) -> tuple[list[Listing], l
     return listings, errors
 
 
+def geizhals_via_olostep(now: float) -> bool:
+    """Use Olostep for Geizhals search/product pages through 2027-01-16, then switch to home automatically."""
+    return dt.datetime.fromtimestamp(now, tz=dt.UTC).date() <= GEIZHALS_OLOSTEP_UNTIL
+
+
 def lookup_geizhals(query: str, fetch: Fetch, cache: GeizhalsCache, now: float) -> MarketData:
     """Look up cheapest new in-stock price and 1-year history on Geizhals, cached for 24h."""
     clean = " ".join(query.split())
@@ -388,7 +411,8 @@ def lookup_geizhals(query: str, fetch: Fetch, cache: GeizhalsCache, now: float) 
     if cached := cache.get(clean, now):
         return cached
 
-    search_html = fetch(geizhals_search_url(clean), False)
+    via_olostep = geizhals_via_olostep(now)
+    search_html = fetch(geizhals_search_url(clean), via_olostep)
     candidates = parse_geizhals_search(search_html)
     if not candidates:
         empty = MarketData(query=clean)
@@ -402,7 +426,7 @@ def lookup_geizhals(query: str, fetch: Fetch, cache: GeizhalsCache, now: float) 
     errors: list[str] = []
 
     try:
-        product_html = fetch(cand.url, False)
+        product_html = fetch(cand.url, via_olostep)
         offer = parse_geizhals_product(product_html)
         if offer is not None:
             cheapest_new = offer.price
@@ -606,9 +630,13 @@ def format_deal_email(ev: Evaluation) -> tuple[str, str]:
     if ev.listing.location:
         where_parts.append(ev.listing.location)
 
+    price_line = format_eur(ev.listing.price)
+    if ev.previous_price is not None:
+        price_line = f"{price_line} (was {format_eur(ev.previous_price)})"
+
     lines = [
         title,
-        f"Price: {format_eur(ev.listing.price)} ({', '.join(where_parts)})",
+        f"Price: {price_line} ({', '.join(where_parts)})",
         f"Link: {ev.listing.url}",
         "",
         f"Reason: {ev.reason}",
@@ -689,13 +717,13 @@ def run_scout(
         listings, fetch_errors = fetch_search_listings(search, fetch)
         report.errors.extend(fetch_errors)
         report.fetched += len(listings)
-        unseen = [item for item in listings if item.id not in seen]
-        if not unseen:
+        to_eval = [(item, seen.get(item.id)) for item in listings if should_evaluate(item, seen)]
+        if not to_eval:
             continue
-        report.new += len(unseen)
+        report.new += len(to_eval)
 
         _evaluate_search(
-            search, unseen, seen, seen_path, cache, report,
+            search, to_eval, seen, seen_path, cache, report,
             fetch=fetch, judge=judge, send=send, now=now, dry_run=dry_run, deadline=deadline,
         )
         if report.stopped_at_budget:
@@ -705,8 +733,8 @@ def run_scout(
 
 def _evaluate_search(
     search: Search,
-    unseen: list[Listing],
-    seen: set[str],
+    to_eval: list[tuple[Listing, Decimal | None]],
+    seen: dict[str, Decimal | None],
     seen_path: Path,
     cache: GeizhalsCache,
     report: RunReport,
@@ -720,7 +748,7 @@ def _evaluate_search(
 ) -> None:
     # Process in triage batches, and within each batch look up, judge, mail, and persist in small chunks
     # so a long first run makes incremental progress before hitting its time budget.
-    for triage_batch in _batched(unseen, TRIAGE_BATCH_SIZE):
+    for triage_batch in _batched(to_eval, TRIAGE_BATCH_SIZE):
         if deadline is not None and now() >= deadline:
             report.stopped_at_budget = True
             return
@@ -741,21 +769,21 @@ def _evaluate_search(
 
 def _triage_batch(
     search: Search,
-    batch: list[Listing],
-    seen: set[str],
+    batch: list[tuple[Listing, Decimal | None]],
+    seen: dict[str, Decimal | None],
     seen_path: Path,
     report: RunReport,
     *,
     judge: Judge,
     now: Callable[[], float],
     dry_run: bool,
-) -> list[tuple[Listing, str, str, Decimal | None]]:
+) -> list[tuple[Listing, Decimal | None, str, str, Decimal | None]]:
     prompt = json.dumps({
         "site": search.site,
         "category": search.category,
         "query": search.query,
         "note": search.note,
-        "listings": [_listing_payload(item) for item in batch],
+        "listings": [_listing_payload(item) for item, _ in batch],
     }, ensure_ascii=False)
     try:
         out, cost = judge(TRIAGE_SYSTEM, prompt, TRIAGE_SCHEMA)
@@ -765,8 +793,8 @@ def _triage_batch(
     report.cost_usd += cost
     returned = {str(x["id"]): x for x in out.get("items", []) if isinstance(x, dict) and "id" in x}
 
-    candidates: list[tuple[Listing, str, str, Decimal | None]] = []
-    for item in batch:
+    candidates: list[tuple[Listing, Decimal | None, str, str, Decimal | None]] = []
+    for item, prev_price in batch:
         triage = returned.get(item.id)
         if triage is None:
             report.errors.append(f"{search.name}: triage omitted {item.id}")
@@ -777,14 +805,16 @@ def _triage_batch(
                 listing=item,
                 deal=False,
                 reason=str(triage.get("skip_reason") or "Skipped in triage.").strip(),
+                previous_price=prev_price,
             )
             report.evaluations.append(ev)
             if not dry_run:
                 append_seen(seen_path, ev, _iso_now(now()))
-                seen.add(item.id)
+                seen[item.id] = item.price
         else:
             candidates.append((
                 item,
+                prev_price,
                 str(triage.get("part_name") or item.title).strip(),
                 str(triage.get("geizhals_query") or item.title).strip(),
                 _opt_decimal(triage.get("msrp_eur")),
@@ -794,8 +824,8 @@ def _triage_batch(
 
 def _lookup_and_judge_batch(
     search: Search,
-    batch: list[tuple[Listing, str, str, Decimal | None]],
-    seen: set[str],
+    batch: list[tuple[Listing, Decimal | None, str, str, Decimal | None]],
+    seen: dict[str, Decimal | None],
     seen_path: Path,
     cache: GeizhalsCache,
     report: RunReport,
@@ -806,8 +836,8 @@ def _lookup_and_judge_batch(
     now: Callable[[], float],
     dry_run: bool,
 ) -> None:
-    enriched: list[tuple[Listing, str, Decimal | None, MarketData]] = []
-    for item, part_name, gh_query, msrp in batch:
+    enriched: list[tuple[Listing, Decimal | None, str, Decimal | None, MarketData]] = []
+    for item, prev_price, part_name, gh_query, msrp in batch:
         try:
             market = lookup_geizhals(gh_query, fetch, cache, now())
         except (FetchError, ParseError) as e:
@@ -816,7 +846,7 @@ def _lookup_and_judge_batch(
         if market.error:
             report.errors.append(f"{search.name}: Geizhals lookup failed for {item.id}: {market.error}")
             continue
-        enriched.append((item, part_name, msrp, market))
+        enriched.append((item, prev_price, part_name, msrp, market))
 
     if not enriched:
         return
@@ -829,11 +859,12 @@ def _lookup_and_judge_batch(
         "listings": [
             {
                 **_listing_payload(item),
+                **({"previous_price_eur": _opt_float(prev_price)} if prev_price is not None else {}),
                 "part_name": part_name,
                 "msrp_eur": _opt_float(msrp),
                 "geizhals": _market_payload(market),
             }
-            for item, part_name, msrp, market in enriched
+            for item, prev_price, part_name, msrp, market in enriched
         ],
     }, ensure_ascii=False)
     try:
@@ -844,7 +875,7 @@ def _lookup_and_judge_batch(
     report.cost_usd += cost
     returned = {str(x["id"]): x for x in out.get("verdicts", []) if isinstance(x, dict) and "id" in x}
 
-    for item, part_name, msrp, market in enriched:
+    for item, prev_price, part_name, msrp, market in enriched:
         verdict = returned.get(item.id)
         if verdict is None:
             report.errors.append(f"{search.name}: judge omitted {item.id}")
@@ -858,6 +889,7 @@ def _lookup_and_judge_batch(
             part_name=part_name,
             msrp=final_msrp if final_msrp is not None else msrp,
             market=market,
+            previous_price=prev_price,
         )
         report.judged += 1
         report.evaluations.append(ev)
@@ -871,7 +903,7 @@ def _lookup_and_judge_batch(
                 report.errors.append(f"{item.id}: deal email was not delivered")
                 continue
         append_seen(seen_path, ev, _iso_now(now()))
-        seen.add(item.id)
+        seen[item.id] = item.price
 
 
 def _iso_now(ts: float) -> str:
