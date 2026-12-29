@@ -55,7 +55,7 @@ def convert(folder: Path, machine: str) -> str:
     an = json.loads((folder / "analysis.json").read_text()) if (folder / "analysis.json").exists() else {}
     project = {"title": talk.get("title") or an.get("title") or folder.name}
     if src.get("url"):
-        project["url"] = src["url"]
+        project["url"], project["service"] = src["url"], "elevenlabs"
     else:
         recording = folder / src["name"]
         if not recording.is_file():

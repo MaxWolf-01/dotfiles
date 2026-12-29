@@ -8,10 +8,11 @@ import sys
 import httpx
 
 from scribe.common import Failed, hms, read_json
-from scribe.words import SCRIBE_URL, env_key, store
+from scribe.services import ELEVENLABS_URL, SERVICES, from_environment, service_of
+from scribe.words import store
 
 
-API = SCRIBE_URL.split("/v1/")[0]
+API = ELEVENLABS_URL.split("/v1/")[0]
 SCRIBE_CREDITS_PER_HOUR = 1100
 """What a Scribe v2 request without keyterms has cost: 1,203 credits for 3,936 s of audio on the Starter plan."""
 USAGE_BAR = 30
@@ -24,7 +25,7 @@ PERIODS = {"monthly_period": (1, "monthly"), "3_month_period": (3, "quarterly"),
 def account(method: str, path: str, **kwargs) -> dict:
     """One request to the ElevenLabs API about the account; its JSON answer."""
     try:
-        r = httpx.request(method, API + path, headers={"xi-api-key": env_key()}, timeout=60, **kwargs)
+        r = httpx.request(method, API + path, headers={"xi-api-key": from_environment(SERVICES["elevenlabs"])["ELEVENLABS_API_KEY"]}, timeout=60, **kwargs)
     except httpx.HTTPError as exc:
         raise Failed(f"the request to ElevenLabs failed ({exc!r}). Check the network and run again.")
     if r.status_code != 200:
@@ -61,11 +62,11 @@ def months_before(t: dt.datetime, n: int) -> dt.datetime:
 
 
 def sent_since(start: dt.datetime) -> list[tuple[dt.datetime, dict]]:
-    """The transcription requests kept in the store that were made since start, oldest first."""
+    """The requests to ElevenLabs kept in the store that were made since start, oldest first."""
     sent = []
     for p in store().glob("*.json") if store().is_dir() else []:
         r = read_json(p)
-        if (at := dt.datetime.fromisoformat(r["at"]).replace(tzinfo=None)) >= start:
+        if service_of(r) == "elevenlabs" and (at := dt.datetime.fromisoformat(r["at"]).replace(tzinfo=None)) >= start:
             sent.append((at, r))
     return sorted(sent, key=lambda s: s[0])
 
