@@ -94,13 +94,9 @@ in
   systemd.user.tmpfiles.rules = [
     "d %t/host-slots 0700 - - -"
     "f %t/host-slots/lock 0600 - - -"
-  ] ++ lib.optionals config.usesQueue [
     "d %t/room 0700 - - -"
     "f %t/room/lock 0600 - - -"
   ];
-  # The laptop joins the queue once it is settled what goes on when pc is lost
-  # (the-queue-and-the-hypervisor-survive-a-lost-machine, in the agents tracker).
-  usesQueue = false;
 
   # Every process here is max's, so the hub keeps its loopback port beside the
   # socket, and the laptop's browser and tools reach it with no network at all.
