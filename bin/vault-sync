@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["boto3>=1.36", "tyro"]
+# dependencies = ["boto3>=1.36", "markdown-it-py", "tyro"]
 # ///
 """Sync whitelisted Obsidian vault notes to Quartz, and their media to R2.
 
@@ -36,6 +36,7 @@ from typing import TypedDict
 from urllib.parse import unquote
 
 import tyro
+from markdown_it import MarkdownIt
 
 HOME = Path.home()
 VAULT_DIR_DEFAULT = HOME / "repos/obsidian/knowledge-base"
@@ -83,22 +84,8 @@ def is_media(path: Path) -> bool:
     return path.suffix.lower() in MEDIA_EXTENSIONS
 
 
-def without_indented_code(text: str) -> str:
-    """The text less its indented code blocks: an indented line is code only after a blank line, and outside a
-    list, whose items' own paragraphs and nested items are indented as far."""
-    kept: list[str] = []
-    in_list, may_open = False, True
-    for line in text.splitlines(keepends=True):
-        if not line.strip():
-            may_open = True
-        elif re.match(r" {4}|\t", line):
-            if may_open and not in_list:
-                continue
-        else:
-            in_list = bool(re.match(r" {0,3}([-*+]|\d+[.)])\s", line)) or in_list and (not may_open or line[0] == " ")
-            may_open = False
-        kept.append(line)
-    return "".join(kept)
+CODE_SPAN = r"(?s)(?<![`\\])(`+)(?!`).+?(?<!`)\1(?!`)"
+MARKDOWN = MarkdownIt("commonmark").disable("reference")  # it would swallow a footnote that is one embed, `[^1]: ![[x.png]]`
 
 
 def extract_media_refs(markdown: str, file_path: str) -> set[str]:
@@ -106,48 +93,36 @@ def extract_media_refs(markdown: str, file_path: str) -> set[str]:
 
     Supports both Obsidian (![[img.png]], [[img.png]]) and standard
     markdown (![alt](img.png), [text](paper.pdf)) syntax. Skips URLs, comments
-    and code blocks, except litegal blocks: those render as image galleries, so
+    and code, except litegal blocks: those render as image galleries, so
     the embeds inside them are real media references.
     """
     # Quartz strips Obsidian comments from the raw text before parsing it, so a
     # %% inside code opens a comment too; only a closed pair is one.
     markdown = re.sub(r"%%.*?%%", "", markdown, flags=re.DOTALL)
-    litegal = "\n".join(
-        m.group(1) for m in re.finditer(r"```litegal\n(.*?)```", markdown, re.DOTALL)
-    )
-
-    # Strip code blocks and inline code. A code span ends on its own line and
-    # at a run of as many backticks as opened it: a backtick left unpaired
-    # would otherwise pair with one paragraphs later and hide what lies between.
-    # A fence may be indented as far as the list item it is in.
-    text = re.sub(r"(?ms)^[ \t]*(`{3,}|~{3,}).*?^[ \t]*\1[ \t]*$", "", markdown)
-    text = without_indented_code(text)
-    text = re.sub(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)", "", text)
-    text = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
-    text = f"{text}\n{litegal}"
+    texts: list[str] = []
+    refs: list[str] = []
+    for token in MARKDOWN.parse(markdown):
+        if token.type == "fence" and token.info.strip() == "litegal":
+            texts.append(token.content)
+        elif token.type in ("inline", "html_block"):
+            # As it was written, less its code spans: emphasis and entities would cut a wikilink's name up.
+            text = token.content if token.type == "html_block" else re.sub(CODE_SPAN, "", token.content)
+            texts.append(re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL))
+            # A markdown link's destination is percent-encoded: `paper%20one.pdf` names `paper one.pdf`.
+            links = [str(t.attrs.get("href") or t.attrs.get("src") or "") for t in token.children or []]
+            refs += [unquote(link.split("#")[0]) for link in links]
 
     ext = rf"\.({'|'.join(e[1:] for e in sorted(MEDIA_EXTENSIONS))})"
-    target = rf"[^\[\]|]*?{ext}[^|\]]*?"  # stays inside its own [[...]]
-    wikilinks = [
-        rf"!\[\[({target})(?:\|[^\]]+)?\]\]",  # ![[media|modifier]]
-        rf"\[\[({target})(?:\|[^\]]+)?\]\]",    # [[media|modifier]]
-    ]
-    # ![alt](media.ext), [text](paper.pdf#page=3), ![alt](<two words.png>), ![alt](media(1).ext "title").
-    # From the text's closing bracket on, as the text may itself be a picture.
-    markdown_link = rf"\]\(<?((?:[^()<>#]|\([^()]*\))*?{ext})(?:#[^)\s>]*)?>?(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)"
+    wikilink = rf"\[\[([^\[\]|]*?{ext}[^|\]]*?)(?:\|[^\]]+)?\]\]"  # [[media|modifier]], within its own brackets
+    # A wikilink is taken as written, less its #fragment (paper.pdf#page=3) and
+    # the backslash that escapes its pipe in a table.
+    refs += [m.group(1).split("#")[0].removesuffix("\\").strip()
+             for text in texts for m in re.finditer(wikilink, text, re.IGNORECASE)]
 
     names: set[str] = set()
     parent = Path(file_path).parent
-
-    # Quartz decodes a markdown link's destination before resolving it, so
-    # `paper%20one.pdf` names `paper one.pdf`; a wikilink is taken as written.
-    # A wikilink's #fragment (paper.pdf#page=3) is not part of the file name,
-    # nor is the backslash that escapes its pipe in a table.
-    refs = [m.group(1).split("#")[0].removesuffix("\\").strip()
-            for pat in wikilinks for m in re.finditer(pat, text, re.IGNORECASE)]
-    refs += [unquote(m.group(1).strip()) for m in re.finditer(markdown_link, text, re.IGNORECASE)]
     for ref in refs:
-        if ref.startswith(("http://", "https://")):
+        if not ref or ref.startswith(("http://", "https://")):
             continue
         resolved = (parent / ref).resolve() if not ref.startswith("/") else Path(ref)
         if is_media(resolved):  # not a note that `[[talk.mp4.md]]` links to
@@ -262,8 +237,7 @@ def sync(
             if path.is_file() and is_media(path) and path.name in referenced_media:
                 found.setdefault(path.name, {}).setdefault(path.resolve(), path)
 
-    # A link to a note titled `talk.mp4 notes` reads as a media reference too.
-    for name in sorted(n for n in referenced_media - found.keys() if is_media(Path(n))):
+    for name in sorted(referenced_media - found.keys()):
         log(f"Referenced media not found: {name}", "WARNING")
 
     if collisions := {name: paths for name, paths in found.items() if len(paths) > 1}:
