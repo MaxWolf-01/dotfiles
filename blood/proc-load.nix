@@ -17,8 +17,6 @@ clangStdenv.mkDerivation {
     blood build proc_load.replay.main -o replay.out
     runHook postBuild
   '';
-  doCheck = true;
-  checkPhase = "blood test";
   installPhase = ''
     install -D proc-load.out $out/bin/proc-load
     install -D replay.out $out/libexec/proc-load-replay

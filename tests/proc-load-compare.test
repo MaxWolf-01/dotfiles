@@ -1,25 +1,27 @@
 #!/usr/bin/env -S uv run --script --quiet
+# tier: full-path (this machine's /proc and the days proc-load recorded on it)
+# runs outside the namespace: /proc shows only the test's own processes in one
 # /// script
 # requires-python = ">=3.11"
 # dependencies = ["tyro>=1.0.14"]
 # ///
-# tier: full-path (this machine's /proc and the days proc-load recorded on it)
 """proc-load in Blood against bin/proc-load on real input: they print the same tables from the recorded days and write
 the same lines from copies of /proc. Then the program itself: `record` until its first line, and `top` on it."""
 
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from check import check, finish, skip, skipped, until
+from check import BIN, check, finish, skip, skipped, until
 from proc_load_programs import BUILT, NOT_BUILT, InBlood, InPython, pl, recorded
 
 SEED = int(os.environ.get("SEED") or time.time())
@@ -83,6 +85,7 @@ def same_lines(tmp: Path) -> None:
     root.symlink_to("copy0")
     for program, out in programs.items():
         program.start(out, root)
+    check("the copies hold a whole machine's processes", True, len(os.listdir("/proc")) > 150)
     begin = int(datetime(2026, 11, 2, 23, 58).timestamp())
     for n in range(12):
         uptime = copy_proc(tmp / f"copy{n}")
@@ -97,25 +100,47 @@ def same_lines(tmp: Path) -> None:
 
 
 def runs(tmp: Path) -> None:
-    program = f"{BUILT}/bin/proc-load"
-    recorder = subprocess.Popen([program, "record", "--dir", str(tmp), "--interval", "1"])
+    """In the machine's own zone, and by the paths and flags the service and a shell use."""
+    env = {k: v for k, v in os.environ.items() if k != "TZ"} | {"XDG_STATE_HOME": str(tmp)}
+    program, days = f"{BUILT}/bin/proc-load", tmp / "proc-load"
+    old = [days / kind / "2020-01-01.jsonl" for kind in ("procs", "firefox")]
+    for path in old:
+        path.parent.mkdir(parents=True)
+        path.write_text("")
+    recorder = subprocess.Popen([program, "record", "--interval", "1", "--keep-days", "3"], env=env)
     try:
-        until(lambda: any(p.stat().st_size for p in tmp.glob("procs/*.jsonl")) or recorder.poll() is not None,
+        until(lambda: any(p.stat().st_size for p in days.glob("procs/*.jsonl")) or recorder.poll() is not None,
               "the first minute's line", within=90)
         check("record goes on after its first line", None, recorder.poll())
-        table = subprocess.run([program, "top", "--dir", str(tmp), "--since", "5m", "--limit", "100000"],
-                               capture_output=True, text=True).stdout
-        check("top reads the minute recorded", True, ", 1 minutes recorded, " in table)
-        check("and lists at least the 30 largest processes of it", True, table.count("\n") >= 32)
+        check("record removes days older than --keep-days", [], [p for p in old if p.exists()])
     finally:
         recorder.kill()
         recorder.wait()
+
+    def top(command: str, *flags: str) -> str:
+        done = subprocess.run([command, "top", *flags], env=env, capture_output=True, text=True)
+        # The moment each is asked at is its own.
+        return re.sub(r"\d+[sm] ago", "ago", done.stdout) or done.stderr
+
+    table = top(program, "--since", "5m", "--limit", "100000")
+    check("top reads the minute recorded", True, ", 1 minutes recorded, " in table)
+    check("and lists at least the 30 largest processes of it", True, table.count("\n") >= 32)
+    (recorded_day,) = days.glob("procs/*.jsonl")
+    end = f"{datetime.fromisoformat(recorded_day.stem) + timedelta(days=1):%Y-%m-%d %H:%M}"
+    for flags in (["--until", end, "--since", "1d"], ["--until", end, "--since", "1d", "--by", "name", "--limit", "3"]):
+        check(f"the same table by its path, {' '.join(flags)}", top(str(BIN / "proc-load"), *flags), top(program, *flags))
+    refused = subprocess.run([program, "top", "--since", "soon"], capture_output=True, text=True)
+    check("a duration that is none is refused with its reason", (2, True), (refused.returncode, "such as 90s" in refused.stderr))
 
 
 if __name__ == "__main__":
     if not BUILT:
         skip(NOT_BUILT)
-    for part in (same_tables, same_lines, runs):
-        with tempfile.TemporaryDirectory() as tmp:
-            part(Path(tmp))
+    with tempfile.TemporaryDirectory() as days, tempfile.TemporaryDirectory() as proc, tempfile.TemporaryDirectory() as state:
+        # The run waits for a minute to end, and the comparisons need none of what it does.
+        with ThreadPoolExecutor() as beside:
+            run = beside.submit(runs, Path(state))
+            same_tables(Path(days))
+            same_lines(Path(proc))
+            run.result()
     finish()

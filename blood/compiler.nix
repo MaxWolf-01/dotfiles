@@ -1,5 +1,5 @@
-# The Blood compiler, a binary release. It moves only by a commit that ran tests/proc-load-compare.test again: a new
-# release can compile a program into one that gives a wrong result without an error.
+# The Blood compiler, a binary release. It moves only by a commit that ran tests/proc-load-compare.test again, because a
+# new release can compile a program into one that gives a wrong result without an error.
 { stdenv, fetchurl, autoPatchelfHook }:
 stdenv.mkDerivation (finalAttrs: {
   pname = "blood";

@@ -91,8 +91,8 @@ class InBlood:
 
 
 BUILT = os.environ.get("PROC_LOAD_IN_BLOOD")
-"""The package blood/proc-load.nix builds, which the devShell names."""
-NOT_BUILT = "$PROC_LOAD_IN_BLOOD is not set; `nix develop` sets it"
+"""The package blood/proc-load.nix builds, which the devShell `blood` names."""
+NOT_BUILT = "$PROC_LOAD_IN_BLOOD is not set; `nix develop .#blood` sets it"
 
 
 def recorded(out: Path) -> dict[str, str]:
