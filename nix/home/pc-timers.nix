@@ -436,7 +436,8 @@ in
       Persistent = true;
       RandomizedDelaySec = "15m";
     };
-    Install.WantedBy = [ "timers.target" ];
+    # Off until its judge can run (ticket willhaben-deal-scout, Q1): the judge is on a spent Claude week.
+    # Install.WantedBy = [ "timers.target" ];
   };
 
   # --- GitHub traffic history ---
