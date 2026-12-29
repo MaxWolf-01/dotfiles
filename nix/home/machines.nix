@@ -113,7 +113,7 @@ let
       queue = mkOption {
         type = types.nullOr types.str;
         default = null;
-        description = "The path of `queue` there, on the one machine that keeps the queue of workers (./queue.nix).";
+        description = "The path of `queue` there, on the one machine that keeps the order of the workers that wait (./queue.nix).";
       };
       workers = mkOption {
         type = types.listOf worker;
