@@ -11,6 +11,7 @@
     ../helferline-mirror.nix
     ../pc-timers.nix
     ../qingping-cloud.nix
+    ../queue.nix
     ../script-logs.nix
   ];
 

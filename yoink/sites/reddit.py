@@ -91,6 +91,8 @@ def handle(url: str, ctx: site.SiteContext) -> site.SiteResult | str:
 
 def parse_thread(body: bytes, url: str, content_type: str = "") -> Thread | None:
     """Extract a Reddit thread from shreddit HTML; None if no non-promoted shreddit-post is found."""
+    if content_type and not chain.is_html_response(content_type, body):
+        return None
     text = chain.decode_body(body, content_type)
     parser = _ShredditParser()
     parser.feed(text)
