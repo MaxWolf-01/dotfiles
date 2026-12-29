@@ -38,16 +38,13 @@ in
   # D-Bus in session.slice. Past the ceiling the kernel kills inside app.slice,
   # so what fills it cannot take the desktop. About 4 GiB of RAM and 10 GiB of
   # swap stay outside. Unlike pc's (../../nixos/agent-user.nix) it allows swap:
-  # the sessions here rest on up to 24 GB of it.
+  # the sessions here rested on up to 24 GB of it on 2026-12-29, before the `ps`
+  # processes Claude Code leaves behind filled the rest:
   # https://github.com/anthropics/claude-code/issues/111241
   xdg.configFile."systemd/user/app.slice.d/memory.conf".text = ''
     [Slice]
     MemoryMax=27G
     MemorySwapMax=36G
-  '';
-  xdg.configFile."systemd/user/session.slice.d/memory.conf".text = ''
-    [Slice]
-    MemoryMin=1G
   '';
 
   # This machine's capability record, read by a worker running locally and by

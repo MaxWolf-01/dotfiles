@@ -34,6 +34,7 @@ let
       [[ -n ''${!var-} ]] && env+=(--setenv="$var=''${!var}")
     done
     exec systemd-run --user --collect --quiet --same-dir \
+      --property=OOMScoreAdjust=300 \
       --unit="firefox-$(date +%s)" "''${env[@]}" \
       /usr/bin/firejail ${firefoxBin} "$@"
   '';
