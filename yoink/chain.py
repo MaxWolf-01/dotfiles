@@ -297,13 +297,12 @@ def fetch_home(
     *,
     state_dir: Path | None = None,
     min_interval: float = DEFAULT_HOME_INTERVAL,
-    local: bool | None = None,
     now: Callable[[], float] = time.time,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Page | Refusal:
     """Fetch url from max's home connection with curl_cffi impersonating Chrome (locally on pc/xmg19, else over ssh)."""
     root = state_dir or default_state_dir()
-    use_local = is_home_host() if local is None else local
+    use_local = is_home_host()
     where = "local" if use_local else HOME_HOST
     if use_local:
         cmd = _local_home_cmd(url)
