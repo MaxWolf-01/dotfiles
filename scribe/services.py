@@ -117,7 +117,8 @@ def as_written(phrase: str, heard: list[str]) -> list[str]:
     out, at, otherwise = [], 0, False
 
     def stop_after(skipped: str) -> None:
-        if otherwise and (stop := STOP.search(skipped)):
+        # the dot of an abbreviation, "Dr." heard as doctor, ends no sentence
+        if otherwise and (stop := STOP.search(skipped)) and (stop[0] != "." or re.search(r"\d", skipped)):
             out[-1] = f"{out[-1].rstrip()}{stop[0]} "
 
     for w in heard:
