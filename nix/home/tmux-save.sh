@@ -141,6 +141,12 @@ for i in "${!windows[@]}"; do
     window_lines+=("window${d}${windows[i]//$u/$d}${d}${auto_rename[i]-:}")
 done
 
+# A server that dies during the save answers with nothing or a part; the last save stands.
+if ((${#pane_lines[@]} == 0 || ${#window_lines[@]} == 0)) || ! "$tmux" has-session 2>/dev/null; then
+    echo "tmux-save: the tmux server went away during the save; the last save stands" >&2
+    exit 1
+fi
+
 state_line=$("$tmux" display-message -p "state${d}#{client_session}${d}#{client_last_session}")
 
 {
