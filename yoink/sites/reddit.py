@@ -1,0 +1,613 @@
+"""Reddit thread extractor for yoink (`yoink read` and `yoink`).
+
+Olostep's rendered shreddit pages mix `<shreddit-post>` and `<shreddit-comment>` web components with
+`<shreddit-ad-post>` promoted posts; generic readability (including Defuddle run on stdin without a
+URL) frequently picks a promoted post as the main content. This site file extracts the actual post
+and its comment tree from shreddit HTML while ignoring promoted posts.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import re
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
+
+from yoink import chain, site
+
+HOSTS = ("reddit.com", "redd.it")
+PATTERNS = (
+    r"reddit\.com/(?:(?:r|user)/[^/?#]+/)?comments/[a-z0-9]+",
+    r"reddit\.com/r/[^/?#]+/s/[a-z0-9]+",
+    r"^https?://(?:www\.)?redd\.it/[a-z0-9]+",
+)
+MODES = ("save", "read")
+
+VOID_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+})
+AD_TAGS = frozenset({"shreddit-ad-post", "shreddit-comments-page-ad", "shreddit-dynamic-ad-link"})
+SUBREDDIT_RE = re.compile(r"/r/([^/?#]+)", re.IGNORECASE)
+POST_ID_RE = re.compile(r"/comments/([a-z0-9]+)", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class Comment:
+    author: str
+    body: str
+    depth: int = 0
+    score: str = ""
+    date: str = ""
+
+
+@dataclass(frozen=True)
+class Thread:
+    title: str
+    subreddit: str
+    author: str
+    url: str
+    score: str = ""
+    date: str = ""
+    link_url: str = ""
+    body: str = ""
+    comments: tuple[Comment, ...] = ()
+
+
+def _normalize_fetch_url(url: str) -> str:
+    """Rewrite old.reddit.com to www.reddit.com and drop Reddit's ?tl= translation query parameter."""
+    parsed = urlparse(url)
+    changed = False
+    netloc = parsed.netloc
+    if (parsed.hostname or "").lower() == "old.reddit.com":
+        netloc = "www.reddit.com"
+        changed = True
+    query = parsed.query
+    if query:
+        pairs = parse_qsl(query, keep_blank_values=True)
+        filtered = [(k, v) for k, v in pairs if k.lower() != "tl"]
+        if len(filtered) != len(pairs):
+            query = urlencode(filtered, doseq=True)
+            changed = True
+    return urlunparse(parsed._replace(netloc=netloc, query=query)) if changed else url
+
+
+def handle(url: str, ctx: site.SiteContext) -> site.SiteResult | str:
+    # Reddit auto-translates logged-out visits from non-English IP countries (such as Olostep's default
+    # random residential proxies); pinning US avoids regional auto-translation.
+    page = ctx.fetch(_normalize_fetch_url(url), country="US")
+    thread = parse_thread(page.body, page.url or url, page.content_type)
+    if thread is None:
+        return ctx.article(url, html=page.body, content_type=page.content_type)
+    if ctx.mode == "read":
+        return render_markdown(thread, frontmatter=ctx.frontmatter)
+    return ctx.article(url, html=render_html(thread))
+
+
+# ---------------------------------------------------------------- parsing
+
+
+def parse_thread(body: bytes, url: str, content_type: str = "") -> Thread | None:
+    """Extract a Reddit thread from shreddit HTML; None if no non-promoted shreddit-post is found."""
+    text = chain.decode_body(body, content_type)
+    parser = _ShredditParser()
+    parser.feed(text)
+    parser.close()
+    if not parser.found_post:
+        return None
+    canonical = urljoin("https://www.reddit.com", parser.post_permalink) if parser.post_permalink else url
+    body_html = "".join(parser.post_body_parts).strip()
+    if parser.post_image and parser.post_image not in body_html:
+        img_tag = f'<p><img src="{html.escape(parser.post_image, quote=True)}" alt=""></p>'
+        body_html = f"{body_html}\n{img_tag}".strip()
+    link_url = parser.post_link if _is_external_link(parser.post_link, canonical) else ""
+    comments = tuple(
+        Comment(
+            author=c.author,
+            body="".join(c.body_parts).strip(),
+            depth=c.depth,
+            score=c.score,
+            date=c.date,
+        )
+        for c in parser.comments
+        if c.author or "".join(c.body_parts).strip()
+    )
+    return Thread(
+        title=parser.post_title,
+        subreddit=parser.post_subreddit or _subreddit_from_url(canonical),
+        author=parser.post_author,
+        url=canonical,
+        score=parser.post_score,
+        date=parser.post_date,
+        link_url=link_url,
+        body=body_html,
+        comments=comments,
+    )
+
+
+def _iso_date(raw: str | None) -> str:
+    if not raw:
+        return ""
+    if m := re.match(r"(\d{4}-\d{2}-\d{2})", raw.strip()):
+        return m.group(1)
+    return ""
+
+
+def _subreddit_from_url(url: str) -> str:
+    if m := SUBREDDIT_RE.search(url):
+        return m.group(1)
+    return ""
+
+
+def _is_external_link(link_url: str, thread_url: str) -> bool:
+    if not link_url:
+        return False
+    link_p = urlparse(link_url)
+    thread_p = urlparse(thread_url)
+    if link_p.scheme not in ("http", "https"):
+        return False
+    if (link_p.hostname or "").lower().removeprefix("www.") == "reddit.com":
+        post_id = POST_ID_RE.search(thread_p.path)
+        if post_id and f"/comments/{post_id.group(1)}" in link_p.path:
+            return False
+    return True
+
+
+def _serialize_start(tag: str, attrs: list[tuple[str, str | None]]) -> str:
+    parts = [tag]
+    for k, v in attrs:
+        if v is None:
+            parts.append(k)
+        else:
+            parts.append(f'{k}="{html.escape(v, quote=True)}"')
+    return "<" + " ".join(parts) + ">"
+
+
+def _truthy_attr(attrs: dict[str, str | None], *names: str) -> bool:
+    for name in names:
+        if name in attrs:
+            val = (attrs[name] or "").strip().lower()
+            if val not in ("false", "0", "no"):
+                return True
+    return False
+
+
+@dataclass
+class _CommentBuf:
+    author: str
+    depth: int
+    score: str = ""
+    date: str = ""
+    body_parts: list[str] = field(default_factory=list)
+
+
+class _ShredditParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._ad_depth = 0
+
+        self.found_post = False
+        self._in_post = False
+        self._post_depth = 0
+        self.post_title = ""
+        self.post_author = ""
+        self.post_subreddit = ""
+        self.post_score = ""
+        self.post_date = ""
+        self.post_link = ""
+        self.post_permalink = ""
+        self.post_image = ""
+        self.post_body_parts: list[str] = []
+
+        self._capturing_h1 = False
+        self._h1_parts: list[str] = []
+
+        self._capture_target: list[str] | None = None
+        self._capture_depth = 0
+
+        self._comment_stack: list[_CommentBuf] = []
+        self.comments: list[_CommentBuf] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        amap = {k.lower(): v for k, v in attrs}
+        is_void = t in VOID_TAGS
+
+        if self._ad_depth > 0:
+            if not is_void:
+                self._ad_depth += 1
+            return
+        if t in AD_TAGS:
+            if not is_void:
+                self._ad_depth = 1
+            return
+
+        if self._skip_depth > 0:
+            if not is_void:
+                self._skip_depth += 1
+            return
+        if t in chain.SKIP_TAGS:
+            if not is_void:
+                self._skip_depth = 1
+            return
+
+        if self._capture_target is not None:
+            if not is_void:
+                self._capture_depth += 1
+            self._capture_target.append(_serialize_start(t, attrs))
+            return
+
+        if t == "shreddit-post":
+            if _truthy_attr(amap, "promoted", "is-promoted", "ad-events"):
+                if not is_void:
+                    self._ad_depth = 1
+                return
+            if not self.found_post:
+                self.found_post = True
+                self._in_post = True
+                self._post_depth = 1
+                self.post_title = (amap.get("post-title") or "").strip()
+                self.post_author = (amap.get("author") or "").strip()
+                sub = (amap.get("subreddit-prefixed-name") or amap.get("subreddit-name") or "").strip()
+                self.post_subreddit = sub.removeprefix("r/")
+                score = (amap.get("score") or "").strip()
+                self.post_score = f"{score} points" if score else ""
+                self.post_date = _iso_date(amap.get("created-timestamp") or amap.get("created"))
+                self.post_link = (amap.get("content-href") or "").strip()
+                self.post_permalink = (amap.get("permalink") or "").strip()
+            return
+
+        if self._in_post:
+            if (amap.get("slot") == "text-body" or (amap.get("id") or "").endswith("-post-rtjson-content")) and not is_void:
+                self._capture_target = self.post_body_parts
+                self._capture_depth = 1
+                return
+            if not is_void:
+                self._post_depth += 1
+            if t == "h1" and not self.post_title:
+                self._capturing_h1 = True
+                self._h1_parts = []
+            elif t == "time" and not self.post_date:
+                self.post_date = _iso_date(amap.get("datetime"))
+            elif t == "img" and not self.post_image and amap.get("id") == "post-image" and amap.get("src"):
+                self.post_image = amap["src"] or ""
+            return
+
+        if t == "shreddit-comment":
+            if _truthy_attr(amap, "promoted", "is-promoted"):
+                if not is_void:
+                    self._ad_depth = 1
+                return
+            raw_depth = amap.get("depth")
+            try:
+                depth = int(raw_depth) if raw_depth is not None else len(self._comment_stack)
+            except ValueError:
+                depth = len(self._comment_stack)
+            score = (amap.get("score") or "").strip()
+            state = _CommentBuf(
+                author=(amap.get("author") or "").strip(),
+                depth=max(0, depth),
+                score=f"{score} points" if score else "",
+                date=_iso_date(amap.get("created")),
+            )
+            self.comments.append(state)
+            if not is_void:
+                self._comment_stack.append(state)
+            return
+
+        if self._comment_stack:
+            cur = self._comment_stack[-1]
+            if t == "time" and not cur.date:
+                cur.date = _iso_date(amap.get("datetime"))
+            elif (amap.get("slot") == "comment" or (amap.get("id") or "").endswith("-comment-rtjson-content")) and not is_void:
+                self._capture_target = cur.body_parts
+                self._capture_depth = 1
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in VOID_TAGS:
+            return
+        if self._ad_depth > 0:
+            self._ad_depth -= 1
+            return
+        if self._skip_depth > 0:
+            self._skip_depth -= 1
+            return
+        if self._capture_target is not None:
+            self._capture_depth -= 1
+            if self._capture_depth <= 0:
+                self._capture_target = None
+                self._capture_depth = 0
+            else:
+                self._capture_target.append(f"</{t}>")
+            return
+        if self._in_post:
+            if t == "h1" and self._capturing_h1:
+                self._capturing_h1 = False
+                if not self.post_title:
+                    self.post_title = " ".join("".join(self._h1_parts).split())
+            self._post_depth -= 1
+            if self._post_depth <= 0:
+                self._in_post = False
+            return
+        if t == "shreddit-comment" and self._comment_stack:
+            self._comment_stack.pop()
+
+    def handle_data(self, data: str) -> None:
+        if self._ad_depth > 0 or self._skip_depth > 0:
+            return
+        if self._capture_target is not None:
+            self._capture_target.append(html.escape(data, quote=False))
+            return
+        if self._capturing_h1:
+            self._h1_parts.append(data)
+
+
+# ---------------------------------------------------------------- HTML fragment -> Markdown
+
+
+class _MarkdownConverter(HTMLParser):
+    def __init__(self, base_url: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self._buffers: list[list[str]] = [[]]
+        self._skip_depth = 0
+        self._in_pre = False
+        self._in_code = False
+        self._list_stack: list[tuple[str, int]] = []
+        self._li_fresh = False
+        self._link_stack: list[tuple[str, int]] = []
+
+    @property
+    def _out(self) -> list[str]:
+        return self._buffers[-1]
+
+    def _emit(self, text: str) -> None:
+        self._out.append(text)
+        if text.strip():
+            self._li_fresh = False
+
+    def _newline(self, count: int = 1) -> None:
+        cur = "".join(self._out)
+        if not cur:
+            return
+        trailing = len(cur) - len(cur.rstrip("\n"))
+        if trailing < count:
+            self._out.append("\n" * (count - trailing))
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        amap = {k.lower(): v for k, v in attrs}
+        if self._skip_depth > 0:
+            if t not in VOID_TAGS:
+                self._skip_depth += 1
+            return
+        if t in chain.SKIP_TAGS or t == "button":
+            if t not in VOID_TAGS:
+                self._skip_depth = 1
+            return
+
+        if t == "p":
+            if not self._li_fresh:
+                self._newline(2)
+        elif t == "br":
+            self._out.append("\n")
+        elif t == "hr":
+            self._newline(2)
+            self._emit("---\n\n")
+        elif t in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            self._newline(2)
+            self._emit("#" * int(t[1]) + " ")
+        elif t in ("strong", "b"):
+            self._emit("**")
+        elif t in ("em", "i"):
+            self._emit("*")
+        elif t in ("del", "s"):
+            self._emit("~~")
+        elif t == "pre":
+            self._newline(2)
+            self._in_pre = True
+            self._emit("```\n")
+        elif t == "code":
+            if not self._in_pre:
+                self._in_code = True
+                self._emit("`")
+        elif t == "blockquote":
+            self._newline(2)
+            self._buffers.append([])
+        elif t == "ul":
+            self._newline(2 if not self._list_stack else 1)
+            self._list_stack.append(("ul", 0))
+        elif t == "ol":
+            self._newline(2 if not self._list_stack else 1)
+            self._list_stack.append(("ol", 0))
+        elif t == "li":
+            self._newline(1)
+            indent = "  " * max(0, len(self._list_stack) - 1)
+            if self._list_stack and self._list_stack[-1][0] == "ol":
+                kind, n = self._list_stack[-1]
+                n += 1
+                self._list_stack[-1] = (kind, n)
+                self._out.append(f"{indent}{n}. ")
+            else:
+                self._out.append(f"{indent}- ")
+            self._li_fresh = True
+        elif t == "a":
+            href = (amap.get("href") or "").strip()
+            if href:
+                href = urljoin(self.base_url, href)
+            self._link_stack.append((href, len(self._out)))
+            self._emit("[")
+        elif t == "img":
+            src = (amap.get("src") or "").strip()
+            alt = (amap.get("alt") or "").strip()
+            if src:
+                self._emit(f"![{alt}]({urljoin(self.base_url, src)})")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in VOID_TAGS:
+            return
+        if self._skip_depth > 0:
+            self._skip_depth -= 1
+            return
+        if t in ("p", "h1", "h2", "h3", "h4", "h5", "h6"):
+            self._newline(1 if self._list_stack else 2)
+        elif t in ("strong", "b"):
+            self._emit("**")
+        elif t in ("em", "i"):
+            self._emit("*")
+        elif t in ("del", "s"):
+            self._emit("~~")
+        elif t == "pre":
+            self._newline(1)
+            self._emit("```\n\n")
+            self._in_pre = False
+        elif t == "code":
+            if not self._in_pre and self._in_code:
+                self._emit("`")
+                self._in_code = False
+        elif t == "blockquote" and len(self._buffers) > 1:
+            inner = _clean_markdown("".join(self._buffers.pop()))
+            if inner:
+                quoted = "\n".join(f"> {line}" if line else ">" for line in inner.splitlines())
+                self._emit(quoted)
+                self._newline(2)
+        elif t in ("ul", "ol"):
+            if self._list_stack:
+                self._list_stack.pop()
+            self._li_fresh = False
+            self._newline(2 if not self._list_stack else 1)
+        elif t == "li":
+            self._li_fresh = False
+            self._newline(1)
+        elif t == "a" and self._link_stack:
+            href, start_idx = self._link_stack.pop()
+            label = "".join(self._out[start_idx + 1 :]).strip()
+            if not href or label == href:
+                self._out[start_idx:] = [href or label]
+            else:
+                self._emit(f"]({href})")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        if self._in_pre or self._in_code:
+            self._emit(data)
+            return
+        text = re.sub(r"[ \t\r\n]+", " ", data)
+        if not text:
+            return
+        if text == " " and (not self._out or self._out[-1].endswith(("\n", " "))):
+            return
+        self._emit(text)
+
+
+def _clean_markdown(raw: str) -> str:
+    lines = [line.rstrip() for line in raw.splitlines()]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def html_to_markdown(fragment: str, base_url: str = "https://www.reddit.com") -> str:
+    conv = _MarkdownConverter(base_url)
+    conv.feed(fragment)
+    conv.close()
+    return _clean_markdown("".join(conv._buffers[0]))
+
+
+# ---------------------------------------------------------------- rendering
+
+
+def _meta_parts(author: str, score: str, date: str, subreddit: str = "") -> str:
+    parts: list[str] = []
+    if subreddit:
+        parts.append(f"**r/{subreddit}**")
+    if author:
+        parts.append(f"u/{author}" if not author.startswith("u/") else author)
+    if score:
+        parts.append(score)
+    if date:
+        parts.append(date)
+    return " · ".join(parts)
+
+
+def render_markdown(thread: Thread, *, frontmatter: bool = True) -> str:
+    sections: list[str] = []
+    if frontmatter:
+        fm = ["---"]
+        if thread.title:
+            fm.append(f"title: {json.dumps(thread.title, ensure_ascii=False)}")
+        if thread.author:
+            fm.append(f"author: {json.dumps(f'u/{thread.author}', ensure_ascii=False)}")
+        if thread.subreddit:
+            fm.append(f"site: {json.dumps(f'r/{thread.subreddit}', ensure_ascii=False)}")
+        if thread.date:
+            fm.append(f"date: {json.dumps(thread.date, ensure_ascii=False)}")
+        fm.append(f"url: {json.dumps(thread.url, ensure_ascii=False)}")
+        fm.append("---")
+        sections.append("\n".join(fm))
+
+    header_lines: list[str] = []
+    if thread.title:
+        header_lines.append(f"# {thread.title}")
+    meta = _meta_parts(thread.author, thread.score, thread.date, subreddit=thread.subreddit)
+    if meta:
+        header_lines.append(meta)
+    if header_lines:
+        sections.append("\n\n".join(header_lines))
+
+    if thread.link_url:
+        sections.append(f"Link: {thread.link_url}")
+
+    post_md = html_to_markdown(thread.body, thread.url)
+    if post_md:
+        sections.append(post_md)
+
+    if thread.comments:
+        rendered_comments: list[str] = ["## Comments"]
+        for c in thread.comments:
+            c_md = html_to_markdown(c.body, thread.url)
+            author_label = f"**u/{c.author}**" if c.author else "**[deleted]**"
+            c_meta_parts = [author_label]
+            if c.score:
+                c_meta_parts.append(c.score)
+            if c.date:
+                c_meta_parts.append(c.date)
+            block = " · ".join(c_meta_parts) + (f"\n\n{c_md}" if c_md else "")
+            if c.depth > 0:
+                prefix = "> " * c.depth
+                block = "\n".join(f"{prefix}{line}" if line else prefix.rstrip() for line in block.splitlines())
+            rendered_comments.append(block)
+        sections.append("\n\n".join(rendered_comments))
+
+    return "\n\n".join(sections).strip() + "\n"
+
+
+def render_html(thread: Thread) -> str:
+    """Clean semantic HTML of the post and comments (with promoted posts stripped) for yapit."""
+    esc = html.escape
+    parts = [
+        "<!doctype html><html><head><meta charset='utf-8'>",
+        f"<title>{esc(thread.title or 'Reddit thread')}</title>",
+        f'<base href="{esc(thread.url, quote=True)}">',
+        "</head><body><article>",
+        f"<h1>{esc(thread.title)}</h1>" if thread.title else "",
+        f"<p>{esc(_meta_parts(thread.author, thread.score, thread.date, subreddit=thread.subreddit).replace('**', ''))}</p>",
+        f'<p><a href="{esc(thread.link_url, quote=True)}">{esc(thread.link_url)}</a></p>' if thread.link_url else "",
+    ]
+    if thread.body:
+        parts.append(f'<div class="post-body">{thread.body}</div>')
+    if thread.comments:
+        parts.append("<section><h2>Comments</h2>")
+        for c in thread.comments:
+            meta = esc(" · ".join(p for p in (f"u/{c.author}" if c.author else "[deleted]", c.score, c.date) if p))
+            item = f"<p><strong>{meta}</strong></p>{c.body}"
+            for _ in range(c.depth):
+                item = f"<blockquote>{item}</blockquote>"
+            parts.append(f"<div>{item}</div>")
+        parts.append("</section>")
+    parts.append("</article></body></html>")
+    return "\n".join(p for p in parts if p)
