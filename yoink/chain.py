@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import html
+import http.client
 import importlib.util
 import json
 import os
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
@@ -286,8 +288,10 @@ def is_home_host(hostname: str | None = None) -> bool:
     return raw.split(".", 1)[0].lower() in HOME_HOSTS
 
 
-def _local_home_cmd(url: str) -> list[str]:
-    if importlib.util.find_spec("curl_cffi") is not None:
+def local_home_cmd(url: str, *, has_curl_cffi: bool | None = None) -> list[str]:
+    """Command that runs HOME_FETCH_SCRIPT locally: current Python when curl_cffi is installed, else uv."""
+    installed = (importlib.util.find_spec("curl_cffi") is not None) if has_curl_cffi is None else has_curl_cffi
+    if installed:
         return [sys.executable, "-c", HOME_FETCH_SCRIPT, url]
     return ["uv", "run", "--quiet", "--with", "curl_cffi", "python3", "-c", HOME_FETCH_SCRIPT, url]
 
@@ -305,7 +309,7 @@ def fetch_home(
     use_local = is_home_host()
     where = "local" if use_local else HOME_HOST
     if use_local:
-        cmd = _local_home_cmd(url)
+        cmd = local_home_cmd(url)
     else:
         remote_cmd = shlex.join(["uv", "run", "--quiet", "--with", "curl_cffi", "python3", "-c", HOME_FETCH_SCRIPT, url])
         cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", HOME_HOST, remote_cmd]
@@ -434,7 +438,7 @@ def fetch_defuddle_md(
 ) -> Page | Refusal:
     """Fetch clean markdown for url from defuddle.md's hosted service."""
     base = (endpoint or os.environ.get("YOINK_DEFUDDLE_URL") or DEFUDDLE_MD_URL).rstrip("/") + "/"
-    target = base + url.split("#", 1)[0]
+    target = base + urllib.parse.quote(url.split("#", 1)[0], safe=":/?[]@!$&'()*+,;=%-._~")
     req = urllib.request.Request(
         target,
         method="GET",
@@ -458,7 +462,7 @@ def fetch_defuddle_md(
             except ValueError:
                 pass
         return Refusal("defuddle.md", f"HTTP {e.code}: {detail}" if detail else f"HTTP {e.code} {e.reason}")
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
         return Refusal("defuddle.md", f"network error: {e}")
     if not body or not body.strip():
         return Refusal("defuddle.md", "empty response")
