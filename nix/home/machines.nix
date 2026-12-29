@@ -147,7 +147,7 @@ let
   # The list's readers know no path of this repo, so it carries what they would look up here: each worker user's
   # record, printed when its host is down, the file each unlock secret is in, and the backups each machine runs.
   # A secret's path starts with `~`, since every host writes out the same list.
-  written = map (m: removeAttrs m [ "timers" ] // {
+  written = map (m: removeAttrs m ([ "timers" ] ++ lib.optional (!config.usesQueue) "queue") // {
     unlock = map (st: st // { secret = if st.secret == null then null else "~/.dotfiles/secrets/creds/raw/${st.secret}"; }) m.unlock;
     backups = lib.optionals (m.timers != null) (backups m.timers);
     workers = map (w: w // {
@@ -156,6 +156,12 @@ let
   }) config.machines;
 in
 {
+  options.usesQueue = mkOption {
+    type = types.bool;
+    default = true;
+    description = "Whether workers asked for on this machine wait in the one queue (./queue.nix). Where not, they start at once, past it.";
+  };
+
   options.machines = mkOption {
     type = types.listOf machine;
     description = "Every machine, in the order hub.mwolf.dev tries their hubs.";
