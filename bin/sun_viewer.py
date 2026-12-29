@@ -210,7 +210,7 @@ class SunViewer:
         self.last_image_time = "Loading..."
 
         self.cached_scaled_surface: pygame.Surface | None = None
-        self.last_scaled_id: str | None = None
+        self.last_scaled_from: pygame.Surface | None = None
         self.last_window_size = self.window_size
         self.needs_redraw = True
         
@@ -285,16 +285,16 @@ class SunViewer:
         new_size = (int(sw * scale), int(sh * scale))
         return pygame.transform.smoothscale(surface, new_size)
 
-    def _get_scaled_surface(self, surface: pygame.Surface, image_id: str) -> pygame.Surface:
+    def _get_scaled_surface(self, surface: pygame.Surface) -> pygame.Surface:
         """Get scaled surface, using cache if available."""
         if (self.cached_scaled_surface and
-            self.last_scaled_id == image_id and
+            self.last_scaled_from is surface and
             self.last_window_size == self.window_size):
             return self.cached_scaled_surface
 
         scaled = self._scale_to_fit(surface)
         self.cached_scaled_surface = scaled
-        self.last_scaled_id = image_id
+        self.last_scaled_from = surface
         self.last_window_size = self.window_size
         return scaled
     
@@ -438,6 +438,7 @@ class SunViewer:
                 target_time = now - timedelta(minutes=2)  # Always fetch recent images (2 min accounts for API delay)
                 
                 if not (data := self.client.get_closest_image(target_time)):
+                    time.sleep(self.poll_interval)
                     continue
                 
                 image_id = data['id']
@@ -662,7 +663,7 @@ class SunViewer:
                 self.screen.fill((0, 0, 0))
 
                 if self.current_surface:
-                    scaled = self._get_scaled_surface(self.current_surface, current_image_id or "")
+                    scaled = self._get_scaled_surface(self.current_surface)
                     x = (self.window_size[0] - scaled.get_width()) // 2
                     y = (self.window_size[1] - scaled.get_height()) // 2
                     self.screen.blit(scaled, (x, y))
