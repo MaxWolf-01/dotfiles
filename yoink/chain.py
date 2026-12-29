@@ -1,4 +1,4 @@
-"""Fetching a web page through yoink's chain: home (xmg19 over ssh), yapit's server, and Olostep.
+"""Fetching a web page through yoink's chain: home (locally on pc/xmg19, else xmg19 over ssh), yapit's server, and Olostep.
 
 Each fetch validates what came back against HTTP refusals, bot checks and empty JS shells,
 enforces a per-site rate limit on home across concurrent runs, and appends one JSON line to
@@ -10,12 +10,15 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import html
+import importlib.util
 import json
 import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -30,7 +33,9 @@ from yoink import download, library
 from yoink.download import Failed
 
 HOME_HOST = "xmg19"
-"""Home-connection workbench where Chrome-like requests run over ssh."""
+"""Home-connection workbench where Chrome-like requests run over ssh from off-network hosts."""
+HOME_HOSTS = frozenset({"pc", "xmg19"})
+"""Hosts already on max's home network, where the home fetcher runs locally with no ssh."""
 DEFAULT_HOME_INTERVAL = 60.0
 """Minimum seconds between home requests to the same site."""
 FETCH_TIMEOUT = 60.0
@@ -268,43 +273,61 @@ def format_refusals(url: str, refused: Sequence[Refusal]) -> str:
 # ---------------------------------------------------------------- fetchers
 
 
+def is_home_host(hostname: str | None = None) -> bool:
+    """Whether this host sits on max's home network and runs the home fetcher locally."""
+    raw = hostname if hostname is not None else (os.environ.get("YOINK_HOST") or socket.gethostname())
+    return raw.split(".", 1)[0].lower() in HOME_HOSTS
+
+
+def _local_home_cmd(url: str) -> list[str]:
+    if importlib.util.find_spec("curl_cffi") is not None:
+        return [sys.executable, "-c", HOME_FETCH_SCRIPT, url]
+    return ["uv", "run", "--quiet", "--with", "curl_cffi", "python3", "-c", HOME_FETCH_SCRIPT, url]
+
+
 def fetch_home(
     url: str,
     *,
     state_dir: Path | None = None,
     min_interval: float = DEFAULT_HOME_INTERVAL,
+    local: bool | None = None,
     now: Callable[[], float] = time.time,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Page | Refusal:
-    """Fetch url from xmg19 over ssh with curl_cffi impersonating Chrome."""
+    """Fetch url from max's home connection with curl_cffi impersonating Chrome (locally on pc/xmg19, else over ssh)."""
     root = state_dir or default_state_dir()
-    remote_cmd = shlex.join(["uv", "run", "--quiet", "--with", "curl_cffi", "python3", "-c", HOME_FETCH_SCRIPT, url])
-    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", HOME_HOST, remote_cmd]
+    use_local = is_home_host() if local is None else local
+    where = "local" if use_local else HOME_HOST
+    if use_local:
+        cmd = _local_home_cmd(url)
+    else:
+        remote_cmd = shlex.join(["uv", "run", "--quiet", "--with", "curl_cffi", "python3", "-c", HOME_FETCH_SCRIPT, url])
+        cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", HOME_HOST, remote_cmd]
     with home_slot(site_key(url), root, min_interval=min_interval, now=now, sleep=sleep) as mark_reached:
         try:
             r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=FETCH_TIMEOUT)
         except FileNotFoundError:
-            return Refusal("home", "ssh is not on PATH")
+            return Refusal("home", f"{cmd[0]} is not on PATH")
         except subprocess.TimeoutExpired:
-            # ConnectTimeout=5 exits 255 if xmg19 is down, so hitting FETCH_TIMEOUT means the remote request may
+            # On ssh, ConnectTimeout=5 exits 255 if xmg19 is down, so hitting FETCH_TIMEOUT means the request may
             # already have reached the target site.
             mark_reached()
-            return Refusal("home", f"{HOME_HOST} timed out")
+            return Refusal("home", f"{where} timed out")
         if r.returncode != 0:
             err = r.stderr.decode("utf-8", "replace").strip()
-            line = err.splitlines()[-1] if err else f"ssh exited {r.returncode}"
-            if r.returncode == 255:
+            line = err.splitlines()[-1] if err else f"{cmd[0]} exited {r.returncode}"
+            if not use_local and r.returncode == 255:
                 return Refusal("home", f"{HOME_HOST} unreachable: {line}")
-            return Refusal("home", f"{HOME_HOST} command failed (exit {r.returncode}): {line}")
+            return Refusal("home", f"{where} command failed (exit {r.returncode}): {line}")
         head, sep, body = r.stdout.partition(b"\n")
         if not sep:
-            return Refusal("home", f"malformed response from {HOME_HOST}")
+            return Refusal("home", f"malformed response from {where}")
         try:
             meta = json.loads(head.decode("utf-8", "replace"))
         except ValueError:
             meta = None
         if not isinstance(meta, dict):
-            return Refusal("home", f"invalid header from {HOME_HOST}")
+            return Refusal("home", f"invalid header from {where}")
         mark_reached()
         if err := meta.get("error"):
             return Refusal("home", str(err))
