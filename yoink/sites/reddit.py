@@ -13,7 +13,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 from yoink import chain, site
 
@@ -57,15 +57,27 @@ class Thread:
 
 
 def _normalize_fetch_url(url: str) -> str:
-    """Rewrite old.reddit.com to www.reddit.com so the shreddit markup is fetched."""
+    """Rewrite old.reddit.com to www.reddit.com and drop Reddit's ?tl= translation query parameter."""
     parsed = urlparse(url)
+    changed = False
+    netloc = parsed.netloc
     if (parsed.hostname or "").lower() == "old.reddit.com":
-        return urlunparse(parsed._replace(netloc="www.reddit.com"))
-    return url
+        netloc = "www.reddit.com"
+        changed = True
+    query = parsed.query
+    if query:
+        pairs = parse_qsl(query, keep_blank_values=True)
+        filtered = [(k, v) for k, v in pairs if k.lower() != "tl"]
+        if len(filtered) != len(pairs):
+            query = urlencode(filtered, doseq=True)
+            changed = True
+    return urlunparse(parsed._replace(netloc=netloc, query=query)) if changed else url
 
 
 def handle(url: str, ctx: site.SiteContext) -> site.SiteResult | str:
-    page = ctx.fetch(_normalize_fetch_url(url))
+    # Reddit auto-translates logged-out visits from non-English IP countries (such as Olostep's default
+    # random residential proxies); pinning US avoids regional auto-translation.
+    page = ctx.fetch(_normalize_fetch_url(url), country="US")
     thread = parse_thread(page.body, page.url or url, page.content_type)
     if thread is None:
         return ctx.article(url, html=page.body, content_type=page.content_type)

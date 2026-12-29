@@ -154,6 +154,7 @@ def fetch_chain(
     state_dir: Path | None = None,
     min_interval: float = DEFAULT_HOME_INTERVAL,
     fetchers: Sequence[Fetcher] | None = None,
+    country: str | None = None,
     now: Callable[[], float] = time.time,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Page:
@@ -161,7 +162,7 @@ def fetch_chain(
     root = state_dir or default_state_dir()
     chain = list(fetchers) if fetchers is not None else [
         lambda u: fetch_home(u, state_dir=root, min_interval=min_interval, now=now, sleep=sleep),
-        fetch_olostep,
+        lambda u: fetch_olostep(u, country=country),
     ]
 
     def wrap(fetcher: Fetcher) -> Callable[[str], tuple[Page, str, int | None] | Refusal]:
@@ -344,13 +345,17 @@ def fetch_olostep(
     url: str,
     *,
     endpoint: str | None = None,
+    country: str | None = None,
 ) -> Page | Refusal:
     """Fetch url through Olostep's scrape API (`POST /v1/scrapes` with `formats: ["html"]`)."""
     key, why = olostep_key()
     if not key:
         return Refusal("olostep", why)
     target = endpoint or os.environ.get("YOINK_OLOSTEP_URL") or OLOSTEP_URL
-    payload = json.dumps({"url_to_scrape": url, "formats": ["html"]}).encode("utf-8")
+    body_obj: dict[str, object] = {"url_to_scrape": url, "formats": ["html"]}
+    if country:
+        body_obj["country"] = country
+    payload = json.dumps(body_obj).encode("utf-8")
     req = urllib.request.Request(
         target,
         data=payload,

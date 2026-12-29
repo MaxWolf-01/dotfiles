@@ -430,6 +430,7 @@ class SiteContext:
         login: bool | None = None,
         container: str | None = None,
         min_interval: float | None = None,
+        country: str | None = None,
     ) -> chain.Page:
         """Fetch `url` through yoink's chain (or Firefox cookies when `login` or `container` is given)."""
         use_login = self.login if login is None else login
@@ -444,6 +445,7 @@ class SiteContext:
             url,
             state_dir=self.state_dir,
             min_interval=interval,
+            country=country,
             now=self.now,
             sleep=self.sleep,
         )
