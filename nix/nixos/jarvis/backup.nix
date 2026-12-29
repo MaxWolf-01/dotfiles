@@ -36,6 +36,7 @@ in
     wants = [ "network-online.target" ];
     after = [ "network-online.target" ];
     path = [ pkgs.restic pkgs.openssh ];
+    restartIfChanged = false;
     environment = {
       RESTIC_REPOSITORY = "rclone:";
       RESTIC_PASSWORD_FILE = "${dir}/password";

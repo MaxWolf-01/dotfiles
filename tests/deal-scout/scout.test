@@ -1,0 +1,607 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: fast
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["tyro"]
+# ///
+"""Check deal_scout.scout and bin/deal-scout's decision paths in-process, with no network, model, or subprocesses."""
+
+from __future__ import annotations
+
+import datetime as dt
+import io
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+FIXTURES = REPO / "tests" / "fixtures"
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "tests"))
+
+from check import bin_module, check, finish  # noqa: E402
+from deal_scout import scout  # noqa: E402
+
+cli = bin_module("deal-scout")
+
+GH_SEARCH_A = (FIXTURES / "deal-scout" / "geizhals-search.html").read_text(encoding="utf-8")
+GH_PRODUCT_A = (FIXTURES / "price-watch" / "geizhals-a3316843.html").read_text(encoding="utf-8")
+GH_PHIST_A = (FIXTURES / "deal-scout" / "geizhals-phist.html").read_text(encoding="utf-8")
+
+# Second distinct part so tests verify per-listing Geizhals matching (T1)
+GH_SEARCH_B = (
+    GH_SEARCH_A.replace("3316843", "3372712")
+    .replace("Samsung SSD 990 EVO Plus 2TB, M.2 2280 / M-Key / PCIe 4.0 x4", "WD_BLACK SN7100 NVMe SSD 2TB")
+    .replace("samsung-ssd-990-evo-plus-2tb-mz-v9s2t0bw-mz-v9s2t0b", "wd-black-sn7100-2tb")
+    .replace("€ 367,97", "€ 290,00")
+)
+GH_PRODUCT_B = GH_PRODUCT_A.replace("€ 351,92", "€ 280,00").replace("Amazon.at", "Cyberport.at")
+GH_PHIST_B = (
+    GH_PHIST_A.replace("€ 199,90", "€ 140,00")
+    .replace("€ 284,98", "€ 210,00")
+    .replace("€ 367,97", "€ 295,00")
+)
+AZ_PAGE_HTML = (FIXTURES / "deal-scout" / "amazon-search.html").read_text(encoding="utf-8")
+
+
+def make_wh_html(rows_found: int, page: int, ads: list[dict], rows_requested: int = 30) -> str:
+    payload = {
+        "props": {
+            "pageProps": {
+                "searchResult": {
+                    "rowsFound": rows_found,
+                    "rowsRequested": rows_requested,
+                    "pageRequested": page,
+                    "rowsReturned": len(ads),
+                    "advertSummaryList": {"advertSummary": ads},
+                }
+            }
+        }
+    }
+    return f'<html><body><script id="__NEXT_DATA__">{json.dumps(payload)}</script></body></html>'
+
+
+def make_wh_ad(ad_id: str, heading: str, price: str, body: str = "") -> dict:
+    return {
+        "id": ad_id,
+        "description": heading,
+        "attributes": {
+            "attribute": [
+                {"name": "HEADING", "values": [heading]},
+                {"name": "PRICE", "values": [price]},
+                {"name": "SEO_URL", "values": [f"kaufen-und-verkaufen/d/item-{ad_id}/"]},
+                {"name": "BODY_DYN", "values": [body]},
+                {"name": "LOCATION", "values": ["Wien"]},
+                {"name": "POSTCODE", "values": ["1010"]},
+                {"name": "STATE", "values": ["Wien"]},
+                {"name": "ISPRIVATE", "values": ["1"]},
+            ]
+        },
+    }
+
+
+class FakeClock:
+    # Default past the 2027-01-16 Olostep cutoff so post-cutoff home Geizhals lookups are exercised by default.
+    def __init__(self, start: float = dt.datetime(2027, 1, 17, 12, 0, tzinfo=dt.UTC).timestamp()):
+        self.t = start
+
+    def __call__(self) -> float:
+        return self.t
+
+
+# --- 1. Config validation
+
+with tempfile.TemporaryDirectory() as tmp:
+    p = Path(tmp) / "searches.toml"
+    p.write_text(
+        '[[search]]\n'
+        'site = "willhaben"\n'
+        'query = "ssd 2tb"\n'
+        'category = "ssd"\n'
+        'note = "Under 180 EUR for a good 2TB NVMe."\n'
+        '\n'
+        '[[search]]\n'
+        'site = "Amazon"\n'
+        'query = "ssd 2tb"\n'
+        'category = "ssd"\n'
+        'note = "Under 220 EUR new."\n'
+        'max_pages = 2\n',
+        encoding="utf-8",
+    )
+    searches = scout.read_config(p)
+    check("read_config normalizes sites and preserves optional max_pages",
+          [("willhaben", "ssd", None), ("amazon", "ssd", 2)],
+          [(s.site, s.category, s.max_pages) for s in searches])
+
+    for label, bad_toml in [
+        ("unknown site", '[[search]]\nsite="ebay"\nquery="gpu"\ncategory="gpu"\nnote="cheap"\n'),
+        ("mistyped Willhaben category", '[[search]]\nsite="willhaben"\nquery="rtx"\ncategory="gpus"\nnote="cheap"\n'),
+        ("missing note", '[[search]]\nsite="willhaben"\nquery="gpu"\ncategory="gpu"\n'),
+        ("empty config", '# nothing\n'),
+        ("invalid max_pages", '[[search]]\nsite="amazon"\nquery="gpu"\ncategory="gpu"\nnote="x"\nmax_pages=0\n'),
+    ]:
+        p.write_text(bad_toml, encoding="utf-8")
+        raised = False
+        try:
+            scout.read_config(p)
+        except scout.BadConfig:
+            raised = True
+        check(f"read_config rejects {label}", True, raised)
+
+
+# --- 2. Paging, deduplication, partial page failure (R3), and short Willhaben page detection (R4)
+
+wh_search = scout.Search(
+    name="willhaben:ssd:ssd 2tb",
+    site="willhaben",
+    query="ssd 2tb",
+    category="ssd",
+    note="Budget €200 for a fast 2TB NVMe; resale bargains welcome.",
+)
+wh_overlap = scout.Search(
+    name="willhaben:ssd:nvme 2tb",
+    site="willhaben",
+    query="nvme 2tb",
+    category="ssd",
+    note="Same budget.",
+)
+
+# rows_requested=2 so 2-item pages are full pages and rowsFound=5 means 3 pages
+p1 = make_wh_html(5, 1, [
+    make_wh_ad("101", "Samsung 990 EVO Plus 2TB neu OVP", "150", "Ungeöffnet, Rechnung dabei"),
+    make_wh_ad("102", "Samsung 990 EVO Plus 2TB DEFEKT", "40", "Für Bastler, wird nicht erkannt"),
+], rows_requested=2)
+p2 = make_wh_html(5, 2, [
+    make_wh_ad("102", "Samsung 990 EVO Plus 2TB DEFEKT", "40", "Für Bastler"),
+    make_wh_ad("103", "Samsung 990 EVO Plus 2TB gebraucht", "310", "Top Zustand"),
+], rows_requested=2)
+p3 = make_wh_html(5, 3, [
+    make_wh_ad("104", "WD_BLACK SN7100 2TB NVMe", "130", "Kaum benutzt"),
+], rows_requested=2)
+p_overlap = make_wh_html(1, 1, [
+    make_wh_ad("101", "Samsung 990 EVO Plus 2TB neu OVP", "150", "Ungeöffnet, Rechnung dabei"),
+], rows_requested=2)
+
+fetch_log: list[tuple[str, bool]] = []
+
+
+def fake_fetch(url: str, render: bool = False) -> str:
+    fetch_log.append((url, render))
+    if "willhaben.at" in url:
+        if "nvme+2tb" in url:
+            return p_overlap
+        if "page=2" in url:
+            return p2
+        if "page=3" in url:
+            return p3
+        return p1
+    if "geizhals.at/?fs=" in url:
+        return GH_SEARCH_B if "SN7100" in url else GH_SEARCH_A
+    if "geizhals.at/?phist=3372712" in url:
+        return GH_PHIST_B
+    if "geizhals.at/?phist=3316843" in url:
+        return GH_PHIST_A
+    if "geizhals.at/" in url and "-a3372712.html" in url:
+        return GH_PRODUCT_B
+    if "geizhals.at/" in url and "-a3316843.html" in url:
+        return GH_PRODUCT_A
+    if "amazon.de" in url:
+        if "page=2" in url:
+            return AZ_PAGE_HTML.replace("s-pagination-next", "s-pagination-disabled")
+        return AZ_PAGE_HTML
+    raise scout.FetchError(f"unexpected URL: {url}")
+
+
+# Partial failure on page 3 keeps pages 1 and 2 and reports the error (R3)
+def fail_on_p3(url: str, render: bool = False) -> str:
+    if "page=3" in url:
+        raise scout.FetchError("HTTP 503")
+    return fake_fetch(url, render)
+
+
+partial_items, partial_errs = scout.fetch_search_listings(wh_search, fail_on_p3)
+check("failed page 3 keeps pages 1-2 listings and records an error",
+      (["willhaben:101", "willhaben:102", "willhaben:103"], 1),
+      ([x.id for x in partial_items], len(partial_errs)))
+
+# Short non-final Willhaben page (Olostep 8-of-30 fallback) records an error (R4)
+short_page = make_wh_html(90, 1, [make_wh_ad(str(i), f"SSD {i}", "150") for i in range(8)], rows_requested=30)
+_, short_errs = scout.fetch_search_listings(
+    scout.Search("s", "willhaben", "ssd", "ssd", "n", max_pages=1),
+    lambda u, r=False: short_page,
+)
+check("short non-final Willhaben page with rowsFound=90 and max_pages=2 flags Olostep fallback",
+      True,
+      len(scout.fetch_search_listings(
+          scout.Search("s", "willhaben", "ssd", "ssd", "n", max_pages=2),
+          lambda u, r=False: short_page,
+      )[1]) > 0)
+
+# Amazon pagination respects max_pages and deduplicates across pages
+fetch_log.clear()
+az_search = scout.Search("amazon:ssd:ssd 2tb", "amazon", "ssd 2tb", "ssd", "Under 220 EUR", max_pages=2)
+az_listed, az_errs = scout.fetch_search_listings(az_search, fake_fetch)
+check("Amazon fetches 2 pages with no errors and deduplicates organic ASINs",
+      (2, [], ["amazon:B0C5R9RKYL", "amazon:B0DGHB9V34", "amazon:B0B63HPPG3"]),
+      (len(fetch_log), az_errs, [item.id for item in az_listed]))
+
+
+# --- 3. End-to-end run: distinct parts, overlapping searches (T6), Geizhals cache, Olostep render, mail once
+
+judge_prompts: list[tuple[str, str]] = []
+
+
+def fake_judge(system: str, prompt: str, schema: dict) -> tuple[dict, float]:
+    judge_prompts.append((system, prompt))
+    data = json.loads(prompt)
+    if "triage" in schema.get("title", "").lower():
+        items = []
+        for entry in data["listings"]:
+            if "DEFEKT" in entry["title"]:
+                items.append({
+                    "id": entry["id"],
+                    "skip": True,
+                    "skip_reason": "Broken drive; broken parts are excluded.",
+                    "part_name": "",
+                    "geizhals_query": "",
+                    "msrp_eur": None,
+                })
+            elif "SN7100" in entry["title"]:
+                items.append({
+                    "id": entry["id"],
+                    "skip": False,
+                    "skip_reason": "",
+                    "part_name": "WD_BLACK SN7100 NVMe SSD 2TB",
+                    "geizhals_query": "WD_BLACK SN7100 2TB",
+                    "msrp_eur": 159.0,
+                })
+            else:
+                items.append({
+                    "id": entry["id"],
+                    "skip": False,
+                    "skip_reason": "",
+                    "part_name": "Samsung SSD 990 EVO Plus 2TB",
+                    "geizhals_query": "Samsung 990 EVO Plus 2TB",
+                    "msrp_eur": 169.0,
+                })
+        return {"items": items}, 0.002
+
+    verdicts = []
+    for entry in data["listings"]:
+        price = entry["price_eur"]
+        gh = entry["geizhals"]
+        is_deal = price is not None and gh["year_low_eur"] is not None and price < gh["year_low_eur"]
+        verdicts.append({
+            "id": entry["id"],
+            "deal": is_deal,
+            "reason": (
+                f"€{price} beats Geizhals' €{gh['cheapest_new_eur']} new price and €{gh['year_low_eur']} 1-year low."
+                if is_deal else f"€{price} is above the €{gh['year_median_eur']} 1-year median."
+            ),
+            "msrp_eur": entry.get("msrp_eur"),
+        })
+    return {"verdicts": verdicts}, 0.004
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    state = Path(tmp) / "state"
+    clock = FakeClock()
+    fetch_log.clear()
+    judge_prompts.clear()
+    sent_mails: list[tuple[str, str]] = []
+
+    def fake_send(subject: str, body: str) -> bool:
+        sent_mails.append((subject, body))
+        return True
+
+    # Run 1 with two overlapping searches (101 appears in both wh_search and wh_overlap)
+    run1 = scout.run_scout(
+        [wh_search, wh_overlap], state, fetch=fake_fetch, judge=fake_judge, send=fake_send, now=clock
+    )
+    check("run 1 deduplicates overlapping searches, skips 1 broken, judges 3 distinct listings, mails 2 deals once",
+          (5, 4, 3, 2, 0, 2),
+          (run1.fetched, run1.new, run1.judged, len(run1.deals), len(run1.errors), len(sent_mails)))
+
+    # Assert no Geizhals URL was fetched twice (cache hit for duplicate Samsung 990 EVO Plus) and phist used render=True
+    gh_calls = [(u, r) for u, r in fetch_log if "geizhals.at" in u]
+    check("Geizhals fetches each distinct URL once and renders every ?phist= page via Olostep",
+          (len(gh_calls), True, True),
+          (len(set(u for u, _ in gh_calls)),
+           all(r for u, r in gh_calls if "?phist=" in u),
+           all(not r for u, r in gh_calls if "?phist=" not in u)))
+
+    # Assert each distinct listing received its OWN Geizhals market prices (T1)
+    judged_by_id = {x["id"]: x for x in json.loads(judge_prompts[-1][1])["listings"]}
+    check("Samsung listing received Samsung Geizhals prices + MSRP + note",
+          (351.92, 199.9, 284.98, 367.97, 169.0, wh_search.note),
+          (judged_by_id["willhaben:101"]["geizhals"]["cheapest_new_eur"],
+           judged_by_id["willhaben:101"]["geizhals"]["year_low_eur"],
+           judged_by_id["willhaben:101"]["geizhals"]["year_median_eur"],
+           judged_by_id["willhaben:101"]["geizhals"]["year_high_eur"],
+           judged_by_id["willhaben:101"]["msrp_eur"],
+           json.loads(judge_prompts[-1][1])["note"]))
+    check("WD_BLACK listing received WD_BLACK Geizhals prices + MSRP",
+          (280.0, 140.0, 210.0, 295.0, 159.0),
+          (judged_by_id["willhaben:104"]["geizhals"]["cheapest_new_eur"],
+           judged_by_id["willhaben:104"]["geizhals"]["year_low_eur"],
+           judged_by_id["willhaben:104"]["geizhals"]["year_median_eur"],
+           judged_by_id["willhaben:104"]["geizhals"]["year_high_eur"],
+           judged_by_id["willhaben:104"]["msrp_eur"]))
+
+    # Deal email format (no em dash R14, includes link, price, market prices, MSRP, reason)
+    subj, body = sent_mails[0]
+    check("deal email subject uses comma (no em dash) and names price and site",
+          (True, False),
+          (subj.startswith("💶 Deal:") and "€150" in subj and "willhaben" in subj, "—" in subj))
+    check("deal email body includes link, price, Geizhals today + 1y low/median/high, MSRP, and reason",
+          True,
+          all(needle in body for needle in (
+              "https://www.willhaben.at/iad/kaufen-und-verkaufen/d/item-101/",
+              "€150", "€351.92", "Amazon.at", "€199.90", "€284.98", "€367.97", "€169", "beats Geizhals",
+          )))
+
+    # Run 2 immediately after: 0 new, 0 Geizhals, 0 model calls, 0 duplicate emails
+    fetch_log.clear()
+    judge_prompts.clear()
+    sent_mails.clear()
+    run2 = scout.run_scout([wh_search], state, fetch=fake_fetch, judge=fake_judge, send=fake_send, now=clock)
+    check("run 2 sees 0 new listings, calls no Geizhals or model, sends no duplicate emails",
+          (4, 0, 0, 0, 0),
+          (run2.fetched, run2.new, len([u for u, _ in fetch_log if "geizhals" in u]),
+           len(judge_prompts), len(sent_mails)))
+
+    # Small price dip on previously-judged non-deal 103 (€310 -> €300, ~3.2%) does NOT trigger re-judgment
+    p2 = make_wh_html(5, 2, [
+        make_wh_ad("102", "Samsung 990 EVO Plus 2TB DEFEKT", "40", "Für Bastler"),
+        make_wh_ad("103", "Samsung 990 EVO Plus 2TB gebraucht", "300", "Top Zustand"),
+    ], rows_requested=2)
+    judge_prompts.clear()
+    sent_mails.clear()
+    run_small_dip = scout.run_scout([wh_search], state, fetch=fake_fetch, judge=fake_judge, send=fake_send, now=clock)
+    check("small price dip (€310 -> €300) does not re-judge a previously seen listing",
+          (0, 0, 0),
+          (run_small_dip.new, len(judge_prompts), len(sent_mails)))
+
+    # Clear price drop on previously-judged non-deal 103 (€310 -> €150) triggers re-judgment and mails once
+    p2 = make_wh_html(5, 2, [
+        make_wh_ad("102", "Samsung 990 EVO Plus 2TB DEFEKT", "40", "Für Bastler"),
+        make_wh_ad("103", "Samsung 990 EVO Plus 2TB gebraucht", "150", "Top Zustand"),
+    ], rows_requested=2)
+    judge_prompts.clear()
+    sent_mails.clear()
+    run_drop = scout.run_scout([wh_search], state, fetch=fake_fetch, judge=fake_judge, send=fake_send, now=clock)
+    drop_payload = json.loads(judge_prompts[-1][1])["listings"][0]
+    check("clear price drop (€310 -> €150) re-judges listing with previous_price_eur and mails it",
+          (1, 1, 310.0, 1, True),
+          (run_drop.new, run_drop.judged, drop_payload.get("previous_price_eur"),
+           len(sent_mails), "was €310" in sent_mails[0][1]))
+
+    # Next run at €150 does NOT re-judge or re-mail it
+    judge_prompts.clear()
+    sent_mails.clear()
+    run_after_drop = scout.run_scout([wh_search], state, fetch=fake_fetch, judge=fake_judge, send=fake_send, now=clock)
+    check("subsequent run at the new €150 price does not re-judge or re-mail",
+          (0, 0, 0),
+          (run_after_drop.new, len(judge_prompts), len(sent_mails)))
+
+    # Advance clock > 24h and add one new listing -> cache expires and refreshes
+    clock.t += 90_000
+    p3 = make_wh_html(6, 3, [
+        make_wh_ad("104", "WD_BLACK SN7100 2TB NVMe", "130", "Kaum benutzt"),
+        make_wh_ad("105", "Samsung 990 EVO Plus 2TB", "155", "Neu"),
+    ], rows_requested=2)
+    fetch_log.clear()
+    sent_mails.clear()
+    run3 = scout.run_scout([wh_search], state, fetch=fake_fetch, judge=fake_judge, send=fake_send, now=clock)
+    check("after 24h TTL, Geizhals cache refreshes and only the 1 new listing is mailed",
+          (1, 3, 1),
+          (run3.new, len([u for u, _ in fetch_log if "geizhals" in u]), len(sent_mails)))
+
+# --- 3b. Geizhals routing cutoff: Olostep through 2027-01-16, home from 2027-01-17 automatically
+
+with tempfile.TemporaryDirectory() as tmp:
+    state = Path(tmp) / "state"
+    before_cutoff = FakeClock(dt.datetime(2027, 1, 16, 23, 59, 59, tzinfo=dt.UTC).timestamp())
+    after_cutoff = FakeClock(dt.datetime(2027, 1, 17, 0, 0, 0, tzinfo=dt.UTC).timestamp())
+    one_item = make_wh_html(1, 1, [make_wh_ad("801", "Samsung 990 EVO Plus 2TB", "140")], rows_requested=2)
+
+    def fetch_cutoff(url: str, render: bool = False) -> str:
+        fetch_log.append((url, render))
+        if "willhaben.at" in url:
+            return one_item
+        if "?fs=" in url:
+            return GH_SEARCH_A
+        if "?phist=" in url:
+            return GH_PHIST_A
+        return GH_PRODUCT_A
+
+    fetch_log.clear()
+    scout.run_scout([wh_search], state / "before", fetch=fetch_cutoff, judge=fake_judge, send=None, now=before_cutoff)
+    gh_before = [(u, r) for u, r in fetch_log if "geizhals.at" in u]
+    check("on 2027-01-16 all Geizhals fetches (search, product, history) go through Olostep (render=True)",
+          (3, True),
+          (len(gh_before), all(r for _, r in gh_before)))
+
+    fetch_log.clear()
+    scout.run_scout([wh_search], state / "after", fetch=fetch_cutoff, judge=fake_judge, send=None, now=after_cutoff)
+    gh_after = [(u, r) for u, r in fetch_log if "geizhals.at" in u]
+    check("from 2027-01-17 Geizhals search and product go through home (render=False) while ?phist= stays Olostep",
+          (3, True, True),
+          (len(gh_after),
+           all(r for u, r in gh_after if "?phist=" in u),
+           all(not r for u, r in gh_after if "?phist=" not in u)))
+
+
+# --- 4. Failures retry on the next run: email delivery failure, model omission (T7), and Geizhals failure (R1/T2)
+
+one_ad = make_wh_html(1, 1, [make_wh_ad("501", "Samsung 990 EVO Plus 2TB", "140", "Neu")], rows_requested=2)
+
+
+def fetch_one(url: str, render: bool = False) -> str:
+    if "willhaben.at" in url:
+        return one_ad
+    return fake_fetch(url, render)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    state = Path(tmp) / "state"
+    clock = FakeClock()
+    deliveries = [False, True]
+    mailed: list[str] = []
+
+    def flaky_send(subject: str, body: str) -> bool:
+        ok = deliveries.pop(0) if deliveries else True
+        if ok:
+            mailed.append(subject)
+        return ok
+
+    r_fail = scout.run_scout([wh_search], state, fetch=fetch_one, judge=fake_judge, send=flaky_send, now=clock)
+    st1, _, stats1 = scout.outcome(r_fail)
+    r_retry = scout.run_scout([wh_search], state, fetch=fetch_one, judge=fake_judge, send=flaky_send, now=clock)
+    st2, _, stats2 = scout.outcome(r_retry)
+    check("failed deal email logs fail and is retried and delivered on the next run",
+          ("fail", "1 not delivered", "ok", "delivered", 1),
+          (st1, stats1.get("alert"), st2, stats2.get("alert"), len(mailed)))
+
+# Model omits listing on run 1 -> fail, not marked seen; run 2 judges and mails it (T7)
+with tempfile.TemporaryDirectory() as tmp:
+    state = Path(tmp) / "state"
+    omit_once = [True]
+    mailed_t7: list[str] = []
+
+    def flaky_judge(system: str, prompt: str, schema: dict) -> tuple[dict, float]:
+        if "verdicts" in schema.get("properties", {}) and omit_once[0]:
+            omit_once[0] = False
+            return {"verdicts": []}, 0.001
+        return fake_judge(system, prompt, schema)
+
+    r_omit = scout.run_scout([wh_search], state, fetch=fetch_one, judge=flaky_judge,
+                             send=lambda s, b: (mailed_t7.append(s) or True), now=FakeClock())
+    r_ok = scout.run_scout([wh_search], state, fetch=fetch_one, judge=flaky_judge,
+                           send=lambda s, b: (mailed_t7.append(s) or True), now=FakeClock())
+    check("omitted judge verdict fails run 1 and retries cleanly on run 2",
+          ("fail", "ok", 1),
+          (scout.outcome(r_omit)[0], scout.outcome(r_ok)[0], len(mailed_t7)))
+
+# Geizhals unrendered history or fetch error fails run, is NOT cached, and retries on next run (R1/T2)
+with tempfile.TemporaryDirectory() as tmp:
+    state = Path(tmp) / "state"
+    clock = FakeClock()
+    broken_phist = [True]
+    mailed_r1: list[str] = []
+
+    def flaky_geizhals_fetch(url: str, render: bool = False) -> str:
+        if "?phist=" in url and broken_phist[0]:
+            return "<html><body>unrendered spinner</body></html>"
+        return fetch_one(url, render)
+
+    r_gh_fail = scout.run_scout([wh_search], state, fetch=flaky_geizhals_fetch, judge=fake_judge,
+                                send=lambda s, b: (mailed_r1.append(s) or True), now=clock)
+    broken_phist[0] = False
+    r_gh_ok = scout.run_scout([wh_search], state, fetch=flaky_geizhals_fetch, judge=fake_judge,
+                              send=lambda s, b: (mailed_r1.append(s) or True), now=clock)
+    check("unrendered Geizhals history fails run 1 without caching/marking seen, then succeeds on run 2",
+          ("fail", 0, "ok", 1),
+          (scout.outcome(r_gh_fail)[0], r_gh_fail.judged, scout.outcome(r_gh_ok)[0], len(mailed_r1)))
+
+
+# --- 5. Incremental batching under a time budget (R2 / T1)
+
+with tempfile.TemporaryDirectory() as tmp:
+    state = Path(tmp) / "state"
+    clock = FakeClock()
+    many_ads = [make_wh_ad(str(i), f"Part {i} 2TB", "120") for i in range(25)]
+    many_html = make_wh_html(25, 1, many_ads, rows_requested=30)
+    budget_mails: list[str] = []
+
+    def paced_fetch(url: str, render: bool = False) -> str:
+        if "willhaben.at" in url:
+            return many_html
+        if not render:
+            clock.t += 60.0  # simulate 60s home rate limit per Geizhals page
+        if "?fs=" in url:
+            return GH_SEARCH_A
+        if "?phist=" in url:
+            return GH_PHIST_A
+        return GH_PRODUCT_A
+
+    def distinct_triage_judge(system: str, prompt: str, schema: dict) -> tuple[dict, float]:
+        data = json.loads(prompt)
+        if "triage" in schema.get("title", "").lower():
+            return {"items": [
+                {"id": x["id"], "skip": False, "skip_reason": "", "part_name": x["title"],
+                 "geizhals_query": f"Distinct Query {x['id']}", "msrp_eur": 200.0}
+                for x in data["listings"]
+            ]}, 0.001
+        return {"verdicts": [
+            {"id": x["id"], "deal": True, "reason": "Cheap.", "msrp_eur": 200.0}
+            for x in data["listings"]
+        ]}, 0.001
+
+    r_budget = scout.run_scout(
+        [wh_search], state, fetch=paced_fetch, judge=distinct_triage_judge,
+        send=lambda s, b: (budget_mails.append(s) or True), now=clock, budget_seconds=1300.0,
+    )
+    check("run hitting time budget stops cleanly AFTER mailing and persisting earlier batches",
+          (True, True, True),
+          (r_budget.stopped_at_budget, len(budget_mails) >= 10, len(budget_mails) < 25))
+
+
+# --- 6. In-process CLI decision tests: --dry-run, --json, skip, bad config, state error (T8/T9)
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    state = root / "state"
+    config = root / "searches.toml"
+    config.write_text(
+        '[[search]]\nsite = "willhaben"\nquery = "ssd 2tb"\ncategory = "ssd"\nnote = "Under 180 EUR."\n',
+        encoding="utf-8",
+    )
+    logged: list[tuple[str, str | None, dict]] = []
+
+    def rec_log(status: str, reason: str | None, stats: dict) -> None:
+        logged.append((status, reason, stats))
+
+    # --dry-run prints JSON, writes no state, sends no mail, writes no run-log line
+    out_dry = io.StringIO()
+    rc_dry = cli.execute(
+        cli.Args(config=config, state=state, dry_run=True, json=True),
+        env={}, fetch=fetch_one, judge=fake_judge, send=lambda s, b: True, log_run=rec_log,
+        now=FakeClock(), stdout=out_dry, stderr=io.StringIO(),
+    )
+    check("CLI --dry-run exits 0, emits JSON deal, writes no state or run-log",
+          (0, 1, False, 0),
+          (rc_dry, len(json.loads(out_dry.getvalue())["deals"]), (state / "seen.jsonl").exists(), len(logged)))
+
+    # Normal run logs ok
+    rc_ok = cli.execute(
+        cli.Args(config=config, state=state, plain=True),
+        env={}, fetch=fetch_one, judge=fake_judge, send=lambda s, b: True, log_run=rec_log,
+        now=FakeClock(), stdout=io.StringIO(), stderr=io.StringIO(),
+    )
+    # Missing age key skips cleanly
+    rc_skip = cli.execute(
+        cli.Args(config=config, state=state),
+        env={"SOPS_AGE_KEY_FILE": str(root / "locked.txt")},
+        fetch=fetch_one, judge=fake_judge, send=lambda s, b: True, log_run=rec_log,
+        now=FakeClock(), stdout=io.StringIO(), stderr=io.StringIO(),
+    )
+    # Unreadable config exits 2 and logs fail
+    rc_bad = cli.execute(
+        cli.Args(config=root / "missing.toml", state=state),
+        env={}, fetch=fetch_one, judge=fake_judge, send=lambda s, b: True, log_run=rec_log,
+        now=FakeClock(), stdout=io.StringIO(), stderr=io.StringIO(),
+    )
+    # Corrupted seen.jsonl exits 1 and logs fail
+    (state / "seen.jsonl").write_text("{corrupt\n", encoding="utf-8")
+    rc_corrupt = cli.execute(
+        cli.Args(config=config, state=state),
+        env={}, fetch=fetch_one, judge=fake_judge, send=lambda s, b: True, log_run=rec_log,
+        now=FakeClock(), stdout=io.StringIO(), stderr=io.StringIO(),
+    )
+    check("CLI exit codes and exact sequence of run-log outcomes across ok, skip, bad-config, state-error",
+          ([0, 0, 2, 1], ["ok", "skip", "fail", "fail"]),
+          ([rc_ok, rc_skip, rc_bad, rc_corrupt], [x[0] for x in logged]))
+
+finish()

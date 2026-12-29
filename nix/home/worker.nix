@@ -40,6 +40,7 @@ let
     tmux
     uv
     xvfb-run
+    (pkgs.callPackage ../yoink.nix { })
   ];
 
   leftovers = pkgs.writeShellApplication {
@@ -62,7 +63,7 @@ in
 
   targets.genericLinux.enable = false;
 
-  home.packages = toolchain ++ [ leftovers ];
+  home.packages = toolchain ++ [ leftovers (pkgs.callPackage ../touch-receipt.nix { }) ];
 
   # The claude installer puts its binary here and cannot add it to PATH itself:
   # home-manager owns .zshrc as a read-only store symlink.
@@ -159,7 +160,7 @@ in
     '';
   };
 
-  imports = [ ./machines.nix ];
+  imports = [ ./machines.nix ./session-trailer.nix ./timer-keep-old.nix ];
 
   # What dispatch reads before planning a wave, and what mx's `hosts` shows for
   # this user, as ./machines.nix composes it; @TOOLCHAIN@ in it is the package

@@ -1,0 +1,484 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["tyro>=1.0.14"]
+# ///
+# tier: fast
+"""Check yoink's site-file loader, matching, Firefox container cookies, built-in tools,
+HTTP session, and end-to-end CLI dispatch with multiple site folders. Nothing touches the network.
+"""
+
+from __future__ import annotations
+
+import email.message
+import gzip
+import io
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+import urllib.response
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+BIN = REPO / "bin" / "yoink"
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "tests"))
+
+from check import check, finish, uv_homes  # noqa: E402
+from yoink import chain, download, site  # noqa: E402
+from yoink.download import Failed  # noqa: E402
+
+
+# ---------------------------------------------------------------- discovery & matching
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    dir_a = root / "sites_a"
+    dir_b = root / "sites_b"
+    missing = root / "does_not_exist"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    (dir_b / "gallery-dl-extractors").mkdir()
+
+    # Ignored helper module starting with underscore
+    (dir_a / "_helper.py").write_text("VALUE = 42\n")
+
+    (dir_a / "host_only.py").write_text(
+        'HOSTS = ("example.org",)\n'
+        'def handle(url, ctx): return f"host:{url}"\n'
+    )
+    (dir_a / "host_and_pat.py").write_text(
+        'HOSTS = ("forum.test",)\n'
+        'PATTERNS = (r"/thread/[0-9]+",)\n'
+        'MODES = ("save", "read")\n'
+        'def handle(url, ctx): return f"{ctx.mode}:thread:{url}"\n'
+    )
+    (dir_b / "priority.py").write_text(
+        'HOSTS = ("example.org",)\n'
+        'PATTERNS = (r"/special/",)\n'
+        'ORDER = 10\n'
+        'def handle(url, ctx): return f"special:{url}"\n'
+    )
+
+    loaded = site.load_sites((dir_a, missing, dir_b))
+    check("load_sites skips missing dirs and _helper.py and sorts by ORDER",
+          ["priority", "host_and_pat", "host_only"],
+          [s.name for s in loaded])
+    check("extractor_dirs finds gallery-dl-extractors inside configured site folders",
+          (dir_b / "gallery-dl-extractors",),
+          site.extractor_dirs((dir_a, missing, dir_b)))
+
+    check("higher-priority pattern site beats broader host site",
+          "priority",
+          site.match_site(loaded, "https://www.example.org/special/1").name)
+    check("subdomain matches HOSTS",
+          "host_only",
+          site.match_site(loaded, "https://sub.example.org/other").name)
+    check("lookalike host does not match HOSTS",
+          None,
+          site.match_site(loaded, "https://notexample.org/page"))
+    check("combined HOSTS + PATTERNS requires both",
+          ("host_and_pat", None),
+          (
+              site.match_site(loaded, "https://www.forum.test/thread/99").name,
+              site.match_site(loaded, "https://www.forum.test/about"),
+          ))
+    check("save-only site is skipped in read mode, while save+read site matches",
+          (None, "host_and_pat"),
+          (
+              site.match_site(loaded, "https://example.org/other", mode="read"),
+              site.match_site(loaded, "https://forum.test/thread/99", mode="read").name,
+          ))
+    check("non-http links never match a site",
+          (None, None),
+          (site.match_site(loaded, "/tmp/local.pdf"), site.match_site(loaded, "http://[bad/x")))
+
+    bad_dir = root / "bad"
+    bad_dir.mkdir()
+    (bad_dir / "broken.py").write_text("HOSTS = ('x.test',)\n")
+    try:
+        site.load_sites((bad_dir,))
+        bad_err = ""
+    except Failed as e:
+        bad_err = str(e)
+    check("site file missing handle() raises Failed", True, "missing callable handle" in bad_err)
+
+    (bad_dir / "broken.py").write_text("def handle(url, ctx): return url\n")
+    try:
+        site.load_sites((bad_dir,))
+        bad_err = ""
+    except Failed as e:
+        bad_err = str(e)
+    check("site file missing HOSTS/PATTERNS raises Failed", True, "HOSTS" in bad_err)
+
+
+# ---------------------------------------------------------------- Firefox container cookies
+
+with tempfile.TemporaryDirectory() as tmp:
+    prof = Path(tmp) / "p.default"
+    prof.mkdir()
+    (prof / "containers.json").write_text(json.dumps({
+        "identities": [
+            {"userContextId": 1, "l10nId": "userContextPersonal.label"},
+            {"userContextId": 6, "name": "Alpha"},
+            {"userContextId": 10, "name": "Decoy"},
+        ]
+    }))
+    db = sqlite3.connect(prof / "cookies.sqlite")
+    db.execute("CREATE TABLE moz_cookies (host, name, value, path, expiry, isSecure, originAttributes)")
+    db.executemany("INSERT INTO moz_cookies VALUES (?, ?, ?, ?, ?, ?, ?)", [
+        (".site.test", "c", "default", "/", 0, 1, ""),
+        (".site.test", "c", "personal", "/", 0, 1, "^userContextId=1"),
+        (".site.test", "c", "alpha", "/", 0, 1, "^userContextId=6&partitionKey=%28https%2Csite.test%29"),
+        (".site.test", "c", "decoy10", "/", 0, 1, "^userContextId=10"),
+    ])
+    db.commit()
+    db.close()
+
+    check("container id resolves built-in l10nId and custom name",
+          (1, 6, 6),
+          (
+              download.firefox_container_id(prof, "Personal"),
+              download.firefox_container_id(prof, "Alpha"),
+              download.firefox_container_id(prof, "alpha"),
+          ))
+    check("container=Personal matches userContextId=1 and NOT userContextId=10",
+          ["personal"],
+          [r[2] for r in download.cookie_rows(prof, container="Personal")])
+    check("container=Alpha matches partitioned userContextId=6 only",
+          ["alpha"],
+          [r[2] for r in download.cookie_rows(prof, container="Alpha")])
+
+    ctx = site.SiteContext(mode="save", output_dir=Path(tmp) / "out", profile=str(prof))
+    jar = ctx.cookies("https://www.site.test/path", container="Alpha")
+    req = urllib.request.Request("https://www.site.test/path")
+    jar.add_cookie_header(req)
+    check("ctx.cookies isolates the requested Firefox container", "c=alpha", req.get_header("Cookie"))
+
+
+# ---------------------------------------------------------------- built-in tools & pacing & HttpSession
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    out_dir = root / "out"
+    ext_dir = root / "extractors"
+    ext_dir.mkdir()
+    ran_cmds: list[list[str]] = []
+
+    def fake_runner(cmd):
+        ran_cmds.append(list(cmd))
+        if "gallery-dl@latest" in cmd:
+            if "empty.test" in cmd[-1]:
+                return 0, ""
+            dest = cmd[cmd.index("-d") + 1]
+            return 0, f"{dest}/img1.jpg\n"
+        if "fail.test" in cmd[-1]:
+            return 1, "ERROR: Unsupported URL\n"
+        return 0, "done\n"
+
+    now_t = [100.0]
+    sleeps: list[float] = []
+
+    def fake_sleep(s: float) -> None:
+        sleeps.append(s)
+        now_t[0] += s
+
+    ctx = site.SiteContext(
+        mode="save",
+        output_dir=out_dir,
+        profile="p.default",
+        state_dir=root / "state",
+        home_interval=30.0,
+        extractor_dirs=(ext_dir,),
+        now=lambda: now_t[0],
+        sleep=fake_sleep,
+        run_streaming_fn=fake_runner,
+    )
+
+    # video tool (with profile + container, literal format oracle)
+    ctx.video("https://video.test/v1", container="Work")
+    check("ctx.video invokes yt-dlp with curl_cffi, pycryptodomex, profile+container cookies and format",
+          [
+              "uvx", "--with", "curl_cffi", "--with", "pycryptodomex", "yt-dlp@latest",
+              "--cookies-from-browser", "firefox:p.default::Work",
+              "-f", "bv*+ba/b",
+              "-o", f"{out_dir}/%(title)s.%(ext)s",
+              "https://video.test/v1",
+          ],
+          ran_cmds[-1])
+
+    try:
+        ctx.video("https://fail.test/v2")
+        tool_out = ""
+    except site.ToolError as e:
+        tool_out = e.output
+    check("ctx.video raises ToolError carrying combined output", True, "Unsupported URL" in tool_out)
+
+    # gallery tool (also honoring --name as a subdirectory)
+    ctx.name = "trip"
+    ctx.gallery("https://album.test/a1", container="Work", options=("parent-directory=true",))
+    check("ctx.gallery passes discovered --extractors, profile+container cookies, options and -d <out>/<name>",
+          [
+              "uvx", "gallery-dl@latest",
+              "--extractors", str(ext_dir),
+              "--cookies-from-browser", "firefox:p.default::Work",
+              "-o", "parent-directory=true",
+              "-d", str(out_dir / "trip"),
+              "https://album.test/a1",
+          ],
+          ran_cmds[-1])
+    ctx.name = ""
+
+    try:
+        ctx.gallery("https://empty.test/expired")
+        empty_failed = False
+    except site.ToolError:
+        empty_failed = True
+    check("ctx.gallery fails when gallery-dl exits 0 without printing an output path", True, empty_failed)
+
+    # pacing
+    with ctx.pace("https://www.paced.test/one") as mark:
+        mark()
+    now_t[0] += 10.0
+    with ctx.pace("https://paced.test/two") as mark:
+        mark()
+    check("ctx.pace enforces per-site pacing across calls", [20.0], [round(s, 3) for s in sleeps])
+
+    # dispatch loop guard
+    ctx.dispatch_fn = lambda u: ctx.dispatch(u)
+    try:
+        ctx.dispatch("https://loop.test/a")
+        loop_err = ""
+    except Failed as e:
+        loop_err = str(e)
+    check("ctx.dispatch guards against infinite redirect loops", True, "too many redirects" in loop_err)
+
+    # HttpSession with in-process transport: redirect + Set-Cookie + gzip + Range resume
+    seen_requests: list[tuple[str, str, str | None, str | None]] = []
+
+    class FakeTransport(urllib.request.BaseHandler):
+        handler_order = 100
+
+        def _make_resp(self, body: bytes, hdrs: email.message.Message, url: str, code: int):
+            r = urllib.response.addinfourl(io.BytesIO(body), hdrs, url, code=code)
+            r.msg = "OK"
+            return r
+
+        def _respond(self, req: urllib.request.Request):
+            url = req.full_url
+            seen_requests.append((req.get_method(), url, req.get_header("Cookie"), req.get_header("Range")))
+            hdrs = email.message.Message()
+            if url == "https://media.test/start":
+                hdrs["Location"] = "https://media.test/final"
+                hdrs["Set-Cookie"] = "sid=xyz; Path=/"
+                return self._make_resp(b"", hdrs, url, code=302)
+            if url == "https://media.test/final":
+                hdrs["Content-Type"] = "text/html; charset=utf-8"
+                body = gzip.compress(b"<title>Hello</title>")
+                return self._make_resp(body, hdrs, url, code=200)
+            if url == "https://media.test/file.bin":
+                rng = req.get_header("Range")
+                if rng == "bytes=4-":
+                    hdrs["Content-Type"] = "application/octet-stream"
+                    hdrs["Content-Length"] = "4"
+                    return self._make_resp(b"5678", hdrs, url, code=206)
+                if rng == "bytes=8-":
+                    raise urllib.error.HTTPError(url, 416, "Range Not Satisfiable", hdrs, io.BytesIO(b""))
+            if url == "https://media.test/short.bin":
+                hdrs["Content-Type"] = "application/octet-stream"
+                hdrs["Content-Length"] = "100"
+                return self._make_resp(b"partial", hdrs, url, code=200)
+            raise urllib.error.HTTPError(url, 404, "Not Found", hdrs, io.BytesIO(b""))
+
+        http_open = _respond
+        https_open = _respond
+
+    sess = site.HttpSession(extra_handlers=(FakeTransport(),))
+    r = sess.get("https://media.test/start")
+    check("HttpSession follows redirect, carries Set-Cookie, and gunzips body",
+          (200, "https://media.test/final", "<title>Hello</title>", "sid=xyz"),
+          (r.status, r.url, r.text, seen_requests[-1][2]))
+
+    part = out_dir / "file.bin"
+    part.parent.mkdir(parents=True, exist_ok=True)
+    part.write_bytes(b"1234")
+    sess.download("https://media.test/file.bin", part, resume=True)
+    check("HttpSession.download resumes partial files on HTTP 206", b"12345678", part.read_bytes())
+    sess.download("https://media.test/file.bin", part, resume=True)
+    check("HttpSession.download treats HTTP 416 on already-complete file as done", b"12345678", part.read_bytes())
+
+    short = out_dir / "short.bin"
+    try:
+        sess.download("https://media.test/short.bin", short)
+        trunc_err = ""
+    except Failed as e:
+        trunc_err = str(e)
+    check("HttpSession.download fails on truncated Content-Length and keeps partial bytes for resume",
+          (True, b"partial"),
+          ("truncated" in trunc_err, short.read_bytes()))
+
+
+# ---------------------------------------------------------------- CLI end-to-end with YOINK_SITE_DIRS
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    pub_sites = root / "pub-sites"
+    priv_sites = root / "priv-sites"
+    stubs = root / "stubs"
+    out_dir = root / "out"
+    pub_sites.mkdir()
+    priv_sites.mkdir()
+    (priv_sites / "gallery-dl-extractors").mkdir()
+    stubs.mkdir()
+
+    (pub_sites / "custom_read.py").write_text(
+        'HOSTS = ("reader.test",)\n'
+        'MODES = ("save", "read")\n'
+        'def handle(url, ctx):\n'
+        '    if ctx.mode == "read":\n'
+        '        return "# Custom read for " + url\n'
+        '    return ctx.article(url, html="<html><body><p>Cleaned content</p></body></html>")\n'
+    )
+    (priv_sites / "wrapper.py").write_text(
+        'HOSTS = ("wrap.test",)\n'
+        'ORDER = 10\n'
+        'def handle(url, ctx):\n'
+        '    return ctx.dispatch(url.split("?u=", 1)[1])\n'
+    )
+    (priv_sites / "media_site.py").write_text(
+        'HOSTS = ("clip.test",)\n'
+        'def handle(url, ctx):\n'
+        '    return ctx.video(url, container="Work")\n'
+    )
+    (pub_sites / "talk_site.py").write_text(
+        'HOSTS = ("lecture.test",)\n'
+        'def handle(url, ctx):\n'
+        '    return ctx.talk(url)\n'
+    )
+    (pub_sites / "article_site.py").write_text(
+        'HOSTS = ("essay.test",)\n'
+        'MODES = ("save", "read")\n'
+        'def handle(url, ctx):\n'
+        '    return ctx.article(url)\n'
+    )
+
+    uvx_log = root / "uvx.log"
+    (stubs / "uvx").write_text(
+        f'#!/bin/sh\necho "$*" >> "{uvx_log}"\n'
+        f'case "$*" in *gallery-dl*) echo "{out_dir}/item.jpg" ;; esac\n'
+    )
+    (stubs / "uvx").chmod(0o755)
+    yt_log = root / "yt.log"
+    (stubs / "yt-dlp").write_text(
+        f'#!/bin/sh\necho "$*" >> "{yt_log}"\n'
+        'if [ "$1" = "-J" ]; then\n'
+        '  echo \'{"id":"lec1","title":"Lecture One","channel":"Ch","upload_date":"20260101","duration":60,"webpage_url":"https://lecture.test/1","description":"d"}\'\n'
+        '  exit 0\n'
+        'fi\n'
+        'while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done\n'
+        'f="${out%.%(ext)s}.m4a"; echo x > "$f"; echo "$f"\n'
+    )
+    (stubs / "yt-dlp").chmod(0o755)
+    (stubs / "scribe").write_text(
+        '#!/bin/sh\n'
+        'printf -- "---\\nurl: https://lecture.test/1\\n---\\n" > "$2/$(basename "$2").md"\n'
+    )
+    (stubs / "scribe").chmod(0o755)
+    (stubs / "defuddle").write_text("#!/bin/sh\necho '# Defuddled Essay'\n")
+    (stubs / "defuddle").chmod(0o755)
+    (stubs / "with-secrets").write_text(
+        '#!/usr/bin/env bash\n'
+        'if [ "$1" = "olostep" ]; then exit 1; fi\n'
+        'while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; [ "$1" = --source-url ] && src=$2; shift; done\n'
+        'mkdir -p "$out/cleaned"\n'
+        'printf -- "---\\nsource: %s\\n---\\n\\nCleaned content\\n" "${src:-https://essay.test/a}" > "$out/cleaned/cleaned.md"\n'
+        'echo "$out/cleaned"\n'
+    )
+    (stubs / "with-secrets").chmod(0o755)
+    (stubs / "ssh").write_text(
+        '#!/bin/sh\n'
+        'case "$*" in *essay.test*)\n'
+        '  printf \'{"status":200,"content_type":"text/html; charset=utf-8","url":"https://essay.test/a"}\\n\'\n'
+        '  printf "<html><body><article><p>Essay body with plenty of readable words for chain validation.</p></article></body></html>"\n'
+        '  exit 0\n'
+        '  ;; esac\n'
+        'echo "xmg19 off" >&2\nexit 255\n'
+    )
+    (stubs / "ssh").chmod(0o755)
+
+    env = {k: v for k, v in os.environ.items() if k != "OLOSTEP_API_KEY"}
+    env |= uv_homes() | {
+        "HOME": str(root),
+        "XDG_STATE_HOME": str(root / "state"),
+        "PATH": f"{stubs}:{os.environ['PATH']}",
+        "YOINK_HOST": "zephylux",
+        "YOINK_DEFUDDLE_URL": "http://127.0.0.1:1/defuddle/",
+        "YOINK_SITE_DIRS": f"{pub_sites}{os.pathsep}{priv_sites}",
+    }
+
+    def run(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([str(BIN), *args], env=env, capture_output=True, text=True)
+
+    # 1. Wrapper site unwraps and dispatches to media site -> calls uvx yt-dlp with container Work
+    r = run("https://wrap.test/go?u=https://clip.test/v/1", "--output-dir", str(out_dir))
+    check("wrapper site unwraps and dispatches to private media site",
+          (0, True, True),
+          (r.returncode, "--cookies-from-browser firefox::Work" in uvx_log.read_text(), "https://clip.test/v/1" in uvx_log.read_text()))
+
+    # 2. --as gallery invokes gallery-dl with discovered extractors
+    uvx_log.write_text("")
+    r = run("https://unlisted.test/album", "--as", "gallery", "--output-dir", str(out_dir))
+    check("--as gallery invokes gallery-dl with extractors from site folders",
+          (0, True),
+          (r.returncode, f"--extractors {priv_sites / 'gallery-dl-extractors'}" in uvx_log.read_text()))
+
+    # 3. yoink read dispatches to read-capable site file
+    r = run("read", "https://reader.test/p/1")
+    check("yoink read dispatches to read-capable site file",
+          (0, "# Custom read for https://reader.test/p/1\n"),
+          (r.returncode, r.stdout))
+
+    # 4. save mode on read+save site uploads cleaned HTML via ctx.article(url, html=...)
+    r = run("https://reader.test/p/1", "--output-dir", str(out_dir))
+    check("site file calling ctx.article(url, html=...) uploads to yapit",
+          (0, str(out_dir / "cleaned")),
+          (r.returncode, r.stdout.strip()))
+
+    # 5. site file calling ctx.talk(url) runs scribe pipeline
+    r = run("https://lecture.test/1", "--no-slides", "--output-dir", str(out_dir))
+    check("site file calling ctx.talk(url) runs yt-dlp + scribe",
+          (0, str(out_dir / "lecture-one"), True),
+          (r.returncode, r.stdout.strip(), "https://lecture.test/1" in yt_log.read_text()))
+
+    # 6. site file calling ctx.article(url) without html works in both read and save modes
+    r_read = run("read", "https://essay.test/a", "--home-interval", "0")
+    r_save = run("https://essay.test/a", "--output-dir", str(out_dir), "--home-interval", "0")
+    check("site file calling ctx.article(url) uses Defuddle for read and yapit for save",
+          (0, "# Defuddled Essay\n", 0, str(out_dir / "cleaned")),
+          (r_read.returncode, r_read.stdout, r_save.returncode, r_save.stdout.strip()))
+
+    # 7. --container CLI flag reaches yt-dlp/gallery-dl and --login
+    uvx_log.write_text("")
+    r_c = run("https://unlisted.test/v", "--as", "video", "--container", "Personal", "--output-dir", str(out_dir))
+    check("--container CLI flag passes firefox::Personal to --as video",
+          (0, True),
+          (r_c.returncode, "--cookies-from-browser firefox::Personal" in uvx_log.read_text()))
+
+    prof_cli = root / "ff-cli"
+    prof_cli.mkdir()
+    (prof_cli / "containers.json").write_text(json.dumps({"identities": [{"userContextId": 2, "name": "Work"}]}))
+    db = sqlite3.connect(prof_cli / "cookies.sqlite")
+    db.execute("CREATE TABLE moz_cookies (host, name, value, path, expiry, isSecure, originAttributes)")
+    db.commit()
+    db.close()
+    r_bad_c = run("fetch", "https://example.com/", "--login", "--profile", str(prof_cli), "--container", "NoSuch")
+    check("--container CLI flag reaches fetch_login and rejects unknown container",
+          (True, True),
+          (r_bad_c.returncode != 0, "NoSuch" in r_bad_c.stderr))
+
+finish()

@@ -28,6 +28,15 @@
     };
   };
 
+  # The kernel's OOM killer adds this to a process's size, in thousandths of the
+  # memory it may use. Every pane and session inherits it from here. 100 is the
+  # lowest a user's process may have; brave.nix and firefox.nix start the
+  # browsers at 300, so they go first.
+  xdg.configFile."systemd/user/app-com.mitchellh.ghostty.service.d/oom.conf".text = ''
+    [Service]
+    OOMScoreAdjust=100
+  '';
+
   # The way in when tmux itself is what needs fixing.
   xdg.desktopEntries.ghostty-plain = {
     name = "Ghostty (plain shell)";

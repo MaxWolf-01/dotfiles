@@ -22,8 +22,8 @@ case ${1:-} in -h|--help) awk 'NR>1 && !/^#/{exit} NR>1{sub(/^# ?/,""); print}' 
 
 UNIT=jarvis-repo-copy
 MAX_AGE_HOURS=48
-# The login's forced command on rsync.net is the server's half of exactly this call, written in
-# secrets/backup/README.md: an option that changes that half (`rsync -vv` prints it) has to change there too.
+# The login's forced command on rsync.net is the server's half of exactly this call, SEND in bin/rsyncnet-keys:
+# an option that changes that half (`rsync -vv` prints it) has to change there too, and be installed.
 pull=(rsync -rt jarvis-repo:)
 to=$HOME/data/restic/jarvis
 # What a run fetched waits here until it is known to be whole; a run cut off leaves it, and the next one goes on.

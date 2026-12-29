@@ -76,7 +76,8 @@ def stream(meta: dict, fmt: str, into: Path, stem: str, where: str, via: str) ->
             raise Failed(f"downloading {fmt} failed: {why}")
         say(f"YouTube refused this machine ({why.splitlines()[-1]}); downloading on {REMOTE_HOST}")
         where = REMOTE_HOST
-    remote_dir = f"/var/tmp/yoink-{meta['id']}"
+    # The id is the site's to choose, and may hold slashes and dots; the directory is removed below.
+    remote_dir = f"/var/tmp/yoink-{re.sub(r'[^A-Za-z0-9_-]', '_', meta['id'])}"
     out = run(["ssh", where, shlex.join([*cmd, "-o", f"{remote_dir}/{stem}.%(ext)s", meta["webpage_url"]])],
               f"downloading {fmt} on {where}")
     remote = out.strip().splitlines()[-1]
@@ -140,11 +141,45 @@ def firefox_profile(explicit: str | None) -> Path:
     return max(profiles, key=lambda p: (p / "cookies.sqlite").stat().st_mtime)
 
 
-def cookie_rows(profile: Path) -> list[tuple]:
-    """Every cookie Firefox has stored, read from a copy of its database.
+CONTAINER_LABELS = {
+    "userContextPersonal.label": "Personal",
+    "userContextWork.label": "Work",
+    "userContextBanking.label": "Banking",
+    "userContextShopping.label": "Shopping",
+}
+
+
+def firefox_container_id(profile: Path, container: str) -> int:
+    """The numeric userContextId for a named Firefox container in profile/containers.json."""
+    path = profile / "containers.json"
+    if not path.is_file():
+        raise Failed(f"no containers.json in Firefox profile {profile.name}")
+    try:
+        identities = json.loads(path.read_text(encoding="utf-8")).get("identities", [])
+    except (OSError, ValueError) as e:
+        raise Failed(f"could not read {path}: {e}") from None
+    by_lower: dict[str, int] = {}
+    for item in identities:
+        if not isinstance(item, dict) or "userContextId" not in item:
+            continue
+        name = item.get("name") or CONTAINER_LABELS.get(item.get("l10nId") or item.get("l10nID") or "", "")
+        if not name:
+            continue
+        cid = int(item["userContextId"])
+        if name == container:
+            return cid
+        by_lower.setdefault(name.lower(), cid)
+    if container.lower() in by_lower:
+        return by_lower[container.lower()]
+    raise Failed(f"no Firefox container named {container!r} in {profile.name}")
+
+
+def cookie_rows(profile: Path, *, container: str | None = None) -> list[tuple]:
+    """Every cookie Firefox has stored (optionally limited to one container), read from a copy of its database.
 
     Firefox keeps the original open, and the most recent writes sit in the write-ahead log rather than the database file.
     """
+    container_id = firefox_container_id(profile, container) if container else None
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / "cookies.sqlite"
         for suffix in ("", "-wal", "-shm"):
@@ -152,8 +187,19 @@ def cookie_rows(profile: Path) -> list[tuple]:
             if src.exists():
                 shutil.copy2(src, f"{copy}{suffix}")
         db = sqlite3.connect(copy)
-        rows = db.execute("SELECT host, name, value, path, expiry, isSecure FROM moz_cookies").fetchall()
-        db.close()
+        try:
+            if container_id is None:
+                rows = db.execute("SELECT host, name, value, path, expiry, isSecure FROM moz_cookies").fetchall()
+            else:
+                cols = {r[1] for r in db.execute("PRAGMA table_info(moz_cookies)").fetchall()}
+                if "originAttributes" not in cols:
+                    rows = []
+                else:
+                    pat = re.compile(rf"(?:^|\^|&)userContextId={container_id}(?:&|$)")
+                    raw = db.execute("SELECT host, name, value, path, expiry, isSecure, originAttributes FROM moz_cookies").fetchall()
+                    rows = [r[:6] for r in raw if pat.search(r[6] or "")]
+        finally:
+            db.close()
     return rows
 
 
@@ -203,15 +249,23 @@ def fetch(url: str, jar: http.cookiejar.CookieJar) -> tuple[bytes, str]:
     return body, content_type
 
 
-def suffix_for(content_type: str, url: str) -> str:
+def suffix_for(content_type: str, url: str, body: bytes = b"") -> str:
     """The file extension a fetched body is saved under, which is what yapit routes an upload to its extractor by."""
-    if "pdf" in content_type:
+    ct = content_type.lower()
+    if "pdf" in ct or body.lstrip().startswith(b"%PDF-"):
         return ".pdf"
-    if "html" in content_type or "xml" in content_type:
+    if "html" in ct or "xml" in ct:
         return ".html"
+    if "markdown" in ct:
+        return ".md"
+    if "text/plain" in ct:
+        return ".txt"
     url_suffix = Path(urlparse(url).path).suffix.lower()
-    if url_suffix in (".pdf", ".html", ".htm"):
+    if url_suffix in (".pdf", ".html", ".htm", ".md", ".txt"):
         return url_suffix
+    lead = body.lstrip()[:64].lower()
+    if lead.startswith((b"<!doctype", b"<html", b"<head", b"<body")):
+        return ".html"
     raise Failed(f"don't know what to do with content type {content_type!r}")
 
 

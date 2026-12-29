@@ -4,8 +4,10 @@ let
 in
 {
   imports = [
+    ./session-trailer.nix
     ./machines.nix
     ./terminal-colors.nix
+    ./timer-keep-old.nix
     ./tmux.nix
   ];
 
@@ -195,14 +197,6 @@ in
       fetch.fsckobjects = true;
       receive.fsckObjects = true;
       pull.rebase = false;
-      # A config hook runs beside each repo's own .git/hooks rather than
-      # replacing them, as core.hooksPath would. The store copy, not the
-      # checkout's: a dotfiles branch without the file must not fail every
-      # commit on the machine.
-      hook.claude-session = {
-        event = "prepare-commit-msg";
-        command = "${../../git/hooks/claude-session-trailer}";
-      };
     };
   };
 
@@ -388,6 +382,26 @@ in
         User = "zh5684";
         BatchMode = "yes";
         StrictHostKeyChecking = "accept-new";
+        # The whole account, one touch per connection. Keys of their own, since
+        # the ones sudo takes sit in an agent forwarded to pc and xmg19.
+        IdentityFile = [ "~/.ssh/id_ed25519_sk_rsyncnet_keychain" "~/.ssh/id_ed25519_sk_rsyncnet_backup" ];
+        AddKeysToAgent = "no";
+      };
+      # A machine's own logins there, each held to one repository or to a
+      # listing: rsyncnet-<name> logs in with ~/.ssh/rsyncnet-<name>, which
+      # `rsyncnet-keys make` makes. Never into the agent: the backups over sftp
+      # skip while it is empty, and a key in it that opens nothing for them
+      # would turn that skip into a failure and a mail.
+      "rsyncnet-*" = {
+        HostName = "zh5684.rsync.net";
+        User = "zh5684";
+        BatchMode = "yes";
+        StrictHostKeyChecking = "accept-new";
+        IdentityFile = "~/.ssh/%n";
+        AddKeysToAgent = "no";
+        # Below the minute restic waits for a repository, so a network that drops
+        # packets still gets its reason into restic's log.
+        ConnectTimeout = 10;
       };
       "a55 phone" = {
         HostName = "100.65.181.6";
