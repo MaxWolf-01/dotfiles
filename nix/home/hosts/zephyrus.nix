@@ -100,6 +100,7 @@ in
     ../metered-wifi.nix
     ../proc-load.nix
     ../proton-mail.nix
+    ../queue.nix
     ../script-logs.nix
     ../sudo-touch.nix
     ../timers.nix

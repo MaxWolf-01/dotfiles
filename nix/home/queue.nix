@@ -1,10 +1,7 @@
-# The queue of workers for every machine (`queue --help`, of the mx plugin), on the one machine whose entry in
-# ./machines.nix names it. The path unit starts `queue run` once something waits, and again after a boot; it ends by
-# itself once nothing does.
+# What starts the workers asked for on this machine (`queue --help`, of the mx plugin). The one whose entry in ./machines.nix
+# names a `queue` also keeps the order of every machine's; any other goes on without it while it is away.
+# The path unit starts `queue run` once something waits, and again after a boot; it ends by itself once nothing does.
 { config, pkgs, lib, ... }:
-let
-  queue = (lib.findFirst (m: m.queue != null) null config.machines).queue;
-in
 {
   systemd.user.paths.mx-queue = {
     Unit.Description = "Workers wait in the queue";
@@ -22,10 +19,11 @@ in
       StartLimitIntervalSec = 0;
     };
     Service = {
-      ExecStart = "${queue} run";
-      # A spawn it makes runs on the PATH of the session that asked for it.
+      ExecStart = "${config.home.homeDirectory}/repos/github/MaxWolf-01/agents/mx/bin/queue run";
+      # A spawn it makes runs on the PATH of the session that asked for it. The machine it runs on is read without ssh, so
+      # what that takes (room, tmux, pgrep) is looked for in the profile and the system.
       Environment = [
-        "PATH=${lib.makeBinPath (with pkgs; [ bash coreutils git openssh uv ])}"
+        "PATH=${lib.makeBinPath (with pkgs; [ bash coreutils git openssh uv ])}:${config.home.profileDirectory}/bin:/run/current-system/sw/bin:/usr/bin:/bin"
         "SSH_AUTH_SOCK=%t/ssh-agent"
       ];
       Restart = "on-failure";
