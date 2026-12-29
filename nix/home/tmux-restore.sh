@@ -35,7 +35,8 @@ if "$tmux" list-sessions &>/dev/null; then
     exit 0
 fi
 
-# Power loss can leave `last` naming a save that was never flushed (0 bytes), a server that died one without a pane.
+# `last` can name a save without a pane: power loss leaves one of 0 bytes, and a server that died during a save left
+# one of a single empty line.
 has_panes() { grep -q $'^pane\t' "$1" 2>/dev/null; }
 if ! has_panes "$last"; then
     for f in $(ls -t "$dir"/tmux_resurrect_*.txt 2>/dev/null); do
