@@ -53,9 +53,9 @@ def convert(folder: Path, machine: str) -> str:
     keep_transcription(folder, src)
     talk = json.loads((folder / "cache" / "talk.json").read_text()) if (folder / "cache" / "talk.json").exists() else {}
     an = json.loads((folder / "analysis.json").read_text()) if (folder / "analysis.json").exists() else {}
-    project = {"title": talk.get("title") or an.get("title") or folder.name}
+    project = {"title": talk.get("title") or an.get("title") or folder.name, "service": "elevenlabs"}
     if src.get("url"):
-        project["url"], project["service"] = src["url"], "elevenlabs"
+        project["url"] = src["url"]
     else:
         recording = folder / src["name"]
         if not recording.is_file():
