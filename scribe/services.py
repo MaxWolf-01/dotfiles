@@ -107,19 +107,31 @@ MARKS = re.compile(r"[^\w\s]*(?:\s+[^\w\s]+(?=\s|$))*\s*")
 """What a phrase has between a word and the next: punctuation, a dash standing alone, the space."""
 
 
+STOP = re.compile(r"[.,;:!?…]+[\"'”’)]*(?=\s*$)")
+"""What ends a clause or a sentence at the end of a text."""
+
+
 def as_written(phrase: str, heard: list[str]) -> list[str]:
     """Each word heard, with the case, the punctuation and the space after it that the phrase has: in Microsoft's sample
-    response only the phrase has them. A word the phrase writes otherwise, a number say, stays as heard."""
-    out, at = [], 0
+    response only the phrase has them. A word the phrase writes otherwise, a number say, stays as heard, with the stop after it."""
+    out, at, otherwise = [], 0, False
+
+    def stop_after(skipped: str) -> None:
+        if otherwise and (stop := STOP.search(skipped)):
+            out[-1] = f"{out[-1].rstrip()}{stop[0]} "
+
     for w in heard:
         word = re.escape(w).replace("'", "['’]")
         m = (re.compile(rf"([\W_]*?{word})", re.IGNORECASE).match(phrase, at)
              or re.compile(rf"\s*(?:\S+\s+){{1,3}}?([^\w\s]*{word})(?!\w)", re.IGNORECASE).match(phrase, at))  # past what was written otherwise
         if not m:
             out.append(f"{w} ")
+            otherwise = True
             continue
-        at = MARKS.match(phrase, m.end()).end()
+        stop_after(phrase[at : m.start(1)])
+        at, otherwise = MARKS.match(phrase, m.end()).end(), False
         out.append(phrase[m.start(1) : at])
+    stop_after(phrase[at:])
     return out
 
 

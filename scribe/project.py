@@ -117,7 +117,7 @@ def read_project(folder: Path) -> dict:
 
 
 def service_named(p: dict) -> str:
-    return p.get("service") or (TALKS if p.get("url") else DEFAULT)
+    return p.get("service", TALKS if p.get("url") else DEFAULT)
 
 
 def digest(*parts) -> str:
