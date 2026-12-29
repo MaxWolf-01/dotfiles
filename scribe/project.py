@@ -14,7 +14,7 @@ Every voice is compared with everyone known by voice, listed or not; someone bec
 remakes nothing until --again voices.
 `me` is who the notes are written for, `context` what is known about the recording, `date`,
 `language` and `keyterms` what the transcription is told. `service` is who transcribes, elevenlabs
-or mai, which it is without the line. `want` picks from transcript, notes, clean, slides and page;
+or mai; without it, mai. `want` picks from transcript, notes, clean, slides and page;
 without it a project gets transcript, notes and page, and slides where a video is given.
 
 A project's time is the clock with the gaps taken out: its recordings and stretches are laid
