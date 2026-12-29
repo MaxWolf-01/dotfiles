@@ -36,7 +36,7 @@ in
 
   # Terminals, agent sessions and browsers run in app.slice, GNOME Shell and
   # D-Bus in session.slice. Past the ceiling the kernel kills inside app.slice,
-  # so what fills it cannot take the desktop. About 4 GiB of RAM and 10 GiB of
+  # so what fills it cannot take the desktop. About 4 GiB of RAM and 22 GiB of
   # swap stay outside. Unlike pc's (../../nixos/agent-user.nix) it allows swap:
   # the sessions here rested on up to 24 GB of it on 2026-12-29, before the `ps`
   # processes Claude Code leaves behind filled the rest:
@@ -44,8 +44,34 @@ in
   xdg.configFile."systemd/user/app.slice.d/memory.conf".text = ''
     [Slice]
     MemoryMax=27G
-    MemorySwapMax=36G
+    MemorySwapMax=24G
   '';
+
+  # What Claude Code sessions run, apart from the sessions themselves: their Bash
+  # calls and jobs share this much, so the desktop stays usable whatever they
+  # start. bin/claude-shell/bash puts them here, and refuses suites and builds
+  # wherever this file exists.
+  xdg.configFile."systemd/user/agentwork.slice".text = ''
+    [Slice]
+    MemoryMax=8G
+    MemorySwapMax=1G
+    CPUQuota=500%
+    CPUWeight=20
+  '';
+
+  systemd.user.services.reap-stale-ps = {
+    Unit.Description = "End the ps processes Claude Code leaves behind when the machine is slow";
+    Service = {
+      ExecStart = "${pkgs.python3}/bin/python3 ${../../../bin/reap-stale-ps}";
+      # Outside app.slice, whose memory the pile-up fills.
+      Slice = "session.slice";
+      CPUWeight = 10000;
+      OOMScoreAdjust = 100;
+      Restart = "always";
+      RestartSec = 5;
+    };
+    Install.WantedBy = [ "default.target" ];
+  };
 
   # This machine's capability record, read by a worker running locally and by
   # mx's `hosts` (../machines.nix). No @TOOLCHAIN@ token: what is installed here is spread across

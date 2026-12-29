@@ -5,7 +5,7 @@
 # ///
 # tier: fast
 """Check `yoink read` and `yoink fetch` (bin/yoink, yoink/chain.py) end-to-end with stubbed ssh,
-defuddle, with-secrets, and a local loopback Olostep stub. Nothing reaches the external network.
+defuddle, with-secrets, and local loopback Olostep and defuddle.md stubs. Nothing reaches the external network.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -32,7 +33,7 @@ GOOD_HTML = (
     b"</article></body></html>"
 )
 
-# ---------------------------------------------------------------- local loopback Olostep stub
+# ---------------------------------------------------------------- local loopback Olostep + defuddle.md stub
 
 olostep_html = (
     "<!doctype html><html><head><title>From Olostep</title></head>"
@@ -40,18 +41,37 @@ olostep_html = (
     "<p>Reddit thread rendered by Olostep with plenty of text so it passes validation.</p>"
     "</article></body></html>"
 )
+olostep_status = [200]
+defuddle_md_body = (
+    "---\n"
+    'title: "From Defuddle.md"\n'
+    "---\n\n"
+    "Hosted defuddle.md markdown with plenty of readable content so validation accepts it.\n"
+)
 
 
-class _OlostepStub(http.server.BaseHTTPRequestHandler):
+class _StubServer(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         payload = json.loads(self.rfile.read(length).decode())
-        body = json.dumps({
-            "url": payload["url_to_scrape"],
-            "result": {"html_content": olostep_html, "page_metadata": {"status_code": 200}},
-        }).encode()
-        self.send_response(200)
+        code = olostep_status[0]
+        if code != 200:
+            body = json.dumps({"error": "olostep refused"}).encode()
+        else:
+            body = json.dumps({
+                "url": payload["url_to_scrape"],
+                "result": {"html_content": olostep_html, "page_metadata": {"status_code": 200}},
+            }).encode()
+        self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        body = defuddle_md_body.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/markdown; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -60,9 +80,10 @@ class _OlostepStub(http.server.BaseHTTPRequestHandler):
         pass
 
 
-server = http.server.HTTPServer(("127.0.0.1", 0), _OlostepStub)
+server = http.server.HTTPServer(("127.0.0.1", 0), _StubServer)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 olostep_url = f"http://127.0.0.1:{server.server_port}/v1/scrapes"
+defuddle_md_url = f"http://127.0.0.1:{server.server_port}/defuddle/"
 
 try:
     with tempfile.TemporaryDirectory() as tmp:
@@ -106,15 +127,19 @@ try:
 
         uv_env = uv_homes()
 
-        def run_yoink(*args: str) -> subprocess.CompletedProcess:
+        def run_yoink(*args: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
             env = {k: v for k, v in os.environ.items() if k != "OLOSTEP_API_KEY"}
             env |= uv_env | {
                 "HOME": str(root),
                 "XDG_STATE_HOME": str(state),
+                "YOINK_HOST": "zephylux",
                 "YOINK_SITE_DIRS": str(REPO / "yoink" / "sites"),
                 "PATH": f"{stubs}:{os.environ['PATH']}",
                 "YOINK_OLOSTEP_URL": olostep_url,
+                "YOINK_DEFUDDLE_URL": defuddle_md_url,
             }
+            if extra_env:
+                env.update(extra_env)
             return subprocess.run([str(BIN), *args], env=env, capture_output=True)
 
         def log_entries() -> list[dict]:
@@ -228,6 +253,84 @@ try:
         check("yoink fetch rejects invalid and malformed URLs without logging",
               (True, True, before),
               (r.returncode != 0, r_bad.returncode != 0, len(log_entries())))
+
+        # 8. on pc, yoink read runs the home fetcher locally without invoking ssh
+        local_stubs = root / "local-stubs"
+        local_stubs.mkdir()
+        real_uv = shutil.which("uv")
+        assert real_uv is not None
+        ssh_marker = root / "local-ssh-called"
+        (local_stubs / "ssh").write_text(f"#!/bin/sh\necho called > '{ssh_marker}'\nexit 255\n")
+        (local_stubs / "ssh").chmod(0o755)
+        (local_stubs / "defuddle").write_text((stubs / "defuddle").read_text())
+        (local_stubs / "defuddle").chmod(0o755)
+        local_meta = json.dumps({"status": 200, "content_type": "text/html; charset=utf-8", "url": "https://example.com/local"})
+        local_body = root / "local_body.bin"
+        local_body.write_bytes(GOOD_HTML)
+        (local_stubs / "uv").write_text(
+            f"#!/bin/sh\n"
+            f'case "$*" in *curl_cffi*)\n'
+            f"  printf '%s\\n' '{local_meta}'\n"
+            f"  cat '{local_body}'\n"
+            f"  exit 0\n"
+            f"  ;; esac\n"
+            f'exec "{real_uv}" "$@"\n'
+        )
+        (local_stubs / "uv").chmod(0o755)
+        r = run_yoink(
+            "read", "https://example.com/local", "--home-interval", "0",
+            extra_env={"YOINK_HOST": "pc", "PATH": f"{local_stubs}:{os.environ['PATH']}"},
+        )
+        check("on pc, yoink read fetches locally without ssh and logs home win",
+              (0, False, "home", "---\ntitle: Extracted\n---\n\n# Extracted markdown\n"),
+              (r.returncode, ssh_marker.exists(), log_entries()[-1]["fetcher"], r.stdout.decode()))
+
+        # 9. yoink read falls back to defuddle.md once home and Olostep both refuse
+        write_ssh("down")
+        olostep_status[0] = 402
+        try:
+            r = run_yoink("read", "https://example.com/hard", "--home-interval", "0")
+            last = log_entries()[-1]
+            check("yoink read falls back to defuddle.md after home and Olostep refuse",
+                  (0, defuddle_md_body, "defuddle.md", ["home", "olostep"]),
+                  (r.returncode, r.stdout.decode(), last["fetcher"], [x["fetcher"] for x in last["refused"]]))
+
+            r_nofm = run_yoink("read", "https://example.com/hard", "--no-frontmatter", "--home-interval", "0")
+            check("yoink read --no-frontmatter strips frontmatter from defuddle.md output",
+                  (0, "Hosted defuddle.md markdown with plenty of readable content so validation accepts it.\n"),
+                  (r_nofm.returncode, r_nofm.stdout.decode()))
+
+            # 10. yoink fetch does NOT fall back to defuddle.md
+            r_fetch = run_yoink("fetch", "https://example.com/hard", "--home-interval", "0")
+            last_fetch = log_entries()[-1]
+            check("yoink fetch stops before defuddle.md when home and Olostep refuse",
+                  (True, None, ["home", "olostep"]),
+                  (r_fetch.returncode != 0, last_fetch["fetcher"], [x["fetcher"] for x in last_fetch["refused"]]))
+        finally:
+            olostep_status[0] = 200
+
+        # 11. Worker chain (pc, no with-secrets, no OLOSTEP_API_KEY): home (local) -> defuddle.md, skipping Olostep
+        (local_stubs / "uv").write_text(
+            f"#!/bin/sh\n"
+            f'case "$*" in *curl_cffi*)\n'
+            f'  printf \'{{"status":403,"content_type":"text/html","url":"https://example.com/blocked"}}\\n\'\n'
+            f'  printf "<html><body>denied</body></html>"\n'
+            f"  exit 0\n"
+            f"  ;; esac\n"
+            f'exec "{real_uv}" "$@"\n'
+        )
+        (local_stubs / "uv").chmod(0o755)
+        no_ws_path = os.pathsep.join(
+            p for p in os.environ["PATH"].split(os.pathsep) if p and not (Path(p) / "with-secrets").exists()
+        )
+        r_worker = run_yoink(
+            "read", "https://example.com/blocked", "--home-interval", "0",
+            extra_env={"YOINK_HOST": "pc", "PATH": f"{local_stubs}:{no_ws_path}"},
+        )
+        last_worker = log_entries()[-1]
+        check("worker chain without with-secrets skips Olostep and falls back from local home to defuddle.md",
+              (0, defuddle_md_body, "defuddle.md", ["home"]),
+              (r_worker.returncode, r_worker.stdout.decode(), last_worker["fetcher"], [x["fetcher"] for x in last_worker["refused"]]))
 finally:
     server.shutdown()
 
