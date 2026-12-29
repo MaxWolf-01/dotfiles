@@ -106,6 +106,8 @@ in
     tailnet = "https://zephylux.tail710178.ts.net:8377";
     # the hypervisor's, which runs here (hypervisor/extension/src/queue.ts in the agents repo)
     judgments = "${config.home.homeDirectory}/.local/share/hypervisor/judgments.json";
+    # hv starts the hypervisor where it is off, with node, awk and sops, none of which the hub's own PATH has
+    rank = "env PATH=${config.home.homeDirectory}/.nix-profile/bin:/usr/bin:/bin ${config.home.homeDirectory}/repos/github/MaxWolf-01/agents/hypervisor/hv rank";
     lifelog = true; # lifelog's sources are here; pc's hub relays the life items from this one
   };
 
