@@ -185,9 +185,12 @@ in
   # cheaper to lose, so panes are the last candidates. The prefix directory
   # covers every pane scope, at creation: panes already running when the
   # drop-in lands are not marked.
+  # The kernel's own OOM killer takes one process; systemd's default policy,
+  # stop, would then end the whole pane with the session in it.
   config.xdg.configFile."systemd/user/tmux-spawn-.scope.d/oomd.conf".text = ''
     [Scope]
     ManagedOOMPreference=avoid
+    OOMPolicy=continue
   '';
 
   config.programs.tmux = {
