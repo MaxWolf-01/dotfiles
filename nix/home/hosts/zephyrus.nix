@@ -82,11 +82,20 @@ in
   # The slots dispatch's workers here take (`host-slots --help`). Every worker
   # here runs as max, so the slots are his own, in his runtime directory, which
   # these tmpfiles rules make at login and at each switch.
-  home.packages = [ hostSlots ];
+  home.packages = [
+    hostSlots
+    # On the PATH of an ssh command too, by which `hosts` asks it.
+    (pkgs.writeShellScriptBin "room" ''exec ${config.home.homeDirectory}/repos/github/MaxWolf-01/agents/mx/bin/room "$@"'')
+  ];
   containerHub.tools = [ hostSlots ]; # the slots the hub tab shows for a move here
+  # The heavy runs here (`room --help`), all of them max's. Nothing limits what did not ask: these are his own shells.
+  home.sessionVariables.ROOM_DIR = "/run/user/1000/room";
+  systemd.user.sessionVariables.ROOM_DIR = config.home.sessionVariables.ROOM_DIR; # for the hub and what a timer runs
   systemd.user.tmpfiles.rules = [
     "d %t/host-slots 0700 - - -"
     "f %t/host-slots/lock 0600 - - -"
+    "d %t/room 0700 - - -"
+    "f %t/room/lock 0600 - - -"
   ];
 
   # Every process here is max's, so the hub keeps its loopback port beside the
