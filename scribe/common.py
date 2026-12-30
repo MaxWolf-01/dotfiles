@@ -124,14 +124,14 @@ class Progress(Steps):
 
     def __init__(self):
         super().__init__()
-        self.charges: list[tuple[float | None, str]] = []
+        self.charges: list[tuple[float | None, str, str]] = []
         self.kept = False
         """Whether audio was asked for that had all been transcribed before."""
         self.calls: list[dict] = []
 
-    def paid(self, usd: float | None, how: str) -> None:
+    def paid(self, usd: float | None, to: str, how: str) -> None:
         """What a transcription request cost; the only charges a run makes."""
-        self.charges.append((usd, how))
+        self.charges.append((usd, to, how))
         LOG.write(f"paid for the transcription: {'' if usd is None else f'${usd:.4f}, '}{how}")
 
     def used(self, result: dict) -> None:
@@ -142,8 +142,8 @@ class Progress(Steps):
     def summary(self) -> None:
         if self.live and (self.charges or self.kept or self.calls):
             self.say("")
-        for usd, how in self.charges:
-            self.fact("paid", f"{'' if usd is None else f'${usd:.2f} to ElevenLabs, '}{how}")
+        for usd, to, how in self.charges:
+            self.fact("paid", f"{'' if usd is None else f'${usd:.2f} to {to}, '}{how}")
         if self.kept and not self.charges:
             self.fact("paid", "nothing, every second was transcribed before")
         if self.calls:

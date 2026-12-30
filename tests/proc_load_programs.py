@@ -96,4 +96,4 @@ NOT_BUILT = "$PROC_LOAD_IN_BLOOD is not set; `nix develop .#blood` sets it"
 
 
 def recorded(out: Path) -> dict[str, str]:
-    return {p.name: p.read_text(encoding="utf-8") for p in sorted((out / "procs").glob("*"))}
+    return {p.name: p.read_bytes().decode(errors="backslashreplace") for p in sorted((out / "procs").glob("*"))}

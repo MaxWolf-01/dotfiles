@@ -21,6 +21,13 @@ let
     bash coreutils jq uv sops curl
   ]);
 
+  # deal-scout: runs yoink fetch (ssh to xmg19, with-secrets olostep via sops/age),
+  # model-runs via claude (profile bin ahead of ~/.local/bin so claude-token.sh runs),
+  # alert-send (curl/sops), and run-log (jq).
+  dealScoutPath = "${config.home.profileDirectory}/bin:${home}/.local/bin:${agents}/mx/bin:${dotfiles}/bin:${lib.makeBinPath (with pkgs; [
+    bash coreutils gnugrep gnused jq uv sops age openssh curl
+  ])}";
+
   # github-traffic: gh reads the traffic with max's gh login; jq builds
   # bin/run-log's line.
   githubTrafficPath = lib.makeBinPath (with pkgs; [ bash coreutils jq uv gh ]);
@@ -397,6 +404,40 @@ in
       RandomizedDelaySec = "1h";
     };
     Install.WantedBy = [ "timers.target" ];
+  };
+
+  # --- Hardware deal scout ---
+  # Fetches Willhaben and Amazon searches via yoink fetch, judges unseen listings
+  # against Geizhals prices and max's notes, and mails deals once: `deal-scout --help`.
+
+  systemd.user.services.deal-scout = {
+    Unit = {
+      Description = "Scout Willhaben and Amazon for hardware deals";
+      After = [ "network-online.target" "ssh-agent.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" ];
+    };
+    Service = {
+      Type = "oneshot";
+      # Home requests are paced at 1/min per site; multi-page searches take tens of minutes.
+      TimeoutStartSec = "2h";
+      Environment = [
+        "PATH=${dealScoutPath}"
+        "CLAUDE_ACCOUNT_SWITCH=ignore"
+        "SSH_AUTH_SOCK=${sshAuthSock}"
+      ];
+      ExecStart = "${dotfiles}/bin/deal-scout --config ${secrets}/deal-scout.toml";
+    };
+  };
+
+  systemd.user.timers.deal-scout = {
+    Unit.Description = "Hardware deal scout (4x daily)";
+    Timer = {
+      OnCalendar = "*-*-* 08,13,18,22:00:00";
+      Persistent = true;
+      RandomizedDelaySec = "15m";
+    };
+    # Off until its judge can run (ticket willhaben-deal-scout, Q1): the judge is on a spent Claude week.
+    # Install.WantedBy = [ "timers.target" ];
   };
 
   # --- GitHub traffic history ---
