@@ -61,7 +61,7 @@ class RecordBar extends PanelMenu.Button {
         this._dictate.connect('clicked', () => this._toggleDictation());
         [this._record, this._recordIcon, this._recordText] = stateButton();
         this._record.connect('clicked', () => this._rec(this._state ? 'stop' : 'start'));
-        // Lit while a recording takes the computer's sound too; dim while one does not.
+        // Lit while a recording takes the computer's sound too, amber until the computer played any; dim while one does not.
         this._call = iconButton('audio-headphones-symbolic');
         this._call.connect('clicked', () => this._rec('start', '--computer'));
         this._pause = iconButton('media-playback-pause-symbolic');
@@ -265,9 +265,9 @@ class RecordBar extends PanelMenu.Button {
         this._recordIcon.icon_name = state ? 'media-playback-stop-symbolic' : 'audio-input-microphone-symbolic';
         this._recordText.text = !state ? '' : look === 'trouble' ? troubleOf(state) : length(state.seconds);
         this._recordText.visible = state !== null;
-        const both = Boolean(state?.computer);
+        const both = ['heard', 'unheard'].includes(state?.computer);
         this._call.accessible_name = !state ? 'Record a call' : both ? 'The computer\'s sound is recorded too' : 'The computer\'s sound is not recorded';
-        this._call.style_class = `record-bar-button${both ? ' record-bar-both' : ''}`;
+        this._call.style_class = `record-bar-button${both ? ` record-bar-both-${state.computer}` : ''}`;
         this._call.reactive = this._call.can_focus = !state;
         const goes = !state || state.state === 'recording';
         this._pause.child.icon_name = goes ? 'media-playback-pause-symbolic' : 'media-playback-start-symbolic';
