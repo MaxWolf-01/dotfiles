@@ -52,24 +52,6 @@ let
   # switched the personal profile's sessions to (nix/home/claude-token.sh).
   ownLogin = "CLAUDE_ACCOUNT_SWITCH=ignore";
 
-  # The retros' units: claude for the retro's stages, uv for its scripts, jq for both run logs.
-  retroPath = "${home}/.nix-profile/bin:${home}/.claude/local:${home}/.local/bin:/usr/local/bin:/usr/bin:/bin";
-
-  # Whether the retros' stages run on a free worker host of the personal account, reached with the ssh
-  # agent's key, instead of on this laptop (`retro --help`, --place).
-  placeRetros = false;
-  retroEnv = [ "PATH=${retroPath}${lib.optionalString placeRetros ":${agents}/mx/bin"}" ownLogin ] # `hosts`
-    ++ lib.optional placeRetros "SSH_AUTH_SOCK=${sshAuthSock}"
-    # Work sessions stay out of the part on how max prompts, which commits his messages (`retro --help`, --unprompted).
-    ++ [ "RETRO_UNPROMPTED=${home}/work:${home}/.claude-helferline" ];
-  placed = lib.optionalString placeRetros " --place personal";
-
-  # The repos ./repo-retros lists, read when this module is built, so a change to the list reaches
-  # the timeout on the next switch; workflow-retro reads the list itself at each run.
-  repoRetros = builtins.filter (line: line != "")
-    (map (line: lib.trim (builtins.head (lib.splitString "#" line)))
-      (lib.splitString "\n" (builtins.readFile ./repo-retros)));
-
   # bin/slack-archive is a uv script that drives slackdump; jq for bin/run-log.
   slackPath = lib.makeBinPath (with pkgs; [
     bash coreutils uv jq slackdump
@@ -555,41 +537,6 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
-  # --- Retros ---
-  # mx's retros, run from the agents repo's checkout and checked every night: the workflow retro,
-  # of the agents repo and every Claude Code session, then the repo retro of each repo on
-  # ./repo-retros, one after another, each only when `retro --help`'s --after-merges says it is due.
-  # `workflow-retro --help`, in mx's services/, says what each records. Persistent: a laptop asleep at 02:00 checks on
-  # waking. The repo retros wait for the workflow retro to end.
-  # Both are oneshots, which have no start timeout by default, so a wedged run would leave the unit
-  # activating and every later night a silent no-op. On TERM the retro gives its stage a minute to
-  # end and then logs. The default 90s stop timeout would cut that short and lose the job run log
-  # line, hence 3min.
-
-  systemd.user.services.workflow-retro = {
-    Unit = {
-      Description = "Workflow retro, when it is due";
-      After = [ "network-online.target" ];
-      Wants = [ "network-online.target" ];
-    };
-    Service = {
-      Type = "oneshot";
-      TimeoutStartSec = "12h"; # a real run takes an hour or two
-      TimeoutStopSec = "3min";
-      Environment = retroEnv;
-      ExecStart = "${agents}/mx/services/workflow-retro --run-log ${dotfiles}/bin/run-log ${agents}${placed}";
-    };
-  };
-
-  systemd.user.timers.workflow-retro = {
-    Unit.Description = "Workflow retro check (nightly 02:00)";
-    Timer = {
-      OnCalendar = "*-*-* 02:00:00";
-      Persistent = true;
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
   # The weekly flake lock bump: bin/update-review builds every host with it and
   # has Claude rate it; the update dot shows the rating, and max applies it.
   # nix from the system profile, the claude wrapper from ~/.nix-profile (ownLogin),
@@ -647,30 +594,6 @@ in
     Unit.Description = "Sort a sample of the agents' hours by purpose (Mondays 06:00)";
     Timer = {
       OnCalendar = "Mon *-*-* 06:00:00";
-      Persistent = true;
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
-  systemd.user.services.repo-retros = {
-    Unit = {
-      Description = "Repo retros, each when it is due";
-      After = [ "network-online.target" "workflow-retro.service" ];
-      Wants = [ "network-online.target" ];
-    };
-    Service = {
-      Type = "oneshot";
-      TimeoutStartSec = "${toString ((if placeRetros then 4 else 2) * builtins.length repoRetros)}h"; # up to two hours a repo, and two more waiting for a worker host
-      TimeoutStopSec = "3min";
-      Environment = retroEnv;
-      ExecStart = "${agents}/mx/services/workflow-retro --run-log ${dotfiles}/bin/run-log --repos ${dotfiles}/nix/home/repo-retros ${agents}${placed}";
-    };
-  };
-
-  systemd.user.timers.repo-retros = {
-    Unit.Description = "Repo retro checks (nightly 02:00)";
-    Timer = {
-      OnCalendar = "*-*-* 02:00:00";
       Persistent = true;
     };
     Install.WantedBy = [ "timers.target" ];
