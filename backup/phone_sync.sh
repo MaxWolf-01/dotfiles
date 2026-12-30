@@ -16,6 +16,7 @@ DEST="/home/max/data/phone"
 # Reached relative to this script, not through PATH: the systemd unit pins its
 # own PATH and it does not carry ~/bin.
 run_log_bin="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../bin/run-log"
+[ -n "${RUN_LOG_OUTPUT:-}" ] || exec "$run_log_bin" exec phone-sync -- "$0" "$@"
 
 # Recording the run must never decide whether the sync succeeded: run-log
 # explains itself on stderr and the sync carries on.
@@ -71,11 +72,7 @@ if ! ssh -o ConnectTimeout=10 "$PHONE_HOST" true 2>/dev/null; then
     exit 0
 fi
 
-log_dir="$HOME/logs/phone-sync"
-mkdir -p "$log_dir"
-log_file="$log_dir/sync_$(date +%Y%m%d_%H%M%S).log"
-
-echo "=== Phone Sync - $(date) ===" | tee "$log_file"
+echo "=== Phone Sync - $(date) ==="
 
 failed_dirs=()
 total_transferred=0
@@ -94,7 +91,7 @@ for phone_path in "${!DIRS[@]}"; do
     local_dir="$DEST/${DIRS[$phone_path]}"
     mkdir -p "$local_dir"
 
-    echo "Syncing $phone_path → $local_dir" | tee -a "$log_file"
+    echo "Syncing $phone_path → $local_dir"
 
     attempt=1
     count=0
@@ -109,7 +106,7 @@ for phone_path in "${!DIRS[@]}"; do
             "$PHONE_HOST:$phone_path/" "$local_dir/" 2>&1)
         rc=$?
 
-        echo "$output" >> "$log_file"
+        echo "$output" >> "$RUN_LOG_OUTPUT"
         # --itemize-changes: ">f" = received file, ">L" = received symlink
         count=$((count + $(echo "$output" | grep -c '^>f' || true)))
 
@@ -117,26 +114,24 @@ for phone_path in "${!DIRS[@]}"; do
         is_retryable "$rc" || break
         [ "$attempt" -ge "$MAX_ATTEMPTS" ] && break
 
-        echo "  attempt $attempt failed (exit $rc), retrying in ${RETRY_WAIT}s" | tee -a "$log_file"
+        echo "  attempt $attempt failed (exit $rc), retrying in ${RETRY_WAIT}s"
         attempt=$((attempt + 1))
         sleep "$RETRY_WAIT"
     done
 
     if [ $rc -ne 0 ]; then
-        echo "  FAILED (exit $rc after $attempt attempt(s))" | tee -a "$log_file"
+        echo "  FAILED (exit $rc after $attempt attempt(s))"
         failed_dirs+=("${DIRS[$phone_path]}")
     else
-        echo "  OK ($count new files, $attempt attempt(s))" | tee -a "$log_file"
+        echo "  OK ($count new files, $attempt attempt(s))"
         total_transferred=$((total_transferred + count))
     fi
 done
 
-echo "" | tee -a "$log_file"
-echo "=== Summary ===" | tee -a "$log_file"
-echo "Log: $log_file" | tee -a "$log_file"
+echo ""
+echo "=== Summary ==="
 
 stats=$(jq -n --argjson files_synced "$total_transferred" \
-              --arg log "$log_file" \
               --args '$ARGS.named + {dirs_failed: $ARGS.positional}' \
               -- "${failed_dirs[@]}")
 
@@ -146,6 +141,6 @@ if [ ${#failed_dirs[@]} -eq 0 ]; then
 fi
 
 failed_list=$(IFS=,; echo "${failed_dirs[*]}")
-echo "Failed: $failed_list" | tee -a "$log_file"
+echo "Failed: $failed_list"
 log_run fail --reason "rsync failed for: $failed_list" --stats "$stats"
 exit 1

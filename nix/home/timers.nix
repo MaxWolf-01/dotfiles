@@ -7,7 +7,7 @@ let
   secrets = "${dotfiles}/secrets";
 
   backupPath = lib.makeBinPath (with pkgs; [
-    bash coreutils gnused gnugrep restic openssh sops curl jq age
+    bash coreutils gnused gnugrep restic openssh sops curl jq zstd age
   ]);
 
   ytCookiePath = lib.makeBinPath (with pkgs; [

@@ -22,8 +22,9 @@ if [ -z "$config_file" ] || [ ! -f "$config_file" ]; then
     echo "Usage: $(basename "$0") <config_file>" >&2
     exit 2
 fi
-source "$config_file"
 unit="$("$bin_dir/restic-config-name" "$config_file")-check" || exit 2
+[ -n "${RUN_LOG_OUTPUT:-}" ] || exec "$bin_dir/run-log" exec "$unit" -- "$0" "$@"
+source "$config_file"
 
 log_run() {
     "$bin_dir/run-log" "$unit" "$@" || true
@@ -88,10 +89,9 @@ Check: systemctl --user status ssh-agent.service"
 fi
 
 scope="$read_back_data of data"
-log_dir="$HOME/logs/backup"
-mkdir -p "$log_dir"
-check_output=$(mktemp)
-trap 'rm -f "$check_output"' EXIT
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+check_output="$work/restic_check_$unit.log"
 
 echo "Checking $repo ($scope)..."
 start=$(date +%s)
@@ -121,18 +121,15 @@ if grep -q 'ssh command exited' "$check_output"; then
     skip_out "interrupted: $(grep -m1 'ssh command exited' "$check_output")"
 fi
 
-check_log="$log_dir/restic_check_${unit}_$(date +%Y%m%d_%H%M%S).log"
-cp "$check_output" "$check_log"
-echo "Check log saved to: $check_log"
 message="❌ Repository integrity check failed!
 
 📦 $repo
 
 ⚠️ The $scope integrity check failed (restic exited $rc). Last lines:
-$(tail -n 40 "$check_log")
+$(tail -n 40 "$check_output")
 
-Full output attached; local copy: $check_log"
-alert=$(deliver_alert "⚠️ $unit - Integrity Check Failed" --attach "$check_log" <<<"$message")
+Full output attached."
+alert=$(deliver_alert "⚠️ $unit - Integrity Check Failed" --attach "$check_output" <<<"$message")
 log_run fail --reason "$scope integrity check failed" \
-    --stats "$(jq --arg check_log "$check_log" --arg alert "$alert" '. + {check: "failed"} + $ARGS.named' <<<"$stats")"
+    --stats "$(jq --arg alert "$alert" '. + {check: "failed"} + $ARGS.named' <<<"$stats")"
 exit 1
