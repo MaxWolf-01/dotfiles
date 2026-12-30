@@ -19,6 +19,7 @@
         2022 8080 8081 # SFTPGo (sftpgo.nix), which never bans an address on loopback
         1883 # the air monitors' broker (qingping.nix)
         4416 # yt-dlp's PO token server
+        8930 1143 1025 # lifelog's daemons (nix/home/lifelog.nix): the browsing page, which asks nobody who they are, and Proton Bridge
       ];
       dispatcherKeys = [
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPyy5xWC5my4ZPkc7mUEPKi/SfqdUEeq12pMKo5D/D4p" # zephyrus

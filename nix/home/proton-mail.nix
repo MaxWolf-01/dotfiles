@@ -30,7 +30,7 @@
 # and the files are in the lifelog home. From the laptop:
 #   ssh pc systemctl --user stop protonmail-bridge
 #   lifelog-home proton-bridge --cli          as above; cert export into
-#                                             ~/data/encrypted/lifelog/.config/proton-bridge/
+#                                             ~/lifelog/.config/proton-bridge/
 #   ssh -t pc sops '~/.dotfiles/secrets/creds/raw/proton-bridge'
 #   lifelog-home rm .config/proton-bridge/key.pem
 #   ssh pc systemctl --user start protonmail-bridge
@@ -115,7 +115,7 @@ in
     (lib.mkIf (here && !onPc) {
       # mbsync creates the folders inside the Maildir but not the Maildir itself.
       # Every message in it is decrypted, so only max may read it. On pc
-      # `lifelog-carry move` makes it, the dataset not being there at every switch.
+      # `lifelog-carry move` makes it, the volume not being open at every switch.
       home.activation.protonMaildir = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
         run mkdir -p ${maildir}
         run chmod 700 ${maildir}

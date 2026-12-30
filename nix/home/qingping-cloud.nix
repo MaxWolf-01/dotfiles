@@ -1,6 +1,6 @@
 { config, pkgs, lib, ... }:
 
-# --- Qingping's cloud → ~/data/qingping/qingping-cloud.jsonl ---
+# --- Qingping's cloud → qingping-cloud.jsonl, in the lifelog.qingping of lifelog.nix ---
 # Until the air monitor reports to pc's broker (../nixos/pc/qingping.nix), it
 # uploads to Qingping's cloud, and this reads its readings back hourly, beside
 # the broker's frames, where qingping-pull copies both into
@@ -29,7 +29,7 @@ in
     Service = {
       Type = "oneshot";
       Environment = [ "PATH=${collectPath}" ];
-      ExecStart = "${dotfiles}/bin/with-secrets qingping ${dotfiles}/secrets/scripts/qingping-cloud-collect --record";
+      ExecStart = "${dotfiles}/bin/with-secrets qingping ${dotfiles}/secrets/scripts/qingping-cloud-collect --record --store ${config.lifelog.qingping}/qingping-cloud.jsonl";
       # An hour's readings are a page or two, a first run's month a few hundred
       # calls; a run this long has hung.
       TimeoutStartSec = "10min";

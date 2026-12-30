@@ -1,7 +1,7 @@
 # Lifelog: its store, the jobs that fill and read it, and the machine they run on.
 #
-# lifelogOn is the one switch. On zephylux the lifelog home is max's own home. On pc
-# it is a directory of its own on the encrypted dataset, laid out as a home is, and
+# lifelogOn (./machines.nix) is the one switch. On zephylux the lifelog home is max's own
+# home. On pc it is an encrypted volume (../nixos/pc/lifelog.nix), laid out as a home is, and
 # bin/lifelog-home runs every job in it; the machine max sits at then carries what
 # only it can read there (lifelog-push, below). Moving the store between the two:
 # `lifelog-carry --help`.
@@ -16,8 +16,7 @@ let
   on = config.lifelogOn;
   here = config.containerHub.host == on;
   onPc = on == "pc";
-  mount = "${home}/data/encrypted";
-  pcHome = "${mount}/lifelog";
+  pcHome = "${home}/lifelog";
   lifelogHome = if onPc then pcHome else home;
 
   # uv runs lifelog for the collectors' last runs jarvis-sync ships, and the
@@ -433,7 +432,7 @@ let
           "PATH=${phoneUsagePath}"
           "SSH_AUTH_SOCK=${sshAuthSock}"
         ];
-        ExecStart = "${secrets}/scripts/qingping-pull --record${lib.optionalString onPc " --source ${home}/data/qingping"}";
+        ExecStart = "${secrets}/scripts/qingping-pull --record${lib.optionalString onPc " --source ${config.lifelog.qingping}"}";
         # A hung oneshot would make every later firing a silent no-op.
         TimeoutStartSec = "10min";
         Nice = 10;
@@ -587,10 +586,10 @@ let
     };
   };
 
-  # A daemon on pc waits for the dataset: its start is skipped until lifelog.target
+  # A daemon on pc waits for the volume: its start is skipped until lifelog.target
   # starts it again after an unlock.
   daemon = {
-    Unit.ConditionPathIsMountPoint = mount;
+    Unit.ConditionPathIsMountPoint = pcHome;
     Unit.ConditionPathExists = "${lifelogHome}/Documents/lifelog";
   };
 
@@ -643,12 +642,6 @@ in
 {
   imports = [ ./proton-mail.nix ];
 
-  options.lifelogOn = lib.mkOption {
-    type = lib.types.enum [ laptop "pc" ];
-    default = laptop;
-    description = "The machine that holds lifelog's store and runs its jobs.";
-  };
-
   options.lifelog = lib.mkOption {
     type = lib.types.attrsOf lib.types.anything;
     readOnly = true;
@@ -657,12 +650,14 @@ in
       inherit on here;
       home = lifelogHome;
       # The mountpoint that has to be there first.
-      mount = if onPc then mount else null;
+      mount = if onPc then pcHome else null;
       # The machine that carries its own files there.
       push = if onPc then laptop else null;
       # Lifelog's package there, as the laptop's checkout last held it, which pc's own does not
       # follow: lifelog-carry puts it there, for Jarvis's copy, the two pages and pc's hub.
       package = if onPc then "${pcHome}/.cache/lifelog-pushed/lifelog" else null;
+      # Where pc keeps what the air monitor sends. ~/data is on pc's hard disks, which an hourly read would keep turning.
+      qingping = if onPc then "/var/lib/qingping" else "${home}/data/qingping";
       # The units that run where the store is.
       units = lib.attrNames jobs.services ++ [ "protonmail-bridge" ];
     };
@@ -682,7 +677,7 @@ in
         services = lib.mkMerge [
           (lib.mapAttrs inLifelogHome jobs.services)
           { browsing-dash = daemon; protonmail-bridge = lib.mkMerge [ daemon bridge ]; }
-          # The hub runs outside the lifelog home, in max's own. Its package is on the dataset, so while
+          # The hub runs outside the lifelog home, in max's own. Its package is on the volume, so while
           # that is locked the hub says it lists nothing, rather than that nothing is due.
           { container-hub.Service.Environment = [ "LIFELOG_HOST=${on}" "LIFELOG_ROOT=${lifelogHome}" ]; }
         ];
@@ -690,7 +685,7 @@ in
         # What an unlock starts, beside the backups that waited for it. keep-old
         # and StopWhenUnneeded: for the reason timers.nix gives above its catch-up target.
         targets.lifelog.Unit = {
-          Description = "Lifelog's daemons, once its dataset is there";
+          Description = "Lifelog's daemons, once its volume is open";
           StopWhenUnneeded = true;
           X-SwitchMethod = "keep-old";
           Wants = [ "browsing-dash.service" "protonmail-bridge.service" ];

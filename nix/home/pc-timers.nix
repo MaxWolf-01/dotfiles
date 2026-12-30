@@ -63,12 +63,11 @@ let
   };
 
   # The lifelog home exists on pc while lifelog runs there. Until `lifelog-carry move` has put the
-  # store in it there is nothing to back up; a dataset not mounted is the script's to skip and record.
+  # store in it there is nothing to back up; a volume not open is the script's to skip and record.
   lifelogOnPc = config.lifelogOn == "pc";
   lifelogBackup = target: conf: lib.mkIf lifelogOnPc {
     Unit = {
       Description = "Restic backup to ${target} (lifelog)";
-      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" "ssh-agent.service" ];
       Wants = [ "network-online.target" "ssh-agent.service" ];
       ConditionPathIsMountPoint = "|!${config.lifelog.mount}";

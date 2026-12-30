@@ -16,6 +16,7 @@ let
   pkgs = flake.inputs.nixpkgs.legacyPackages.x86_64-linux;
   password = "vm-only-password";
   frames = "/home/max/data/qingping/qingping.jsonl";
+  moved = "/var/lib/qingping/qingping.jsonl";
   # The protocol page's configuration example, a whole frame: what a monitor sends is the store's to keep, not to read.
   frame = "43473218000402003c000502008403070b0001a4010000580200000c03c502";
 in
@@ -24,8 +25,13 @@ pkgs.testers.runNixOSTest {
   # pc's interfaces carry its real names: enp4s0 on the flat's network, and
   # tailscale0, trusted as pc's configuration.nix trusts it, on the tailnet's;
   # a third, other0, stands for any other network.
-  nodes.pc = { pkgs, ... }: {
+  nodes.pc = { lib, pkgs, ... }: {
     imports = [ ../nix/nixos/pc/qingping.nix ];
+    # Of Home Manager's configuration for max, the one word the module reads.
+    options.home-manager = lib.mkOption { type = lib.types.attrsOf lib.types.anything; };
+    config = {
+    home-manager.users.max.lifelog.qingping = "/home/max/data/qingping";
+    specialisation.moved.configuration.home-manager.users.max.lifelog.qingping = lib.mkForce "/var/lib/qingping";
     virtualisation.vlans = [ ];
     virtualisation.interfaces = {
       enp4s0 = { vlan = 1; assignIP = true; };
@@ -44,6 +50,7 @@ pkgs.testers.runNixOSTest {
       cut -d: -f2- /run/qingping-passwd > /home/max/.dotfiles/secrets/qingping/mqtt-hash
       rm /run/qingping-passwd
     '';
+    };
   };
   nodes.flat = { pkgs, ... }: {
     virtualisation.vlans = [ 1 ];
@@ -125,5 +132,18 @@ pkgs.testers.runNixOSTest {
         for node, interface in ((tailnet, "${on "tailscale0"}"), (elsewhere, "${on "other0"}")):
             node.succeed(f"ping -c 1 -W 5 {interface}")
             node.fail(f"timeout 10 mosquitto_pub -h {interface} -u qingping -P ${password} -t qingping/x/up -m x")
+
+    with subtest("lifelog moves to pc: the store goes on in its new folder with every frame it had, and back again"):
+        base = pc.succeed("readlink -f /run/current-system").strip()
+        had = lines()
+        pc.succeed("systemctl stop qingping-store")
+        send()
+        pc.succeed(f"{base}/specialisation/moved/bin/switch-to-configuration test")
+        pc.wait_until_succeeds(f"test $(wc -l < ${moved}) -eq {len(had) + 1}", timeout=60)
+        assert [json.loads(l) for l in pc.succeed("cat ${moved}").splitlines()][:len(had)] == had
+        assert pc.succeed("stat -c %U ${moved}").strip() == "max"
+        pc.succeed(f"{base}/bin/switch-to-configuration test")
+        send()
+        pc.wait_until_succeeds(f"test $(wc -l < ${frames}) -eq {len(had) + 2}", timeout=60)
   '';
 }

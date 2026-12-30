@@ -159,6 +159,12 @@ let
   }) config.machines;
 in
 {
+  options.lifelogOn = mkOption {
+    type = types.enum [ "zephylux" "pc" ];
+    default = "zephylux";
+    description = "The machine that holds lifelog's store and runs its jobs (./lifelog.nix), one word for every host.";
+  };
+
   options.machines = mkOption {
     type = types.listOf machine;
     description = "Every machine, in the order hub.mwolf.dev tries their hubs.";
@@ -168,14 +174,18 @@ in
         ssh = "pc";
         trust = 2;
         sessions = true;
-        # The age key, the SSH key in the agent, the ZFS datasets, then copyparty
-        # and the backups' catch-up (../nixos/pc/host-unlock.nix), and Jarvis's VM.
+        # The age key, the SSH key in the agent, the ZFS datasets, lifelog's volume while
+        # lifelog is there, then the backups' catch-up (../nixos/pc/host-unlock.nix), and
+        # Jarvis's VM.
         unlock = [
           { run = [ "host-unlock-receive" "age-key" ]; ageKey = true; }
           { run = [ "host-unlock-receive" "ssh-key" ]; secret = "ssh-passphrase-pc"; }
           { run = [ "host-unlock-receive" "zfs" "phone" ]; secret = "zfs-phone-general"; }
           { run = [ "host-unlock-receive" "zfs" "general" ]; secret = "zfs-phone-general"; }
           { run = [ "host-unlock-receive" "zfs" "encrypted" ]; secret = "zfs-encrypted"; }
+        ] ++ lib.optional (config.lifelogOn == "pc")
+          { run = [ "host-unlock-receive" "lifelog" ]; secret = "lifelog-volume-luks"; }
+        ++ [
           { run = [ "host-unlock-receive" "finish" ]; }
           # Last, so that his VM failing to open holds nothing else up.
           { run = [ "host-unlock-receive" "jarvis" ]; secret = "jarvis-vm-luks"; }
