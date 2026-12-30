@@ -247,6 +247,10 @@ in
       # started from a pane loads the old version's resources.
       set -ga update-environment " GHOSTTY_RESOURCES_DIR GHOSTTY_BIN_DIR TERMINFO"
 
+      # A new pane's sudo asks the YubiKey agent of the login that attached last
+      # (nix/nixos/sudo-touch-login.zsh), not of the one that started the server.
+      set -ga update-environment " SUDO_TOUCH_AGENT"
+
       # Renumber windows when one is closed
       set -g renumber-windows on
 
