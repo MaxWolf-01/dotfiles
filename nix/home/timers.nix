@@ -1593,6 +1593,15 @@ Don't hibernate or suspend until then. The kernel logged: $line"
     Install.WantedBy = [ "default.target" ];
   };
 
+  systemd.user.services.close-on-battery = {
+    Unit.Description = "Close the laptop for agents' work as it goes on battery";
+    Service.Environment = "PATH=${pkgs.glib.bin}/bin:${home}/.nix-profile/bin:/usr/bin:/bin"; # room, and the uv it runs by
+    Service.ExecStart = "${dotfiles}/bin/close-on-battery";
+    Service.Restart = "always";
+    Service.RestartSec = 5;
+    Install.WantedBy = [ "default.target" ];
+  };
+
   # --- Tailnet Lock: keep Mullvad exit nodes signed ---
   # A user timer suffices here: zephylux grants max the tailscale operator role,
   # which carries the write access `lock sign` needs. pc's equivalent is a system
