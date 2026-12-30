@@ -32,7 +32,7 @@ const PATH = [
 // The house style's tooltip delays.
 const HOVER_MS = 750;
 const FOCUS_MS = 500;
-const COSTS = 'Makes the transcript, notes and a report. The transcription is paid by the hour, and once.';
+const COSTS = 'Makes the transcript, notes and a report.\nThe transcription is paid by the hour, and once.';
 
 const RecordBar = GObject.registerClass(
 class RecordBar extends PanelMenu.Button {
@@ -396,6 +396,8 @@ class RecordBar extends PanelMenu.Button {
             return;
         const {button, says} = this._hinted;
         this._label.text = says();
+        // The open panel lies above it otherwise.
+        this._label.get_parent().set_child_above_sibling(this._label, null);
         this._label.show();
         const [x, y] = button.get_transformed_position();
         const [width, height] = button.get_transformed_size();
