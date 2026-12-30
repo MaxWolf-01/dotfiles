@@ -1,0 +1,176 @@
+/// The command line of proc-load.
+namespace proc_load
+
+/// Read /proc every few seconds and append one line a minute, until stopped.
+@derive(tool.Args)
+pub struct Record {
+    /// where the procs/ and firefox/ files live; without it, proc-load under $XDG_STATE_HOME or ~/.local/state.
+    dir: Option<str>
+    /// seconds between readings.
+    @tool.Args(default: "10")
+    interval: Seconds
+    /// days of files to keep, today included.
+    keep_days: u64 = 14
+}
+
+/// Print the processes that used the most CPU in a window, busiest first.
+///
+/// CPU is in percent of one core: avg over the minutes of the window that were recorded (not those the laptop slept through), peak in its busiest minute. RSS is the most resident memory seen in the window. A Firefox process shows its site and tab titles.
+@derive(tool.Args)
+@tool.Args(examples: "proc-load top                     # the last 30 minutes\nproc-load top --since 2h --limit 50\nproc-load top --until 10:45 --since 15m\nproc-load top --by name           # summed per program name")
+pub struct Top {
+    /// how far the window reaches back from its end: 90s, 30m, 2h, 1d.
+    @tool.Args(default: "30m")
+    since: Span
+    /// where the window ends: 10:45 (today) or '2026-11-02 10:45'; without it, now.
+    @tool.Args(default: "")
+    until: Until
+    /// rows to print.
+    limit: u64 = 25
+    /// process lists each process; name sums them per program name, so Firefox's content processes are one row.
+    @tool.Args(default: "process")
+    by: By
+    /// where `record` writes; without it, proc-load under $XDG_STATE_HOME or ~/.local/state.
+    dir: Option<str>
+}
+
+/// Record every process's CPU and memory minute by minute, and show which ones were busy.
+///
+/// `record` reads /proc every 10 seconds and appends one line per minute to DIR/procs/DATE.jsonl: the CPU seconds each process used in that minute and its resident memory. A minute lists every process that used any CPU in it, plus the 30 largest by memory. A process's command line is written the first time it appears in a day's file. A process that starts and exits between two readings is not seen, and the last 10 seconds of one that exits are lost. Days older than --keep-days are deleted.
+///
+/// Firefox's startup script (desktop/firefox-tab-map.js) appends to DIR/firefox/DATE.jsonl which site and tabs each Firefox process serves, whenever that changes. `top` puts those tabs next to the Firefox processes. Brave keeps that mapping to itself, so its processes show only their type (renderer, gpu-process, ...).
+@derive(tool.Args)
+pub enum ProcLoad { Top(Top), Record(Record) }
+
+@derive(tool.Value, Copy)
+pub enum By { process, name }
+
+/// A number of seconds above 0.
+@derive(Copy)
+pub struct Seconds { n: f64 }
+
+impl tool.Value for Seconds {
+    fn shape() -> tool.Shape { .One }
+    fn metavar() -> str { "SECONDS" }
+    fn choices() -> Vec<str> { [] }
+    fn from_texts(texts: Vec<str>) -> Seconds fails { tool.Unread } {
+        let n = std.num.parse_f64(texts[0]) ?? 0.0
+        // A day bounds it, far from where nanoseconds overflow.
+        if n > 0.0 && n <= 86400.0 { Seconds { n } } else { fail tool.Unread { expected: "expected seconds above 0, up to 86400" } }
+    }
+}
+
+/// A length of time, in seconds.
+@derive(Copy)
+pub struct Span { seconds: i64 }
+
+/// Beyond any day that is kept, and far from where nanoseconds overflow.
+priv const LONGEST_SPAN: u64 = 36500 * 86400
+
+pub fn parse_span(text: str) -> Option<Span> {
+    if text.len() < 2 || text.len() > 12 { return .None }
+    let last = text.len() - 1
+    let unit: u64 = match text.byte(last) { 's' => 1, 'm' => 60, 'h' => 3600, 'd' => 86400, _ => 0 }
+    for i in 0..last { if !std.text.is_ascii_digit(text.byte(i)) { return .None } }
+    if unit == 0 { return .None }
+    let n = std.num.parse_u64(text[0..last]) ?? 0
+    if n > LONGEST_SPAN / unit { .None } else { .Some(Span { seconds: (n * unit).to_i64() }) }
+}
+
+impl tool.Value for Span {
+    fn shape() -> tool.Shape { .One }
+    fn metavar() -> str { "TIME" }
+    fn choices() -> Vec<str> { [] }
+    fn from_texts(texts: Vec<str>) -> Span fails { tool.Unread } {
+        if parse_span(texts[0]) is .Some(s) { s } else { fail tool.Unread { expected: "expected a duration such as 90s, 30m, 2h or 1d" } }
+    }
+}
+
+@derive(Copy)
+pub struct Until { end: End }
+
+/// `text` as numbers of up to `widths` digits with `seps` between them.
+priv fn numbers(text: str, widths: [u64], seps: [u8]) -> Option<Vec<i64>> {
+    let out: Vec<i64> = []
+    let at: u64 = 0
+    for i in 0..widths.len() {
+        let from = at
+        while at < text.len() && at - from < widths[i] && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
+        if at == from { return .None }
+        out.push(std.num.parse_i64(text[from..at]) ?? 0)
+        if i == seps.len() { break }
+        if at == text.len() || text.byte(at) != seps[i] { return .None }
+        at += 1
+    }
+    if at == text.len() { .Some(out) } else { .None }
+}
+
+pub fn parse_until(text: str) -> Option<End> {
+    if text.is_empty() { return .Some(.Now) }
+    if numbers(text, [2, 2], [':']) is .Some(n) {
+        return if n[0] < 24 && n[1] < 60 { .Some(.Clock(n[0] * 3600 + n[1] * 60)) } else { .None }
+    }
+    let .Some(n) = numbers(text, [4, 2, 2, 2, 2], ['-', '-', ' ', ':']) else { return .None }
+    if text.byte(4) != '-' || n[3] >= 24 || n[4] >= 60 { return .None }
+    let date = "${text[0..4]}-${two(n[1])}-${two(n[2])}"
+    let day: Option<std.time.Date> = (try std.time.parse_date(date)).ok()
+    // The years nanoseconds since 1970 reach, with room for the longest span.
+    if day is .Some(d) && n[0] >= 1970 && n[0] < 2200 { .Some(.At(std.time.days_from_civil(d) * 86400 + n[3] * 3600 + n[4] * 60)) } else { .None }
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+impl tool.Value for Until {
+    fn shape() -> tool.Shape { .One }
+    fn metavar() -> str { "WHEN" }
+    fn choices() -> Vec<str> { [] }
+    fn from_texts(texts: Vec<str>) -> Until fails { tool.Unread } {
+        if parse_until(texts[0]) is .Some(end) { Until { end } }
+        else { fail tool.Unread { expected: "expected a time such as 10:45 or '2026-11-02 10:45'" } }
+    }
+}
+
+priv fn dir_or_default(dir: Option<str>) -> str needs { std.sys.Env } {
+    if dir is .Some(d) { return d.clone() }
+    let state = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if state.is_empty() { "${std.sys.Env.var("HOME") ?? ""}/.local/state/proc-load" } else { "$state/proc-load" }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Clock } {
+    try {
+        tool.main<ProcLoad>("proc-load") { args, _ =>
+            match args {
+                .Top(a) => {
+                    let text = top(dir_or_default(a.dir), std.sys.Clock.wall().ns, a.since.seconds, a.until.end, a.limit, a.by)?
+                    std.sys.Stdio.write_out(text)?
+                }
+                .Record(a) => record(dir_or_default(a.dir), a.interval.n, a.keep_days)?,
+            }
+            0
+        }?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("proc-load: $path: ${why(kind)}. Check that it exists, that you may use it and that its disk has room; --dir names another place for the files.")
+            1
+        }
+        std.json.Bad { at, expected, .. } => {
+            std.sys.Stdio.eprintln("proc-load: a recorded line has $expected missing at byte $at. Look at the days under --dir: `record` and Firefox's tab map write no such line.")
+            1
+        }
+        Unreadable { path } => {
+            std.sys.Stdio.eprintln("proc-load: $path does not read as proc(5) has it. Look at it: a new kernel may have changed it.")
+            1
+        }
+    }
+}
+
+priv fn why(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found",
+        .Denied | .NotPermitted => "not permitted",
+        .NotDir => "not a directory",
+        .IsDir => "a directory",
+        .Other { code } => "error $code (`errno $code` names it)",
+        _ => "could not be read or written",
+    }
+}
