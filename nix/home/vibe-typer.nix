@@ -81,6 +81,12 @@ let
       ${pkgs.jq}/bin/jq -sc '.[0] + .[1:] | unique_by(.ts)[]' \
         "$1/history.json" "$2/history.jsonl" >"$2/.history.part"
       ${pkgs.coreutils}/bin/mv "$2/.history.part" "$2/history.jsonl"
+      # Last, so that a run it fails has kept everything there was.
+      newest=$(${pkgs.jq}/bin/jq -r 'map(select(.audioFile)) | max_by(.ts).audioFile // empty' "$1/history.json")
+      if [ -n "$newest" ] && [ ! -e "$2/recordings/$newest.wav" ]; then
+        echo "$newest, the newest recording in $1/history.json, is not in $2/recordings: does the app store its recordings elsewhere than $1/recordings?"
+        exit 1
+      fi
     )
     status=$?
     log() { ${config.home.homeDirectory}/.dotfiles/bin/run-log vibe-typer-keep "$@"; }
