@@ -154,7 +154,7 @@ def kept(audio: list[Audio], a: float, b: float, by: str, any_service: bool) -> 
             for q in done:
                 free = [(lo, hi) for f0, f1 in free for lo, hi in ((f0, min(f1, q["s"])), (max(f0, q["e"]), f1)) if lo < hi]
             done += [{**p, "s": lo, "e": hi} for lo, hi in free
-                     if name == by or hi - lo >= SHORTEST]  # a piece can state less audio than it heard: no other service has a say in that rest
+                     if name == by or hi - lo >= SHORTEST]  # a kept piece can state slightly less audio than was sent, and its words cover that rest
     return done
 
 

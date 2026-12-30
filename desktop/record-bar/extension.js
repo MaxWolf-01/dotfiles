@@ -383,25 +383,29 @@ class RecordBar extends PanelMenu.Button {
     }
 
     _drawJoin(rows) {
-        const again = this._paidAgain(rows.filter(({project}) => project?.report).flatMap(({lines}) => lines));
+        const lines = rows.flatMap(row => row.lines);
+        const quiet = text => new St.Label({text, style_class: 'record-bar-quiet record-bar-join'});
+        if (rows.some(row => lines.every(line => row.lines.includes(line))))
+            return quiet('One of these holds all of them already');
+        const again = this._paidAgain(rows.filter(({project}) => project).map(({key}) => key));
         if (again === null)
-            return new St.Label({text: 'Looking for what was transcribed before…', style_class: 'record-bar-quiet record-bar-join'});
+            return quiet('Looking for what was transcribed before…');
         const text = again ? `, ${length(Math.max(again, 60))} paid again` : '';
         const join = this._wordButton('document-edit-symbolic', `Transcribe ${rows.length} as one${text}`,
-            `One transcript of all, in the order they were made. Those there are stay as they are.\n${
+            `One transcript of all, in the order they were made. Earlier transcripts stay as they are.\n${
                 again ? 'What was heard before is not kept, so it is paid for a second time.' : COSTS}`,
-            () => this._transcribe(rows.map(({key}) => key), rows.flatMap(({lines}) => lines)));
+            () => this._transcribe(rows.map(({key}) => key), lines));
         join.add_style_class_name('record-bar-join');
         return join;
     }
 
-    _paidAgain(lines) {
-        const of = lines.join(' ');
+    _paidAgain(folders) {
+        const of = folders.join(' ');
         if (this._again.of === of)
             return this._again.seconds;
-        this._again = {of, seconds: lines.length ? null : 0};
-        if (lines.length) {
-            run(['scribe', 'unpaid', ...lines], this._cancellable, (ok, output, errors) => {
+        this._again = {of, seconds: folders.length ? null : 0};
+        if (folders.length) {
+            run(['scribe', 'paid-again', ...folders], this._cancellable, (ok, output, errors) => {
                 if (this._again.of !== of)
                     return;
                 this._again = ok ? {of, seconds: Number(output)} : {of: '', seconds: 0};
@@ -499,7 +503,7 @@ class RecordBar extends PanelMenu.Button {
             // A picked row goes with the others, through the button below them.
             if (this._picked.size > 1 && this._picked.has(key))
                 return [];
-            return [this._wordButton('document-edit-symbolic', 'Transcribe', COSTS, () => this._transcribe(project ? [key] : ids, ids, project))];
+            return [this._wordButton('document-edit-symbolic', 'Transcribe', COSTS, () => this._transcribe([key], ids, project))];
         }
         if (this._asking === key) {
             // Cancel stands where Share stood, so a double click puts nothing online.

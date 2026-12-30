@@ -1,5 +1,5 @@
 """What became of each recording: `scribe recordings`, which lists the latest, `scribe new`, which makes a project of some,
-and `scribe unpaid`, which says what that would cost."""
+and `scribe paid-again`, which says what that would pay for a second time."""
 
 import datetime as dt
 import json
@@ -8,7 +8,7 @@ from itertools import count
 from pathlib import Path
 
 from scribe.common import LOG, Failed, read_json, run_cmd
-from scribe.project import STRETCH, clock_of, entry, is_making, read_project, sides_of, title_of
+from scribe.project import STRETCH, clock_of, entry, is_making, read_project, sides_of, title_of, words_file
 from scribe.services import DEFAULT
 from scribe.share import run_share
 from scribe.words import kept, unheard
@@ -16,13 +16,16 @@ from scribe.words import kept, unheard
 
 def new(lines: list[str], place: Path, me: str) -> Path:
     """The project of these recordings, or stretches of them, below place, made unless it is there already."""
-    lines = together(lines, starts())
+    start = {r["id"]: dt.datetime.fromisoformat(r["start"]) for r in every()}
+    lines = together(lines, start)
     first = STRETCH.match(lines[0])["id"]
-    folder = next(f for f in (place.expanduser().resolve() / (first if n == 1 else f"{first}-{n}") for n in count(1))
-                  if not (f / "project.toml").exists() or read_project(f).get("recordings") == lines)
-    toml = folder / "project.toml"
-    if toml.exists():
-        return folder
+    for n in count(1):
+        folder = place.expanduser().resolve() / (first if n == 1 else f"{first}-{n}")
+        toml = folder / "project.toml"
+        if not toml.exists():
+            break
+        if read_project(folder).get("recordings") == lines:
+            return folder
     folder.mkdir(parents=True, exist_ok=True)
     LOG.move(folder)
     says = {"recordings": lines, **({"me": me} if me else {}), "any_service": True}
@@ -32,13 +35,19 @@ def new(lines: list[str], place: Path, me: str) -> Path:
     return folder
 
 
-def unpaid(lines: list[str]) -> float:
-    """Seconds of these recordings no service transcribed yet, each side of a call counted: what a project `new` makes of them pays for."""
-    seconds = 0.0
-    for e in (side for line in together(lines, starts()) for side in sides_of(entry(line))):
-        a, b = e.span or (0.0, sum(x.seconds for x in e.audio))
-        seconds += sum(hi - lo for lo, hi in unheard(kept(e.audio, a, b, DEFAULT, True), a, b))
-    return seconds
+def paid_again(folders: list[Path]) -> float:
+    """Seconds these projects had transcribed that a project `new` makes of their recordings would pay for a second time,
+    since no transcription of them is kept; each side of a call counted, and what two projects share once."""
+    gaps: dict[tuple, list[dict]] = {}
+    for folder in (f.expanduser().resolve() for f in folders):
+        for e in (side for line in read_project(folder).get("recordings", []) for side in sides_of(entry(line))):
+            words = words_file(folder, e.name)
+            if not words.exists():
+                continue
+            a, b = (read_json(words)[k] for k in ("from", "to"))
+            known = gaps.setdefault((e.id, e.side), [])
+            known += [{"s": lo, "e": hi} for lo, hi in unheard([*kept(e.audio, a, b, DEFAULT, True), *known], a, b)]
+    return sum(g["e"] - g["s"] for of in gaps.values() for g in of)
 
 
 def together(lines: list[str], start: dict[str, dt.datetime]) -> list[str]:
@@ -102,10 +111,6 @@ def online(folders: set[Path]) -> dict[Path, str]:
     now = dt.datetime.now(dt.UTC)
     live = {s["id"] for s in shares if not s.get("expires") or dt.datetime.fromisoformat(s["expires"]) > now}
     return {f: s["url"] for f, s in shared.items() if s.get("id") in live}
-
-
-def starts() -> dict[str, dt.datetime]:
-    return {r["id"]: dt.datetime.fromisoformat(r["start"]) for r in every()}
 
 
 def every() -> list[dict]:
