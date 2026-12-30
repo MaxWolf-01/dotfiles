@@ -250,7 +250,7 @@ class Make:
         v, words = read_verdicts(self.folder), read_json(self.folder / "cache" / "words.json")
         two_sided = any(w.get("speaker_id") == MICROPHONE for w in words["words"])
         return digest(words, self.p.get("people", []), self.p.get("context", ""),
-                      *([v] if v else []), *([self.p.get("me", "")] if two_sided else []))  # a project with none keeps the key it had before verdicts
+                      *([v] if v else []), *([self.p.get("me", "")] if two_sided else []))  # what is absent leaves the key as it was before there was such a thing
 
     def reckon(self) -> None:
         """After a rename: the conversation as it is now is what the notes and the clean-up are made from."""
@@ -393,12 +393,14 @@ class Make:
             raise Failed("this step has to hear the talk, whose audio is gone: give it again with --audio FILE")
         return audio
 
-    def cut(self, a: float, b: float, to: Path) -> None:
-        """Seconds a to b of the audio the conversation's times refer to, as 16 kHz mono WAV at `to`."""
+    def cut(self, a: float, b: float, to: Path, microphone: bool) -> None:
+        """Seconds a to b of the audio the conversation's times refer to, as 16 kHz mono WAV at `to`: of the
+        microphone's side of calls, or of everything else."""
         if self.p.get("url"):
             words_step.pcm(self.talk_file(), a, b, to, fmt="wav")
         else:
-            build_audio(self.entries(), read_json(self.folder / "cache" / "words.json")["stretches"], to, a, b)
+            build_audio([e for e in self.entries() if (e.side == MICROPHONE) == microphone],
+                        read_json(self.folder / "cache" / "words.json")["stretches"], to, a, b)
 
     def opus(self) -> None:
         """audio.opus, the audio the page plays, made once from the project's audio."""

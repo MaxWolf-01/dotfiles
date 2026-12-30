@@ -10,20 +10,22 @@ SAMPLE = 2
 
 
 class Weave:
-    """Two streams of 16-bit mono samples made into one of stereo, by when each arrived: where one side sends nothing for
-    longer than `apart` bytes of the other's, it is silent there, and what it sends next lies where the other then is."""
+    """Two streams of 16-bit mono samples made into one of stereo, by when each arrived. A side that comes back more than
+    `late` bytes behind the other sent nothing meanwhile: it is silent there, and what it sends lies where the other then
+    is. The other waits for it no longer than `apart` bytes."""
 
-    def __init__(self, apart: int):
-        self.apart = apart
+    def __init__(self, apart: int, late: int):
+        self.apart, self.late = apart, late
         self.waiting = [bytearray(), bytearray()]
         self.away = [True, True]
 
     def add(self, side: int, chunk: bytes) -> bytes:
         """The stereo sound that is complete now that chunk arrived."""
         mine, other = self.waiting[side], self.waiting[1 - side]
-        if self.away[side]:
-            mine += bytes(max(len(other) - len(mine) - len(chunk), 0))
-            self.away[side] = False
+        behind = len(other) - len(mine) - len(chunk)
+        if behind > (0 if self.away[side] else self.late):
+            mine += bytes(behind)
+        self.away[side] = False
         mine += chunk
         if len(mine) - len(other) > self.apart:
             other += bytes(len(mine) - len(other))

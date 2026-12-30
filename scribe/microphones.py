@@ -1,5 +1,5 @@
 """The microphones PipeWire has: which is best, whether it is muted, and its sound; and the sound the computer plays.
-`rec` and `dictate` record with it."""
+`rec` records both, `dictate` the microphone."""
 
 import ctypes
 import json

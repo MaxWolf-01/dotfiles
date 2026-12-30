@@ -68,11 +68,11 @@ moments, each matching the group's average at SAMPLE_ALIKE or better, which drop
 SAMPLES_MOST = 12
 
 
-def hear(words_out: dict, cut: Callable[[float, float, Path], None], people: list[dict], names: list[str] = (), context: str = "",
+def hear(words_out: dict, cut: Callable[[float, float, Path, bool], None], people: list[dict], names: list[str] = (), context: str = "",
          me: str = "", model: str = "opus", progress: Progress | None = None, before: dict | None = None,
          heard: dict | None = None, verdicts: dict | None = None) -> dict:
     """conversation.json from the words step's output, and cut, which writes seconds a to b of the
-    audio the words' times refer to as a 16 kHz mono WAV.
+    audio the words' times refer to as a 16 kHz mono WAV, of the microphone's side alone or of all else.
 
     people are everyone known by voice: {"id", "name", "fingerprint"}. names are the people expected, for Claude.
     before is the conversation as heard before: a voice keeps its name, and Claude hears only of new ones.
@@ -91,7 +91,7 @@ def hear(words_out: dict, cut: Callable[[float, float, Path], None], people: lis
     said = {i: verdicts[k] for i, k in enumerate(piece_key(p, words) for p in pieces) if k in verdicts}
     pinned = {i: v["person"] for i, v in said.items() if v["confirmed"] and v["person"] in everyone}
     rejected = set(said)  # a confirmed stretch counts only in its person's own fingerprint, which `scribe verdicts` keeps
-    mine = [i for i, p in enumerate(pieces) if p["voice"] == MICROPHONE]
+    microphones = [i for i, p in enumerate(pieces) if p["voice"] == MICROPHONE]
     told_apart = [None if p["voice"] == MICROPHONE else v for p, v in zip(pieces, vectors)]
     speakers = []
     for g in group(pieces, told_apart):
@@ -112,12 +112,12 @@ def hear(words_out: dict, cut: Callable[[float, float, Path], None], people: lis
     if unheard:
         speakers = [sp for k, sp in enumerate(speakers) if k not in unheard]
         owner, clear = assign(pieces, told_apart, speakers)
-    if mine:
-        recorder = whose(me, mine, pieces, vectors, rejected, everyone, known)
+    if microphones:
+        recorder = whose(me, microphones, pieces, vectors, rejected, everyone, known)
         k = next((k for k, sp in enumerate(speakers) if recorder["person"] and sp["person"] == recorder["person"]), len(speakers))
         if k == len(speakers):
             speakers.append(recorder)
-        for i in mine:
+        for i in microphones:
             owner[i] = k
     for i, pid in pinned.items():
         k = next((k for k, sp in enumerate(speakers) if sp["person"] == pid), None)
@@ -158,8 +158,9 @@ def hear(words_out: dict, cut: Callable[[float, float, Path], None], people: lis
     LOG.write(f"{moved} words moved off a speaker silent for 90 s either side")
     spoke = {w["spk"] for w in words}
     out = [sp for sp in speakers if sp["id"] in spoke]
+    me_name = next((p["name"] for p in people if p["id"] == me), me)
     if before:
-        carry_names(out, words, before)
+        carry_names(out, words, before, me_name)
     unknown = [sp for sp in out if not sp["name"]]
     if unknown:
         name_unknown(unknown, out, words, names, context, model, progress)
@@ -168,7 +169,6 @@ def hear(words_out: dict, cut: Callable[[float, float, Path], None], people: lis
     air = talking_time(stretches(words))
     out.sort(key=lambda sp: (sp["kind"] != "person", -air.get(sp["id"], 0.0)))
     out = merge_same_names(out, words, known)
-    me_name = next((p["name"] for p in people if p["id"] == me), me)
     return {
         "meta": {"source": Path(words_out["audio"][0]["file"] or "").name if words_out.get("audio") else "",
                  "sha256": words_out["audio"][0]["sha256"] if words_out.get("audio") else "",
@@ -210,9 +210,9 @@ def recognise(fp, centre, known: dict) -> dict | None:
     return person if sim >= bar else None
 
 
-def carry_names(speakers: list[dict], words: list[dict], before: dict) -> None:
+def carry_names(speakers: list[dict], words: list[dict], before: dict, me: str) -> None:
     """A voice most of whose words were heard before, most of them as one speaker, keeps that speaker's
-    name, unless another voice holds more of that speaker's words: then it is a voice split off, and new."""
+    name, unless another voice holds more of that speaker's words: then it is a voice split off, and new. The microphone's side keeps it only while `me` is who it was."""
     was = {(round(w["s"], 2), w["w"]): w["spk"] for w in before["words"]}
     old = {sp["id"]: sp for sp in before["speakers"]}
     mine = {sp["id"]: [was.get((round(w["s"], 2), w["w"])) for w in words if w["spk"] == sp["id"]] for sp in speakers}
@@ -227,7 +227,7 @@ def carry_names(speakers: list[dict], words: list[dict], before: dict) -> None:
         if sp["person"] or not c or c.total() * 2 < len(mine[sp["id"]]) or heir[c.most_common(1)[0][0]] != sp["id"]:
             continue
         o = old[c.most_common(1)[0][0]]
-        if sp["name"] and not o.get("person"):  # the microphone's side, which project.toml names
+        if MICROPHONE in sp["voices"] and me != before["meta"].get("me", ""):
             continue
         sp.update(name=o["name"], kind=o["kind"], role=o.get("role"), person=o.get("person"), carried=True)
         if o["kind"] != "person":
@@ -304,9 +304,11 @@ def fingerprints(pieces: list[dict], words: list[dict], cut, heard: dict, progre
 
     keys = [piece_key(p, words) for p in pieces]
     new = [i for i, k in enumerate(keys) if k not in heard]
-    if new:
-        for i, v in zip(new, embed(cut, [pieces[i] for i in new], progress)):
-            heard[keys[i]] = v
+    for microphone in (True, False):  # each side from its own sound, where nobody of the other is heard
+        side = [i for i in new if (pieces[i]["voice"] == MICROPHONE) == microphone]
+        if side:
+            for i, v in zip(side, embed(lambda a, b, to: cut(a, b, to, microphone), [pieces[i] for i in side], progress)):
+                heard[keys[i]] = v
     LOG.write(f"{len(new)} of {len(pieces)} pieces fingerprinted, the rest heard before")
     for k in set(heard) - set(keys):
         del heard[k]
