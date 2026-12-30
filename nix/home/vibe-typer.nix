@@ -39,7 +39,8 @@
 # one. The vibe-typer-keep path unit runs at each change of the app's list and
 # keeps every recording and transcript in ~/Documents/dictation/vibe-typer. A
 # kept recording is a hard link, so it takes no space of its own while the app
-# still has it.
+# still has it. Each run writes its job run log line, which the overdue watchdog
+# reads (docs/monitoring.md).
 #
 # X-SwitchMethod: a switch leaves the running app alone rather than restart it
 # mid-dictation. A changed unit applies at the next start.
@@ -64,19 +65,37 @@ let
   # $1 the app's directory, $2 the archive.
   # What the archive has is skipped without a look at the app's copy, which the app may be deleting right then.
   keep = pkgs.writeShellScript "vibe-typer-keep" ''
-    set -euo pipefail
-    shopt -s nullglob
-    ${pkgs.coreutils}/bin/mkdir -p "$2/recordings"
-    ${pkgs.coreutils}/bin/touch "$2/history.jsonl"
-    for wav in "$1"/recordings/*.wav; do
-      [ -e "$2/recordings/''${wav##*/}" ] ||
-        ${pkgs.coreutils}/bin/ln "$wav" "$2/recordings/" 2>/dev/null ||
-        ${pkgs.coreutils}/bin/cp "$wav" "$2/recordings/"
-    done
-    # Of two entries with one ts, unique_by keeps the first it read: the app's.
-    ${pkgs.jq}/bin/jq -sc '.[0] + .[1:] | unique_by(.ts)[]' \
-      "$1/history.json" "$2/history.jsonl" >"$2/.history.part"
-    ${pkgs.coreutils}/bin/mv "$2/.history.part" "$2/history.jsonl"
+    set -uo pipefail
+    said=$(
+      set -e
+      exec 2>&1
+      shopt -s nullglob
+      ${pkgs.coreutils}/bin/mkdir -p "$2/recordings"
+      ${pkgs.coreutils}/bin/touch "$2/history.jsonl"
+      for wav in "$1"/recordings/*.wav; do
+        [ -e "$2/recordings/''${wav##*/}" ] ||
+          ${pkgs.coreutils}/bin/ln "$wav" "$2/recordings/" 2>/dev/null ||
+          ${pkgs.coreutils}/bin/cp "$wav" "$2/recordings/"
+      done
+      # Of two entries with one ts, unique_by keeps the first it read: the app's.
+      ${pkgs.jq}/bin/jq -sc '.[0] + .[1:] | unique_by(.ts)[]' \
+        "$1/history.json" "$2/history.jsonl" >"$2/.history.part"
+      ${pkgs.coreutils}/bin/mv "$2/.history.part" "$2/history.jsonl"
+      # Last, so that a run it fails has kept everything there was.
+      newest=$(${pkgs.jq}/bin/jq -r 'map(select(.audioFile)) | max_by(.ts).audioFile // empty' "$1/history.json")
+      if [ -n "$newest" ] && [ ! -e "$2/recordings/$newest.wav" ]; then
+        echo "$newest, the newest recording in $1/history.json, is not in $2/recordings: does the app store its recordings elsewhere than $1/recordings?"
+        exit 1
+      fi
+    )
+    status=$?
+    log() { ${config.home.homeDirectory}/.dotfiles/bin/run-log vibe-typer-keep "$@"; }
+    if [ "$status" -ne 0 ]; then
+      echo "$said" >&2
+      log fail --reason "''${said:-it ended with status $status and said nothing}"
+      exit "$status"
+    fi
+    log ok
   '';
   entry = "${config.home.homeDirectory}/.local/share/applications/com.vibetyper.app.desktop";
   exec = "Exec=env ${lib.concatStringsSep " " environment} ${appImage}";
@@ -134,6 +153,8 @@ in
     };
     Service = {
       Type = "oneshot";
+      # For bin/run-log: the script names its own tools by store path.
+      Environment = [ "PATH=${lib.makeBinPath (with pkgs; [ bash coreutils jq ])}" ];
       ExecStart = "${keep} ${appData} ${config.home.homeDirectory}/Documents/dictation/vibe-typer";
     };
   };
