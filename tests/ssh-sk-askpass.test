@@ -3,7 +3,8 @@
 # Run nix/home/ssh-sk-askpass.sh the way ssh-agent does, against a stand-in for the YubiKey agent's socket and for
 # the ssh client forwarding it, all in a scratch directory and on loopback. Run it directly; no framework.
 #
-# What max relies on: while a key waits for a touch a notification is up, naming the host whose session asked; the
+# What max relies on: while a key waits for a touch a notification is up, naming the host whose session asked, or, where
+# a job started that session, the job waits on him and has the notification; the
 # asks of one sudo, which follow each other within moments, show it once; it goes shortly after the last of them ends,
 # whether ssh-agent ends it or dies; a PIN prompt is declined at once; and with no YubiKey plugged in nothing shows.
 # The notification service is a stand-in on a private session bus (fake-notifications.sh).
@@ -32,9 +33,19 @@ ln -s "$agents/mx/bin/notify" "$scratch/bin/notify"
 # A tmux whose one pane runs this test's shell, so the stand-in ssh client below, a child of it, runs in that pane.
 cat >"$scratch/bin/tmux" <<TMUX
 #!/usr/bin/env bash
-[ "\$1" = list-panes ] && echo "$$ %42"
+case \$1 in
+    list-panes) echo "$$ %42" ;;
+    display-message) echo "main:2.1" ;;
+esac
 TMUX
-chmod +x "$scratch/bin/tmux"
+# mx's job, whose side of \`job touch\` its own tests hold: it started the stand-in ssh client once $scratch/in-job is there.
+cat >"$scratch/bin/job" <<JOB
+#!/usr/bin/env bash
+echo "\$*" >>"$scratch/job-told"
+[ "\$2" != waits ] || [ ! -e "$scratch/term-in-job" ] || kill -TERM "\$(cat "$scratch/term-in-job")"
+[[ "\$2" != @(waits|absent) ]] || { [ -e "$scratch/in-job" ] && echo deploy-pc; }
+JOB
+chmod +x "$scratch/bin/tmux" "$scratch/bin/job"
 export PATH="$scratch/bin:$PATH"
 fake_notifications_start "$scratch"
 # Wait until the askpass waits for <pid> to exit, which it does with waitpid; the deadline is the backstop for an
@@ -71,9 +82,10 @@ SSH_ASKPASS_PROMPT=none bash "$askpass" "$message" &
 asking=$!
 pids+=($asking)
 if await_shown 1 5; then
-    check "the notification names the host whose session asked" "Touch a YubiKey for pc" "$(shown | jq -r .summary)"
-    check "and carries ssh-agent's message" "$message" "$(shown | jq -r .body)"
-    check "with a button to the tmux pane the asking ssh runs in" '{"go":"Go to the pane"}' "$(shown | jq -c .actions)"
+    check "the notification names the tmux session the asking ssh runs in" "main waits for you" "$(shown | jq -r .summary)"
+    check "and the host whose session asked, and the ssh's command" "pc: python3 -c … $port" "$(shown | jq -r .body | sed -z 's/ -c .* / -c … /; s/\n$//')"
+    check "and not the key's fingerprint" no "$(shown | grep -q SHA256 && echo yes || echo no)"
+    check "with a button to its pane" '{"go":"Go to main:2.1"}' "$(shown | jq -c .actions)"
 else
     fail "a notification is up while the key waits for a touch"
 fi
@@ -130,6 +142,78 @@ check "the last ask's notification stays up through the key's second wait" 1 "$(
 kill "$helper"
 await_shown 0 5 && passed "and goes when that wait ends" || fail "and goes when that wait ends"
 
+# An ssh a job started: the job waits, and has the notification.
+# told_by <secs>: how the touch ended, as the job is told within that time.
+told_by() {
+    timeout "$1" bash -c "until [ \$(wc -l <'$scratch/job-told') -gt 1 ]; do sleep 0.05; done"
+    sed 1d "$scratch/job-told"
+}
+touch "$scratch/in-job"
+client=${pids[1]}
+asks_in_job() { # <seconds the key waits>
+    SSH_ASKPASS_PROMPT=none bash "$askpass" "$message" &
+    asking=$!
+    pids+=($asking)
+    sleep "$1"
+    kill -TERM "$asking"
+    wait "$asking"
+}
+: >"$scratch/job-told"
+asks_in_job 1
+check "a touch for an ssh that a job started is the job's to show" "touch waits $client pc|" "$(head -1 "$scratch/job-told")|$(shown)"
+check "and the touch is told to the job" "touch made deploy-pc" "$(told_by 5)"
+
+# misses <seconds the second wait lasts>: the key waits 3 s in vain, and once more in a new helper.
+misses() {
+    asks_in_job 3
+    bash "$askpass" "Enter PIN and confirm user presence for ED25519-SK key SHA256:4bQb:"
+    ssh-sk-helper &
+    helper=$!
+    pids+=($helper)
+    awaited "$helper" || fail "the askpass waits for the key's second wait to end"
+    sleep "$1"
+    kill "$helper"
+    wait "$helper" 2>/dev/null
+}
+: >"$scratch/job-told"
+misses 3
+# The key that is not plugged in is asked next, and fails at once.
+asks_in_job 0.3
+check "a touch given up is told to the job as missed" "touch missed deploy-pc" "$(told_by 5)"
+: >"$scratch/job-told"
+misses 0.5
+check "one made in the key's second wait is told as made" "touch made deploy-pc" "$(told_by 5)"
+# An ask that ends while the job is being told, as one for the key that is not plugged in can, still has a job to take
+# the mark off.
+: >"$scratch/job-told"
+SSH_ASKPASS_PROMPT=none bash -c 'echo $$ >"$1"; exec bash "${@:2}"' _ "$scratch/term-in-job" "$askpass" "$message"
+check "a touch that ends while the job is being told is told as made" "touch made deploy-pc" "$(told_by 5)"
+rm "$scratch/term-in-job"
+
+# No YubiKey plugged in: every ask fails at once and shows nothing, and sudo asks for the password next, which the job
+# whose ssh asks is told before the askpass exits. ssh-agent sends its SIGTERM at once.
+mv "$SSH_SK_HIDRAW/hidraw6" "$scratch/unplugged"
+before=$(grep -c '"notify"' "$fake_notifications_log")
+sudo_asks() { # as many asks as pc's sudo makes, one for each key each time
+    for _ in $(seq 10); do
+        SSH_ASKPASS_PROMPT=none bash "$askpass" "$message" &
+        sleep 0.02  # what the key's helper takes to find none
+        kill -TERM "$!" 2>/dev/null
+        wait "$!"
+    done
+}
+: >"$scratch/job-told"
+sudo_asks
+check "of ten asks with no YubiKey plugged in, the job is told once that the password comes next" "touch absent $client pc" "$(cat "$scratch/job-told")"
+sleep 1.1  # what PAM makes of a wrong password takes longer
+sudo_asks
+check "and again after a wrong password" 2 "$(wc -l <"$scratch/job-told")"
+rm "$scratch/in-job"
+sleep 1.1
+sudo_asks
+check "and nothing shows of it, nor for an ssh no job started" "$before" "$(grep -c '"notify"' "$fake_notifications_log")"
+mv "$scratch/unplugged" "$SSH_SK_HIDRAW/hidraw6"
+
 # No ssh client on the socket: the host is not known, and the notification still shows.
 kill "${pids[1]}"
 wait "${pids[1]}" 2>/dev/null
@@ -137,7 +221,7 @@ SSH_ASKPASS_PROMPT=none bash "$askpass" "$message" &
 asking=$!
 pids+=($asking)
 if await_shown 1 5; then
-    check "with no ssh client connected the host is unknown" "Touch a YubiKey for an unknown host" \
+    check "with no ssh client connected the host is unknown" "an unknown host waits for you" \
         "$(shown | jq -r .summary)"
 else
     fail "a notification is up with no ssh client connected"
@@ -173,13 +257,5 @@ if await_shown 1 5; then
 else
     fail "a notification is up under a parent that dies"
 fi
-
-# No YubiKey plugged in: every ask fails at once, and none shows.
-rm -r "$SSH_SK_HIDRAW/hidraw6"
-before=$(grep -c '"notify"' "$fake_notifications_log")
-start=$SECONDS
-SSH_ASKPASS_PROMPT=none bash "$askpass" "$message"
-check "with no YubiKey plugged in the askpass exits at once" yes "$( [ $((SECONDS - start)) -le 1 ] && echo yes)"
-check "and shows nothing" "$before" "$(grep -c '"notify"' "$fake_notifications_log")"
 
 finish
