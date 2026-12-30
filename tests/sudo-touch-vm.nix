@@ -38,6 +38,8 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "sudo-touch";
+  # Documentation is no part of what runs here, and Python's fails to build in nixpkgs of 2026-12-26.
+  defaults.documentation.enable = false;
 
   nodes.pc = {
     imports = [ ../nix/nixos/sudo-touch.nix ];
