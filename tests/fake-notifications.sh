@@ -34,7 +34,7 @@ CONF
 fake_notifications_stop() {
     local held
     for held in "${XDG_RUNTIME_DIR:-/nonexistent}"/notify/*; do
-        [ -f "$held" ] && kill "$(cut -d' ' -f1 "$held")" 2>/dev/null
+        [ -f "$held" ] && kill "$(tr '\0' '\n' <"$held" | sed -n 's/^holder=//p')" 2>/dev/null
     done
     [ ${#fake_notifications_pids[@]} -eq 0 ] || kill "${fake_notifications_pids[@]}" 2>/dev/null
 }
