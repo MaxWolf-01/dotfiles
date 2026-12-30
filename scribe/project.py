@@ -94,9 +94,47 @@ def make(folder: Path, again: list[str] = (), audio: Path | None = None, video: 
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise Failed(f"another scribe make is working on {folder}; this one would only repeat it")
+    if "NOTIFY_SOCKET" in os.environ:  # in_background's systemd-run waits for this
+        subprocess.run(["systemd-notify", "--ready"])
+        del os.environ["NOTIFY_SOCKET"]
     m = Make(folder, read_project(folder), again, audio, video, model, progress or Progress())
     m.run()
     return folder
+
+
+def title_of(folder: Path) -> str | None:
+    """The title the notes give, else project.toml's."""
+    notes = folder / "analysis.json"
+    return (read_json(notes).get("title") if notes.exists() else None) or read_project(folder).get("title")
+
+
+def is_making(folder: Path) -> bool:
+    """Whether a make runs on the folder. Read from the kernel's list, since trying the lock would hold it for a
+    moment and turn away a make that starts then. By inode alone: btrfs shows another device there than stat does."""
+    try:
+        inode = str((folder / "cache" / "make.lock").stat().st_ino)
+    except FileNotFoundError:
+        return False
+    locks = (line.split() for line in Path("/proc/locks").read_text().splitlines())
+    return any(f[1] == "FLOCK" and f[5].rsplit(":", 1)[1] == inode for f in locks)
+
+
+def in_background(folder: Path, command: list[str]) -> str:
+    """Starts command, a make of the folder, as a systemd user unit, and returns the unit's name once the make holds its lock."""
+    folder = folder.expanduser().resolve()
+    if not (folder / "project.toml").is_file():
+        raise Failed(f"{folder} has no project.toml. `scribe make --help` says what one holds.")
+    read_project(folder)
+    if is_making(folder):
+        raise Failed(f"another scribe make is working on {folder}")
+    unit = f"scribe-make-{slug(folder.name, 80)}"
+    # The user manager's own environment lacks what the shell adds; what the notes' `claude` logs in with is in nix/home/claude-token.sh.
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "XDG_DATA_HOME", "XDG_STATE_HOME")} | {"CLAUDE_ACCOUNT_SWITCH": "ignore"}
+    run_cmd(["systemd-run", "--user", "--collect", "--quiet", "--same-dir", f"--unit={unit}", f"--description=scribe make {folder.name}",
+             "--service-type=notify", "--property=NotifyAccess=all", "--property=TimeoutStartSec=infinity",
+             *(f"--setenv={k}={v}" for k, v in env.items()), "--", *command],
+            f"starting the make (journalctl --user -u {unit} has its output)")
+    return unit
 
 
 def read_project(folder: Path) -> dict:
@@ -217,8 +255,7 @@ class Make:
                 self.record(name, digest(shape_of(conv), self.p.get("context", ""), *extra))
 
     def title(self) -> str:
-        an = self.folder / "analysis.json"
-        return (read_json(an)["title"] if an.exists() else "") or self.p.get("title") or self.folder.name
+        return title_of(self.folder) or self.folder.name
 
     # ------------------------------------------------------------ words
 
