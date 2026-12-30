@@ -109,6 +109,7 @@ class RecordBar extends PanelMenu.Button {
         // The last state of each dictation that has not ended: one can listen while others wait for their text.
         this._dictating = new Set();
         this._unwritten = null;
+        this._starting = false;
         this._showDictation(null);
         this._monitors = [
             onStart('rec', () => this._follow()),
@@ -168,8 +169,13 @@ class RecordBar extends PanelMenu.Button {
             run(['dictate', 'stop'], this._cancellable, () => {});
             return;
         }
+        // The second click of a double click is still this start's.
+        if (this._starting)
+            return;
+        this._starting = true;
         this._showDictation(null);
         run(['dictate', 'start'], this._cancellable, (ok, _output, errors) => {
+            this._starting = false;
             // Its file has told of a start that failed; a dictate that cannot run at all wrote none.
             if (!ok && !this._unwritten)
                 this._dictationFailed('Failed', reason(errors).replace(/^dictate: /, '') || 'dictate start failed');
