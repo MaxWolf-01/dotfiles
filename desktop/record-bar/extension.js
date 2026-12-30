@@ -1,6 +1,7 @@
-// The record bar: record, pause and stop `rec` from the top bar, and a panel
-// that takes the latest recordings on through `scribe`. What the recorder
-// does is streamed over its socket (`rec --help`).
+// The record bar: dictate through `dictate`, and record, pause and stop `rec`,
+// from the top bar; and a panel with the latest dictations to copy, and the
+// latest recordings to take on through `scribe`. What the two do is streamed
+// over their sockets (`dictate --help`, `rec --help`), whoever started them.
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -17,6 +18,7 @@ const RUNTIME = GLib.get_user_runtime_dir();
 const PROJECTS = `${HOME}/Documents/scribe`;
 const ME = 'Max';
 const LATEST = 8;
+const LATEST_DICTATIONS = 5;
 // The session's PATH has neither ~/bin nor mx's commands. The order is that of
 // zsh/exports: notify-send has to be the profile's (nix/home/desktop.nix), and
 // so has the claude that picks the login (nix/home/claude-token.sh).
@@ -37,7 +39,7 @@ const COSTS = 'Makes the transcript, notes and a report.\nThe transcription is p
 const RecordBar = GObject.registerClass(
 class RecordBar extends PanelMenu.Button {
     _init() {
-        super._init(0.5, 'Recording');
+        super._init(0.5, 'Dictation and recording');
         // The buttons inside answer the pointer; the panel button around them
         // would light up as one piece.
         this.reactive = false;
@@ -46,23 +48,25 @@ class RecordBar extends PanelMenu.Button {
 
         const strip = new St.BoxLayout({style_class: 'record-bar', y_align: Clutter.ActorAlign.CENTER});
         this.add_child(strip);
-        this._record = new St.Button({can_focus: true});
-        this._recordIcon = new St.Icon({style_class: 'record-bar-icon'});
-        this._recordText = new St.Label({y_align: Clutter.ActorAlign.CENTER});
-        const pill = new St.BoxLayout({style_class: 'record-bar-pill'});
-        pill.add_child(this._recordIcon);
-        pill.add_child(this._recordText);
-        this._record.child = pill;
+        // Left of the dictation button, which so keeps its place as this one comes and goes.
+        this._cancel = iconButton('window-close-symbolic');
+        this._cancel.accessible_name = 'Cancel dictation';
+        this._cancel.connect('clicked', () => run(['dictate', 'cancel'], this._cancellable, () => {}));
+        [this._dictate, this._dictateIcon, this._dictateText] = stateButton();
+        this._dictate.connect('clicked', () => this._toggleDictation());
+        [this._record, this._recordIcon, this._recordText] = stateButton();
         this._record.connect('clicked', () => this._rec(this._state ? 'stop' : 'start'));
         this._pause = iconButton('media-playback-pause-symbolic');
         this._pause.connect('clicked', () => this._rec(this._state?.state === 'recording' ? 'pause' : 'resume'));
         this._open = iconButton('view-list-symbolic');
-        this._open.accessible_name = 'Latest recordings';
+        this._open.accessible_name = 'Latest dictations and recordings';
         this._open.connect('clicked', () => this.menu.toggle());
         for (const [button, says] of [
+            [this._cancel, () => 'Cancel\nNothing is sent; the sound is kept.'],
+            [this._dictate, () => this._dictationHint()],
             [this._record, () => this._state ? `Stop\n${describe(this._state)}` : 'Record from the best microphone plugged in'],
             [this._pause, () => this._pause.accessible_name],
-            [this._open, () => 'Latest recordings, to transcribe and share'],
+            [this._open, () => 'Latest dictations, to copy, and recordings, to transcribe and share'],
         ])
             strip.add_child(this._explained(button, says));
         this._label = new St.Label({style_class: 'dash-label record-bar-label'});
@@ -80,9 +84,15 @@ class RecordBar extends PanelMenu.Button {
             this._asking = null;
             this._picked.clear();
             this._fill();
-            if (open)
+            if (open) {
+                // The panel shows the failed one, and why.
+                this._showDictation(null);
+                this._listDictations();
                 this._list();
+            }
         });
+        this._dictations = [];
+        this._dictationsListed = null;
         this._recordings = null;
         // What scribe printed them as.
         this._listed = null;
@@ -96,55 +106,103 @@ class RecordBar extends PanelMenu.Button {
         this._cancellable = new Gio.Cancellable();
         this._running = null;
         this._show(null);
-        this._started = Gio.File.new_for_path(`${RUNTIME}/rec-started`)
-            .monitor_file(Gio.FileMonitorFlags.NONE, null);
-        this._started.connect('changed', (_m, _f, _o, event) => {
-            if (event === Gio.FileMonitorEvent.CHANGES_DONE_HINT)
-                this._follow();
-        });
+        // The last state of each dictation that has not ended: one can listen while others wait for their text.
+        this._dictating = new Set();
+        this._unwritten = null;
+        this._showDictation(null);
+        this._monitors = [
+            onStart('rec', () => this._follow()),
+            onStart('dictate', why => why ? this._dictationFailed('Failed', why) : this._followDictation()),
+        ];
         this._follow();
+        this._followDictation();
     }
 
     // Connects to the recorder there is, in place of the one followed before.
     _follow() {
         this._link?.cancel();
-        const link = this._link = new Gio.Cancellable();
-        const gone = e => {
-            if (!e?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
-                this._show(null);
-        };
-        const address = Gio.UnixSocketAddress.new_with_type(
-            new TextEncoder().encode(`rec:${RUNTIME}`), Gio.UnixSocketAddressType.ABSTRACT);
-        new Gio.SocketClient({enable_proxy: false}).connect_async(address, link, (client, connected) => {
-            let connection;
-            try {
-                connection = client.connect_finish(connected);
-                connection.get_output_stream().write_all(new TextEncoder().encode('watch\n'), link);
-            } catch (e) {
-                gone(e);
+        this._link = new Gio.Cancellable();
+        follow('rec', this._link, state => this._show(state.state === 'stopped' ? null : state), () => this._show(null));
+    }
+
+    _followDictation() {
+        let last = null;
+        const goesOn = () => ['listening', 'waiting'].includes(last?.state);
+        follow('dictate', this._cancellable, state => {
+            this._dictating.delete(last);
+            last = state;
+            if (goesOn())
+                this._dictating.add(last);
+            else
+                this._dictated(last);
+            this._showDictation(last.state === 'listening' ? null : this._unwritten);
+        }, () => {
+            if (!goesOn())
                 return;
-            }
-            const lines = new Gio.DataInputStream({base_stream: connection.get_input_stream()});
-            const next = () => lines.read_line_async(GLib.PRIORITY_DEFAULT, link, (_lines, read) => {
-                let state = null;
-                try {
-                    const [line] = lines.read_line_finish_utf8(read);
-                    state = line === null ? null : JSON.parse(line);
-                } catch (e) {
-                    connection.close(null);
-                    gone(e);
-                    return;
-                }
-                if (state === null || state.state === 'stopped') {
-                    connection.close(null);
-                    gone();
-                    return;
-                }
-                this._show(state);
-                next();
-            });
-            next();
+            this._dictating.delete(last);
+            this._dictationFailed('Failed', 'The dictation was cut off; its sound is kept');
         });
+    }
+
+    _dictated({state, text, why}) {
+        if (text)
+            copy(text);
+        if (state === 'failed')
+            this._dictationFailed('Failed', why);
+        else if (state === 'done' && !text)
+            this._dictationFailed('Nothing heard', why);
+        else if (why)
+            Main.notify('Dictation', why);
+        if (this.menu.isOpen)
+            this._listDictations();
+    }
+
+    _dictationFailed(text, why) {
+        Main.notify('Dictation', why);
+        this._showDictation({text, why});
+    }
+
+    _toggleDictation() {
+        if (this._listening()) {
+            // What comes of it is told over the socket.
+            run(['dictate', 'stop'], this._cancellable, () => {});
+            return;
+        }
+        this._showDictation(null);
+        run(['dictate', 'start'], this._cancellable, (ok, _output, errors) => {
+            // Its file has told of a start that failed; a dictate that cannot run at all wrote none.
+            if (!ok && !this._unwritten)
+                this._dictationFailed('Failed', reason(errors).replace(/^dictate: /, '') || 'dictate start failed');
+        });
+    }
+
+    _listening() {
+        return [...this._dictating].some(({state}) => state === 'listening');
+    }
+
+    // Shows what the dictations do, and where none does anything, the failed one.
+    _showDictation(unwritten) {
+        this._unwritten = unwritten;
+        const listening = this._listening();
+        const look = listening ? 'listening' : this._dictating.size ? 'waiting' : unwritten ? 'unwritten' : 'idle';
+        this._dictate.style_class = `record-bar-button record-bar-${look}`;
+        this._dictate.accessible_name = listening ? 'Stop dictation' : 'Dictate';
+        this._dictateIcon.icon_name = {
+            listening: 'media-playback-stop-symbolic', waiting: 'content-loading-symbolic', unwritten: 'dialog-warning-symbolic',
+        }[look] ?? 'insert-text-symbolic';
+        this._dictateText.text = {listening: 'Listening', waiting: 'Writing', unwritten: unwritten?.text}[look] ?? '';
+        this._dictateText.visible = look !== 'idle';
+        this._cancel.visible = listening;
+        this._showHint();
+    }
+
+    _dictationHint() {
+        if (this._listening())
+            return 'Stop, and have the text in the clipboard';
+        const again = 'Dictate: a click starts it, the next puts the text in the clipboard';
+        if (this._dictating.size)
+            return `The text goes to the clipboard once it is there\n${again}`;
+        return this._unwritten ? `${this._unwritten.why}\n${again}` : again;
     }
 
     _show(state) {
@@ -179,6 +237,29 @@ class RecordBar extends PanelMenu.Button {
         });
     }
 
+    // Where nothing changed, the buttons stay as they are: _list says why.
+    _listDictations(sent = null) {
+        run(['dictate', 'ls', '--last', `${LATEST_DICTATIONS}`, '--json'], this._cancellable, (ok, output, errors) => {
+            if (ok && !sent && output === this._dictationsListed)
+                return;
+            this._busy.delete(sent);
+            this._dictationsListed = ok ? output : null;
+            this._dictations = ok ? JSON.parse(output) : [{id: 'none', state: 'unlisted', why: reason(errors) || 'dictate ls failed'}];
+            this._fill();
+        });
+    }
+
+    _send(id) {
+        this._wait([id], 'Writing…');
+        run(['dictate', 'send', id], this._cancellable, (ok, output, errors) => {
+            if (ok)
+                copy(output.replace(/\n$/, ''));
+            else
+                Main.notify('Dictation', reason(errors));
+            this._listDictations(id);
+        });
+    }
+
     // The rows in keys wait until the list says what came of them.
     _list(keys = []) {
         run(['scribe', 'recordings', '--in', PROJECTS, '--last', `${LATEST}`, '--json'], this._cancellable, (ok, output, errors) => {
@@ -207,6 +288,11 @@ class RecordBar extends PanelMenu.Button {
         const focus = global.stage.key_focus;
         const at = focus && this._panel.contains(focus) ? {name: focus.accessible_name, key: rowKey(focus)} : null;
         this._panel.destroy_all_children();
+        // One that still runs shows in the bar.
+        for (const dictation of this._dictations.filter(({id, state}) => state !== 'running' || this._busy.has(id)))
+            this._panel.add_child(this._drawDictation(dictation));
+        if (this._panel.get_n_children())
+            this._panel.add_child(new St.Widget({style_class: 'record-bar-line', x_expand: true}));
         this._drawRows();
         if (at) {
             const row = this._panel.get_children().find(line => line.rowKey === at.key);
@@ -238,6 +324,30 @@ class RecordBar extends PanelMenu.Button {
             join.add_style_class_name('record-bar-join');
             this._panel.add_child(join);
         }
+    }
+
+    _drawDictation({id, start, text, state, why}) {
+        const line = new St.BoxLayout({style_class: 'record-bar-row'});
+        line.rowKey = id;
+        const center = {y_align: Clutter.ActorAlign.CENTER};
+        if (start)
+            line.add_child(new St.Label({text: day(new Date(start)), style_class: 'record-bar-quiet', ...center}));
+        const said = new St.Label({
+            text: text ? text.replace(/\s+/g, ' ') : why ?? '', style_class: text ? '' : 'record-bar-quiet', x_expand: true, ...center,
+        });
+        said.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+        line.add_child(said);
+        if (this._busy.has(id)) {
+            line.add_child(new St.Label({text: this._busy.get(id), style_class: 'record-bar-quiet', ...center}));
+        } else if (text) {
+            line.add_child(this._wordButton('edit-copy-symbolic', 'Copy', 'All of its text.', () => {
+                copy(text);
+                this.menu.close();
+            }));
+        } else if (state === 'failed') {
+            line.add_child(this._wordButton('view-refresh-symbolic', 'Send again', 'Its sound is kept. The text goes to the clipboard.', () => this._send(id)));
+        }
+        return line;
     }
 
     _draw(row, picking) {
@@ -409,7 +519,8 @@ class RecordBar extends PanelMenu.Button {
     _onDestroy() {
         this._cancellable.cancel();
         this._link.cancel();
-        this._started.cancel();
+        for (const monitor of this._monitors)
+            monitor.cancel();
         // The buttons go first: each takes its tooltip down.
         this._panel.destroy();
         this.destroy_all_children();
@@ -483,6 +594,16 @@ function day(date) {
     return `${name} ${date.toLocaleTimeString('en-GB', {hour: '2-digit', minute: '2-digit'})}`;
 }
 
+// A button that shows a state: an icon, and a text beside it.
+function stateButton() {
+    const icon = new St.Icon({style_class: 'record-bar-icon'});
+    const text = new St.Label({y_align: Clutter.ActorAlign.CENTER});
+    const pill = new St.BoxLayout({style_class: 'record-bar-pill'});
+    pill.add_child(icon);
+    pill.add_child(text);
+    return [new St.Button({can_focus: true, child: pill}), icon, text];
+}
+
 function iconButton(icon) {
     return new St.Button({
         style_class: 'record-bar-button',
@@ -530,6 +651,58 @@ function pulse(actor, on) {
             repeatCount: -1,
         });
     }
+}
+
+// Calls back at each start of the program, with what it wrote into its file for that.
+function onStart(program, started) {
+    const file = Gio.File.new_for_path(`${RUNTIME}/${program}-started`);
+    const monitor = file.monitor_file(Gio.FileMonitorFlags.NONE, null);
+    monitor.connect('changed', (_m, _f, _o, event) => {
+        if (event === Gio.FileMonitorEvent.CHANGES_DONE_HINT)
+            started(new TextDecoder().decode(file.load_contents(null)[1]));
+    });
+    return monitor;
+}
+
+// Calls back with each state the program that runs streams, and once when it
+// ends or none runs; no more once cancelled.
+function follow(program, cancellable, told, gone) {
+    const over = e => {
+        if (!e?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+            gone();
+    };
+    const address = Gio.UnixSocketAddress.new_with_type(
+        new TextEncoder().encode(`${program}:${RUNTIME}`), Gio.UnixSocketAddressType.ABSTRACT);
+    new Gio.SocketClient({enable_proxy: false}).connect_async(address, cancellable, (client, connected) => {
+        let connection;
+        try {
+            connection = client.connect_finish(connected);
+            connection.get_output_stream().write_all(new TextEncoder().encode('watch\n'), cancellable);
+        } catch (e) {
+            over(e);
+            return;
+        }
+        const lines = new Gio.DataInputStream({base_stream: connection.get_input_stream()});
+        const next = () => lines.read_line_async(GLib.PRIORITY_DEFAULT, cancellable, (_lines, read) => {
+            let state = null;
+            try {
+                const [line] = lines.read_line_finish_utf8(read);
+                state = line === null ? null : JSON.parse(line);
+            } catch (e) {
+                connection.close(null);
+                over(e);
+                return;
+            }
+            if (state === null) {
+                connection.close(null);
+                over();
+                return;
+            }
+            told(state);
+            next();
+        });
+        next();
+    });
 }
 
 // Calls back with whether argv succeeded and what it printed on each stream;
