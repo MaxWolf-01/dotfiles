@@ -74,7 +74,7 @@ let
         ${pkgs.coreutils}/bin/cp "$wav" "$2/recordings/"
     done
     # Of two entries with one ts, unique_by keeps the first it read: the app's.
-    ${pkgs.jq}/bin/jq -nc '[inputs | if type == "array" then .[] else . end] | unique_by(.ts)[]' \
+    ${pkgs.jq}/bin/jq -sc '.[0] + .[1:] | unique_by(.ts)[]' \
       "$1/history.json" "$2/history.jsonl" >"$2/.history.part"
     ${pkgs.coreutils}/bin/mv "$2/.history.part" "$2/history.jsonl"
   '';
