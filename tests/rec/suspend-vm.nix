@@ -14,6 +14,7 @@ let
     root = checkout;
     fileset = lib.fileset.unions [
       ../../bin/rec
+      ../../scribe/microphones.py
       ../check.py
       ./fake-bin/canberra-gtk-play
       ./fake-bin/notify

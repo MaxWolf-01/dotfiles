@@ -26,7 +26,7 @@
   xdg.dataFile."gnome-shell/extensions/ask-card@maxwolf-01".source = ../../desktop/ask-card;
   # The laptop mode switch (bin/mode).
   xdg.dataFile."gnome-shell/extensions/mode-switch@maxwolf-01".source = ../../desktop/mode-switch;
-  # Recording from the bar (bin/rec), and the latest recordings' way to a shared report (bin/scribe).
+  # Dictation (bin/dictate) and recording from the bar (bin/rec), and the latest recordings' way to a shared report (bin/scribe).
   xdg.dataFile."gnome-shell/extensions/record-bar@maxwolf-01".source = ../../desktop/record-bar;
 
   dconf.settings = {
@@ -171,6 +171,7 @@
         "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/"
         "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom1/"
         "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom2/"
+        "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom3/"
       ];
     };
 
@@ -193,6 +194,14 @@
       name = "Go to what waits on me";
       command = "${config.home.homeDirectory}/repos/github/MaxWolf-01/agents/mx/bin/notify go";
       binding = "<Super>g";
+    };
+
+    # Custom: dictate; pressed again, the text goes to the clipboard. GNOME's own PATH lacks what bin/dictate runs.
+    "org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom3" = {
+      name = "Dictate";
+      command = let home = config.home.homeDirectory; in
+        "env PATH=${home}/.nix-profile/bin:${home}/.local/bin:${home}/bin:/usr/local/bin:/usr/bin:/bin ${home}/bin/dictate toggle";
+      binding = "<Primary><Super>space";
     };
 
     # ibus lives under /desktop/ibus/, not /org/freedesktop/ibus/.

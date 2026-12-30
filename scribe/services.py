@@ -11,10 +11,11 @@ import json
 import math
 import os
 import re
+import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from scribe.common import Failed
+from scribe.common import Failed, run_cmd
 
 
 @dataclass(frozen=True)
@@ -74,18 +75,26 @@ MAI_USD_PER_HOUR = 0.10
 """The preview's price in December 2026. A response states no cost."""
 
 
-def ask_mai(env: dict[str, str], language: str, keyterms: list[str]) -> tuple[str, dict, dict]:
+def ask_mai(env: dict[str, str], language: str, keyterms: list[str], dictated: bool = False) -> tuple[str, dict, dict]:
+    """A dictation is one speaker's and read as text alone, so it asks for no speakers and no times."""
     # $SCRIBE_AZURE_URL points it at a test server.
     host = os.environ.get("SCRIBE_AZURE_URL") or f"https://{env['AZURE_SPEECH_REGION']}.api.cognitive.microsoft.com"
     definition = {
-        "enhancedMode": {"enabled": True, "model": "MAI-Transcribe-2.5", "modelOptions": {"timestamps": "word", "transcribeStyle": "verbatim"}},
-        "diarization": {"enabled": True},
+        "enhancedMode": {"enabled": True, "model": "MAI-Transcribe-2.5", "modelOptions": {"transcribeStyle": "verbatim"}},
         "profanityFilterMode": "None",  # it answers with asterisks for a swear word unless told not to
         **({"locales": [language]} if language != "auto" else {}),
         **({"phraseList": {"phrases": keyterms}} if keyterms else {}),
     }
+    if not dictated:
+        definition["enhancedMode"]["modelOptions"]["timestamps"] = "word"
+        definition["diarization"] = {"enabled": True}
     return (f"{host}/speechtotext/transcriptions:transcribe?api-version=2025-10-15", {"Ocp-Apim-Subscription-Key": env["AZURE_SPEECH_KEY"]},
             {"definition": json.dumps(definition, ensure_ascii=False)})
+
+
+def mai_text(response: dict) -> str:
+    """The whole text, which the service gives once for each channel; what is sent has one."""
+    return next((p["text"].strip() for p in response["combinedPhrases"]), "")
 
 
 def mai_words(response: dict) -> list[dict]:
@@ -173,3 +182,16 @@ def from_environment(s: Service) -> dict[str, str]:
     if lacking := s.missing(os.environ):
         raise Failed(f"{', '.join(lacking)} is not set. Run the step as `with-secrets {s.credentials} scribe ...`; `scribe make` fetches it itself.")
     return s.filled(os.environ)
+
+
+def fetch_secrets(s: Service) -> dict[str, str]:
+    """The transcription service's key and what goes with it: from the environment, else through with-secrets."""
+    if not s.missing(os.environ):
+        return s.filled(os.environ)
+    if not shutil.which("with-secrets"):
+        raise Failed(f"{', '.join(s.missing(os.environ))} is not set and with-secrets is not on PATH to fetch it")
+    said = run_cmd(["with-secrets", s.credentials, "sh", "-c", 'for n; do printenv "$n" || echo; done', "sh", *s.variables], f"fetching the {s.company} key")
+    got = dict(zip(s.variables, said.splitlines()))
+    if s.missing(got):
+        raise Failed(f"with-secrets {s.credentials} gave no {', '.join(s.missing(got))}")
+    return s.filled(got)

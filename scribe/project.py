@@ -39,7 +39,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -55,7 +54,7 @@ from scribe import words as words_step
 from scribe.common import LOG, Failed, Progress, encode, hms, read_json, recording_date, run_cmd, sha256_of, slug, write_json
 from scribe.conversation import labels, people, shape_of, with_surnames
 from scribe.page import render_folder
-from scribe.services import DEFAULT, UNNAMED, Service, service
+from scribe.services import DEFAULT, UNNAMED, fetch_secrets, service
 
 
 STEPS = ["words", "voices", "clean", "notes", "slides", "page"]
@@ -558,19 +557,6 @@ def subprocess_in(cwd: Path, cmd: list[str]) -> str:
     if r.returncode:
         raise Failed(f"finding the slides failed (exit {r.returncode}): {r.stderr.strip()[-800:]}")
     return r.stdout
-
-
-def fetch_secrets(s: Service) -> dict[str, str]:
-    """The transcription service's key and what goes with it: from the environment, else through with-secrets."""
-    if not s.missing(os.environ):
-        return s.filled(os.environ)
-    if not shutil.which("with-secrets"):
-        raise Failed(f"{', '.join(s.missing(os.environ))} is not set and with-secrets is not on PATH to fetch it")
-    said = run_cmd(["with-secrets", s.credentials, "sh", "-c", 'for n; do printenv "$n" || echo; done', "sh", *s.variables], f"fetching the {s.company} key")
-    got = dict(zip(s.variables, said.splitlines()))
-    if s.missing(got):
-        raise Failed(f"with-secrets {s.credentials} gave no {', '.join(s.missing(got))}")
-    return s.filled(got)
 
 
 def project_time(stretches: list[dict], clock: dt.datetime) -> float:
