@@ -49,8 +49,7 @@ def latest(place: Path, last: int) -> list[dict]:
 
 def became(folder: Path, p: dict, links: dict[Path, str]) -> dict:
     report = folder / "report.html"
-    return {"folder": str(folder), "recordings": p["recordings"], "making": is_making(folder),
-            "title": title_of(folder),
+    return {"folder": str(folder), "recordings": p["recordings"], "making": is_making(folder), "title": title_of(folder),
             "report": str(report) if report.exists() else None, "link": links.get(folder)}
 
 
