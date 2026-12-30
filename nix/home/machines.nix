@@ -161,7 +161,7 @@ in
 {
   options.lifelogOn = mkOption {
     type = types.enum [ "zephylux" "pc" ];
-    default = "zephylux";
+    default = "pc";
     description = "The machine that holds lifelog's store and runs its jobs (./lifelog.nix), one word for every host.";
   };
 
