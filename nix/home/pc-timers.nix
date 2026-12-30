@@ -61,6 +61,38 @@ let
       ExecStart = "${dotfiles}/backup/restic_check.sh ${secrets}/backup/restic/working/${target}.conf";
     };
   };
+
+  # The lifelog home exists on pc while lifelog runs there. Until `lifelog-carry move` has put the
+  # store in it there is nothing to back up; a volume not open is the script's to skip and record.
+  lifelogOnPc = config.lifelogOn == "pc";
+  lifelogBackup = target: conf: lib.mkIf lifelogOnPc {
+    Unit = {
+      Description = "Restic backup to ${target} (lifelog)";
+      After = [ "network-online.target" "ssh-agent.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" ];
+      ConditionPathIsMountPoint = "|!${config.lifelog.mount}";
+      ConditionPathExists = "|${config.lifelog.home}/Documents/lifelog";
+    };
+    Service = {
+      Type = "oneshot";
+      # Bounded for the reason timers.nix gives above its restic services.
+      TimeoutStartSec = "2h";
+      Environment = [
+        "PATH=${backupPath}"
+        "SSH_AUTH_SOCK=${sshAuthSock}"
+      ];
+      ExecStart = "${dotfiles}/backup/restic_backup.sh ${conf}";
+    };
+  };
+  lifelogBackupTimer = target: delay: lib.mkIf lifelogOnPc {
+    Unit.Description = "Daily backup to ${target} (lifelog)";
+    Timer = {
+      OnCalendar = "daily";
+      Persistent = true;
+      RandomizedDelaySec = delay;
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
 in
 {
   # --- YouTube download: moved to nix/nixos/pc/youtube-download.nix (system-level, sandboxed) ---
@@ -240,6 +272,16 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
+  # --- Lifelog → rsync.net, xmg19 and pc's own disk ---
+  # The places `working` goes, which holds lifelog's store while it is on the laptop.
+
+  systemd.user.services.lifelog-rsyncnet = lifelogBackup "rsync.net" "${secrets}/backup/restic/lifelog/rsyncnet.conf";
+  systemd.user.timers.lifelog-rsyncnet = lifelogBackupTimer "rsync.net" "30m";
+  systemd.user.services.lifelog-xmg19 = lifelogBackup "xmg19" "${secrets}/backup/restic/lifelog/xmg19.conf";
+  systemd.user.timers.lifelog-xmg19 = lifelogBackupTimer "xmg19" "50m";
+  systemd.user.services.lifelog-pc = lifelogBackup "pc" "${secrets}/backup/restic/lifelog/pc.conf";
+  systemd.user.timers.lifelog-pc = lifelogBackupTimer "pc" "40m";
+
   # --- pc service state → rsync.net ---
   # pc-local app state (e.g. mdsr's spaced-repetition DB) that lives on pc's own
   # disk, not in a tank dataset. ExecStartPre stages consistent snapshots; the
@@ -373,6 +415,10 @@ in
         "phone-xmg19.service"
         "pcstate-xmg19.service"
         "pcstate-pc.service"
+      ] ++ lib.optionals lifelogOnPc [
+        "lifelog-rsyncnet.service"
+        "lifelog-xmg19.service"
+        "lifelog-pc.service"
       ];
     };
   };

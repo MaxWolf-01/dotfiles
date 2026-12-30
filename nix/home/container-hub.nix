@@ -69,10 +69,14 @@ in
       the hub on 127.0.0.1:8377 as well, for a browser on this host. Every
       user of the host can open that port, so it is only for a host where all
       of them are max'';
-    lifelog = lib.mkEnableOption ''
-      the life items in the queue of what waits on max, read from lifelog in
-      secrets/ (the hub's --lifelog). Only on the host that holds lifelog's
-      sources: a hub that relays this one lists them from here'';
+    lifelog = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        The lifelog package the life items in the queue of what waits on max
+        are read with (the hub's --lifelog). ./lifelog.nix sets it on the host
+        that holds lifelog's store: a hub that relays this one lists them from here.'';
+    };
     judgments = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -203,7 +207,7 @@ in
           ++ lib.optionals cfg.loopback [ "--port" port ]
           ++ lib.optionals (cfg.url != null) [ "--url" cfg.url ]
           ++ lib.optionals (cfg.tailnet != null) [ "--tailnet" cfg.tailnet ]
-          ++ lib.optionals cfg.lifelog [ "--lifelog" "${dotfiles}/secrets/lifelog" ]
+          ++ lib.optionals (cfg.lifelog != null) [ "--lifelog" cfg.lifelog ]
           ++ lib.optionals (cfg.judgments != null) [ "--judgments" cfg.judgments ]
           ++ lib.optionals (cfg.rank != null) [ "--rank" cfg.rank ]
           ++ lib.optionals (peers != { }) ([ "--peer" ] ++ lib.mapAttrsToList (name: _: "${name}=${peerSocket name}") peers)

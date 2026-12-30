@@ -110,7 +110,6 @@ in
     judgments = "${config.home.homeDirectory}/.local/share/hypervisor/judgments.json";
     # hv starts the hypervisor where it is off, with node, awk and sops, none of which the hub's own PATH has
     rank = "env PATH=${config.home.homeDirectory}/.nix-profile/bin:/usr/bin:/bin ${config.home.homeDirectory}/repos/github/MaxWolf-01/agents/hypervisor/hv rank";
-    lifelog = true; # lifelog's sources are here; pc's hub relays the life items from this one
   };
 
   # The working backups here are the only ones that keep the worker users'
@@ -127,9 +126,9 @@ in
     ../gnome.nix
     ../greyline.nix
     ../helferline-mirror.nix
+    ../lifelog.nix
     ../metered-wifi.nix
     ../proc-load.nix
-    ../proton-mail.nix
     ../queue.nix
     ../script-logs.nix
     ../sudo-touch.nix

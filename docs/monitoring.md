@@ -42,7 +42,7 @@ Everything that can send one, and where it points:
 | `⚠️ Yapit health` | `scripts/report.sh` in `~/repos/code/yapit-tts/yapit` | the week's report found issues | the report itself, on the yapit dashboard |
 | `❌ / ⚠️ / ✅ yapit deploy: <commit>` | `scripts/deploy.sh`, run by hand from the yapit repo | a production deploy failed partway (`❌`), went out unverified or left a worker host behind (`⚠️`), or shipped (`✅`) — deploys are rare and hand-run, so completion mails too | the mail names what went wrong; then the deploy terminal output and `/opt/yapit/deploys.log` on yapit-prod |
 | `✅ / ❌ instagram-saves: ...` | `secrets/scripts/instagram-saves --logged-in --record`, daily on zephylux (the `instagram-saves` unit in `timers.nix`) | every saved post that needed a login was requested (`✅`, once per export; the timer stays and idles until the next one), or the run broke (`❌`). A refused session mails nothing; a week of runs that download nothing is an overdue mail | the job run log on zephylux, whose `reason` says why the Firefox session was refused, then `ledger.tsv` in `~/data/encrypted/instagram-saves` on pc. A refused session is fixed by logging in to Instagram in Firefox on zephylux |
-| `💶 Officebuddy <invoice>: <amount> due <date>` / `⚠️ Officebuddy invoice unreadable: <subject>` | `bin/officebuddy-invoice`, daily on zephylux | not an alarm: a new Officebuddy invoice to pay, with a QR code George scans (`💶`), or one whose PDF could not be read for certain or names another account than the invoices before it, so it carries no code (`⚠️`); check it before paying it by hand | the invoice PDF attached to the mail; `⚠️` names the message to `notmuch show` |
+| `💶 Officebuddy <invoice>: <amount> due <date>` / `⚠️ Officebuddy invoice unreadable: <subject>` | `bin/officebuddy-invoice`, daily where lifelog runs | not an alarm: a new Officebuddy invoice to pay, with a QR code George scans (`💶`), or one whose PDF could not be read for certain or names another account than the invoices before it, so it carries no code (`⚠️`); check it before paying it by hand | the invoice PDF attached to the mail; `⚠️` names the message to `notmuch show` |
 | `💶 <product>: €<price> at <shop> (target €<target>)` | `bin/price-watch`, daily on pc | not an alarm: a product on `secrets/price-watch.toml` fell to its target price, in stock; once per crossing | the product page the mail links; past prices in `~/.local/state/price-watch/observations.jsonl` on pc |
 | `💶 Deal: <title>, €<price> (<site>)` | `bin/deal-scout`, 4× daily on pc | not an alarm: a new Willhaben or Amazon listing from `secrets/deal-scout.toml` (or a previously seen one whose price dropped clearly) was judged a strong deal against Geizhals' current price, 1-year history, launch price, and max's note; once per price level | the listing and Geizhals links in the mail; seen history in `~/.local/state/deal-scout/seen.jsonl` and runs in `~/logs/runs/deal-scout.jsonl` on pc |
 | `❌ memory-test: <host>'s RAM fails, <n> errors` | `bin/memory-test --record`, weekly on pc (`nix/nixos/pc/hardware-alerts.nix`) | `stressapptest` found bits the RAM did not keep: everything the host writes, backups included, may be silently wrong until the RAM is replaced | the failing addresses in the mail; the run in `~/logs/runs/memory-test.jsonl` |
@@ -123,8 +123,10 @@ changed, which a prune does too. The mechanics are in the comments at the top of
 
 ## Dashboards
 
-Five pages, all in `~/Documents/dashboards/`: `backups.html`, `dns-vpn.html`,
-`yapit.html`, `activity.html`, `finance.html`.
+Five pages: `backups.html`, `dns-vpn.html`, `yapit.html`, `activity.html` and `finance.html`, each in
+`~/Documents/dashboards/`.
+The activity and finance pages are rebuilt where lifelog runs (`nix/home/lifelog.nix`): on pc they lie in the
+lifelog home, and pc's hub lists them.
 The index of them, and of every other page a job rewrites (the retros, the
 update review), is the reports entry on the container hub's home. A job adds its
 page by naming it in its run log line (`run-log --page`). A click on a report's
@@ -133,9 +135,10 @@ not on it: a server renders it on request, so no run line names it. The pages
 do not link each other.
 
 Each page is one self-contained file written by its own collector,
-`secrets/scripts/dashboard-<topic>`, on a timer in `nix/home/timers.nix` —
-hourly, except the two pages that re-read years of records each run: the activity
-page goes daily, the finance page twice a day, after each Erste fetch.
+`secrets/scripts/dashboard-<topic>`, on a timer.
+Three go hourly.
+The two that re-read years of records each run go less often: the activity
+page daily, the finance page twice a day, after each Erste fetch.
 `dashboard-<topic> --help` says what that page reads and from where;
 `--json` prints the same data unrendered, where the collector has one. They live
 in `~/Documents` because Firefox runs firejailed and can see that directory, and

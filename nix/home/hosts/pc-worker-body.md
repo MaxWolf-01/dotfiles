@@ -37,7 +37,7 @@ or a script written for another host's PATH has to be given here.
 
 ## After a reboot
 
-pc comes back with max's age key, SSH key and encrypted datasets locked, and
+pc comes back with max's age key, SSH key, encrypted datasets and lifelog's volume locked, and
 its backups skip until they are unlocked; work here runs regardless. When
 `hosts` shows pc up for less than a day, the orchestrator runs
 `hosts unlock pc` on zephylux once.

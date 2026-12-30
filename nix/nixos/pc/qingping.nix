@@ -1,4 +1,4 @@
-{ pkgs, ... }:
+{ config, lib, pkgs, ... }:
 
 # The air monitors in the flat report to a broker here, and qingping-store keeps
 # every frame they send, a line each, which qingping-pull copies to the laptop for
@@ -11,7 +11,21 @@
 # mosquitto_sub are all that runs; lifelog decodes the frames.
 
 let
-  store = "/home/max/data/qingping";
+  store = config.home-manager.users.max.lifelog.qingping;
+  # Where it is while lifelogOn names the other machine.
+  elsewhere = lib.remove store [ "/home/max/data/qingping" "/var/lib/qingping" ];
+  # Both files only ever grow, so of two copies the larger is the later one.
+  carry = pkgs.writeShellScript "qingping-store-carry" ''
+    set -eu
+    export PATH=${lib.makeBinPath [ pkgs.coreutils ]}
+    size() { stat -c %s "$1" 2>/dev/null || echo 0; }
+    for file in qingping.jsonl qingping-cloud.jsonl; do
+      from=${toString elsewhere}/$file to=${store}/$file
+      [ "$(size "$from")" -gt "$(size "$to")" ] || continue
+      cp -p "$from" "$to.new"
+      mv "$to.new" "$to"
+    done
+  '';
   # The password qingping-store logs in with, made on pc the first time it starts:
   # nothing else needs it, so nothing keeps it but pc.
   storeKey = "/var/lib/qingping-store-key";
@@ -82,11 +96,13 @@ in
     wantedBy = [ "multi-user.target" ];
     requires = [ "mosquitto.service" ];
     after = [ "mosquitto.service" ];
-    unitConfig.RequiresMountsFor = [ store ];
+    unitConfig.RequiresMountsFor = [ store ] ++ elsewhere;
     serviceConfig = {
       User = "max";
       Group = "users";
       LoadCredential = "mosquitto_sub:${storeKey}/mosquitto_sub";
+      # Outside the walls below, which hide the other folder.
+      ExecStartPre = "+${carry}";
       # mosquitto_sub reads its options from $XDG_CONFIG_HOME/mosquitto_sub.
       Environment = "XDG_CONFIG_HOME=%d";
       # A persistent session (-c with its own client id) at QoS 1: the broker
