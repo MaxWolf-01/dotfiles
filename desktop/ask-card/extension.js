@@ -24,6 +24,8 @@ const INTERFACE = `<node><interface name="${BUS_NAME}">
 </interface></node>`;
 const KEY = Gio.FileIcon.new(Gio.File.new_for_uri(import.meta.url).get_parent().get_child('key.svg'));
 const MARGIN = 8;
+// The house style's tooltip delay.
+const HOVER_MS = 750;
 
 Gio._promisify(Gio.File.prototype, 'enumerate_children_async');
 Gio._promisify(Gio.FileEnumerator.prototype, 'next_files_async');
@@ -36,8 +38,8 @@ class AskCard extends PanelMenu.Button {
     _init() {
         super._init(0.5, 'Asks', true);
         this._asks = new Map();
-        // What mx's record says of each session that asks: its unit on the hub and what it is called.
-        this._sessions = new Map();
+        // What each session that asks was last found to be called, so that an ask raised again shows it at once.
+        this._called = new Map();
         this._folded = false;
         this._cancellable = new Gio.Cancellable();
         this._reads = Promise.resolve();
@@ -46,6 +48,9 @@ class AskCard extends PanelMenu.Button {
         this._card = new St.ScrollView({style_class: 'ask-card', child: this._list, reactive: true, track_hover: true,
             hscrollbar_policy: St.PolicyType.NEVER, visible: false});
         Main.layoutManager.addChrome(this._card);
+        this._tip = new St.Label({style_class: 'dash-label', visible: false});
+        Main.layoutManager.addChrome(this._tip);
+        this._tipTimer = 0;
         this._onClick(this._card, () => this._fold(true));
         this._onClick(this, () => this._fold(!this._folded));
 
@@ -179,13 +184,13 @@ class AskCard extends PanelMenu.Button {
         const acts = [];
         if (fields.yes) {
             // The sum is of what the label holds, so that a yes is to what was seen.
-            acts.push(this._button('Yes', 'ask-button-main', () => run([`${fields.bin}/notify`, 'yes', key,
+            acts.push(this._button('Yes', 'Have the YubiKey sign this text', 'ask-button-main', () => run([`${fields.bin}/notify`, 'yes', key,
                 GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, text.text, -1)])));
         }
         if (fields.tmux)
-            acts.push(this._button('Go to prompt', 'ask-button-main', () => run([`${fields.bin}/notify`, 'go', key]), true));
+            acts.push(this._button('Go to prompt', 'Switch tmux to where it asks', 'ask-button-main', () => run([`${fields.bin}/notify`, 'go', key]), true));
         if (fields.job) {
-            acts.push(this._button('Stop job', '', () => run([`${fields.bin}/job`, 'stop', fields.job],
+            acts.push(this._button('Stop job', `Stop ${fields.job}, and what it runs`, '', () => run([`${fields.bin}/job`, 'stop', fields.job],
                 fields.jobs ? {JOB_STATE_DIR: fields.jobs} : {})));
         }
         if (acts.length)
@@ -198,48 +203,47 @@ class AskCard extends PanelMenu.Button {
         return view;
     }
 
-    // The agent's session that asks. The hub knows it by the id its base harness gave its latest context.
+    // The agent's session that asks.
     _asker({session, bin}) {
         const who = wrapped('', 'ask-quiet');
         let gone = false;
         who.connect('destroy', () => (gone = true));
         const draw = () => {
-            const called = this._sessions.get(session)?.called;
-            who.text = called ? `asked by ${called}` : `asked by session ${session}`;
+            who.text = `asked by ${this._called.get(session) ?? `session ${session}`}`;
         };
         draw();
-        const known = run([`${bin}/sessions`, 'records', session]).then(said => {
-            const [record] = JSON.parse(said).sessions;
-            this._sessions.set(session, {unit: record?.contexts.at(-1)?.id,
-                called: record?.names.length ? `“${record.names[0]}” (${record.code})` : ''});
+        const record = async () => JSON.parse(await run([`${bin}/sessions`, 'records', session])).sessions[0];
+        record().then(found => {
+            if (found?.names.length)
+                this._called.set(session, `“${found.names[0]}” (${found.code})`);
             if (!gone)
                 draw();
         }).catch(logUnlessCancelled);
-        const unit = async () => {
-            await known;
-            return this._sessions.get(session)?.unit ?? session;
-        };
-        const small = (label, act, again) => this._button(label, 'ask-button-small', act, again);
+        // The hub knows a session by the id its base harness gave its latest context, which a /clear changes.
+        const unit = async () => (await record())?.contexts.at(-1)?.id ?? session;
+        const small = (label, hint, act) => this._button(label, hint, 'ask-button-small', act, true);
         const box = new St.BoxLayout({style_class: 'ask-row', orientation: Clutter.Orientation.VERTICAL});
         box.add_child(who);
         box.add_child(row(
-            small('jump', async () => {
+            small('jump', 'Switch tmux to the session that asks', async () => {
                 const {token} = await askHub('GET', '/api/token', this._cancellable);
                 await askHub('POST', '/api/jump', this._cancellable, {unit: await unit()}, token);
-            }, true),
-            small('copy link', async () => {
+            }),
+            small('copy link', 'Copy the address of its page on the hub', async () => {
                 const {url} = await askHub('GET', '/.health', this._cancellable);
                 copy(`${url}/u/${encodeURIComponent(await unit())}`);
-            }, true),
-            small('copy id', async () => copy(session), true)));
+            }),
+            small('copy id', `Copy ${session}`, async () => copy(session))));
         return box;
     }
 
     // While its act runs a button takes no second click, nor after it unless `again`: the ask is then to go.
-    _button(label, style, act, again = false) {
+    _button(label, hint, style, act, again = false) {
         const button = new St.Button({label, style_class: `ask-button ${style}`});
         let gone = false;
         button.connect('destroy', () => (gone = true));
+        button.connect('notify::hover', () => this._hint(button.hover && button, hint));
+        button.connect('notify::mapped', () => this._hint(null));
         button.connect('clicked', async () => {
             button.reactive = false;
             let failed = false;
@@ -248,12 +252,33 @@ class AskCard extends PanelMenu.Button {
             } catch (e) {
                 failed = true;
                 if (!this._cancellable.is_cancelled())
-                    Main.notifyError(`${label}: not done`, e.message);
+                    Main.notify('Asks', `${label}: ${e.message}`);
             }
             if (!gone && (again || failed))
                 button.reactive = true;
         });
         return button;
+    }
+
+    // Shows what a button does, under it; none for no button.
+    _hint(button, text = '') {
+        if (this._tipTimer)
+            GLib.source_remove(this._tipTimer);
+        this._tipTimer = 0;
+        this._tip.hide();
+        if (!button)
+            return;
+        this._tipTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, HOVER_MS, () => {
+            this._tipTimer = 0;
+            this._tip.text = text;
+            this._tip.show();
+            const [x, y] = button.get_transformed_position();
+            const [width, height] = button.get_transformed_size();
+            this._tip.set_position(
+                Math.floor(Math.clamp(x + (width - this._tip.width) / 2, 0, global.stage.width - this._tip.width)),
+                Math.floor(y + height + 4));
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _onClick(actor, act) {
@@ -272,6 +297,8 @@ class AskCard extends PanelMenu.Button {
         Main.sessionMode.disconnectObject(this);
         global.display.disconnectObject(this);
         this._card.destroy();
+        this._hint(null);
+        this._tip.destroy();
         super._onDestroy();
     }
 });

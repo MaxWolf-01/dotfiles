@@ -170,7 +170,7 @@ if [ $first -ne 0 ]; then
     # Closed for notify: the holder it leaves running would inherit the lock. Were ssh-agent's SIGTERM to end this
     # script before the unlock below, the holder would keep the lock until the notification is withdrawn, and that
     # withdraw waits on the lock.
-    notify raise "$key" --while "$PPID" ${pane:+--tmux "$pane"} "Touch a YubiKey for $hosts" "$message" {lock}>&-
+    notify raise "$key" --while "$PPID" --touch ${pane:+--tmux "$pane"} "Touch a YubiKey for $hosts" "$message" {lock}>&-
 fi
 flock -u "$lock"
 
