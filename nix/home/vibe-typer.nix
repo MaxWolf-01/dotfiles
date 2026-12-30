@@ -147,7 +147,8 @@ in
     };
     Service = {
       Type = "oneshot";
-      Environment = [ "PATH=${lib.makeBinPath (with pkgs; [ bash coreutils jq ])}" ]; # bin/run-log's
+      # For bin/run-log: the script names its own tools by store path.
+      Environment = [ "PATH=${lib.makeBinPath (with pkgs; [ bash coreutils jq ])}" ];
       ExecStart = "${keep} ${appData} ${config.home.homeDirectory}/Documents/dictation/vibe-typer";
     };
   };
