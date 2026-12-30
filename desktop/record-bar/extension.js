@@ -2,7 +2,6 @@
 // from the top bar; and a panel with the latest dictations to copy, and the
 // latest recordings to take on through `scribe`. What the two do is streamed
 // over their sockets (`dictate --help`, `rec --help`), whoever started them.
-import Atk from 'gi://Atk';
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -88,10 +87,10 @@ class RecordBar extends PanelMenu.Button {
         line.add_child(new St.Label({text: 'Leave out “um”s and repeated words', x_expand: true, y_align: Clutter.ActorAlign.CENTER}));
         line.add_child(this._switch);
         this._clean = new St.Button({
-            style_class: 'record-bar-switch', child: line, can_focus: true, x_expand: true,
-            accessible_name: 'Leave out “um”s and repeated words', accessible_role: Atk.Role.TOGGLE_BUTTON,
+            style_class: 'record-bar-switch', child: line, can_focus: true, x_expand: true, toggle_mode: true,
+            accessible_name: 'Leave out “um”s and repeated words',
         });
-        this._clean.connect('clicked', () => this._setClean(!isClean()));
+        this._clean.connect('clicked', () => this._setClean(this._clean.checked));
         this.menu.box.add_child(this._explained(this._clean, () => 'For a text that goes to a person. Off, a dictation keeps every word as spoken.'));
         this._showClean();
 
@@ -193,9 +192,7 @@ class RecordBar extends PanelMenu.Button {
     }
 
     _showClean() {
-        const on = isClean();
-        this._noUms.visible = this._switch.state = on;
-        on ? this._clean.add_accessible_state(Atk.StateType.CHECKED) : this._clean.remove_accessible_state(Atk.StateType.CHECKED);
+        this._noUms.visible = this._switch.state = this._clean.checked = GLib.file_test(CLEAN, GLib.FileTest.EXISTS);
     }
 
     _toggleDictation() {
@@ -383,15 +380,14 @@ class RecordBar extends PanelMenu.Button {
         line.add_child(said);
         if (this._busy.has(id)) {
             line.add_child(new St.Label({text: this._busy.get(id), style_class: 'record-bar-quiet', ...center}));
-        } else if (text) {
+        } else if (text || style === 'clean') { // a clean one is empty where nothing but “um” was said
             line.add_child(this._otherStyle(id, style));
-            line.add_child(this._wordButton('edit-copy-symbolic', 'Copy', 'All of its text.', () => {
-                copy(text);
-                this.menu.close();
-            }));
-        } else if (style === 'clean') {
-            // Where he said nothing but “um”, the text is empty.
-            line.add_child(this._otherStyle(id, style));
+            if (text) {
+                line.add_child(this._wordButton('edit-copy-symbolic', 'Copy', 'All of its text.', () => {
+                    copy(text);
+                    this.menu.close();
+                }));
+            }
         } else if (state === 'failed') {
             line.add_child(this._wordButton('view-refresh-symbolic', 'Send again', 'Its sound is kept. The text goes to the clipboard.', () => this._send(id)));
         }
@@ -584,10 +580,6 @@ class RecordBar extends PanelMenu.Button {
         super._onDestroy();
     }
 });
-
-function isClean() {
-    return GLib.file_test(CLEAN, GLib.FileTest.EXISTS);
-}
 
 function lookOf(state) {
     if (!state)
