@@ -227,7 +227,7 @@ def send(id: str) -> None:
     if not sound.is_file():
         fail(f"no dictation {id}; dictate ls lists them")
     with sound.open("rb") as held:
-        if not lock(held.fileno()):
+        if not locks(held.fileno(), fcntl.LOCK_EX):
             fail(f"{id} is listening or being sent already")
         hand_over(*transcribe(sound, fetched()))
 
@@ -239,14 +239,16 @@ CUT_OFF = "it was cut off before its text came"
 
 
 def read(sound: Path) -> dict:
+    # Before its files are read: a process that ends in between has written them.
+    with sound.open("rb") as f:
+        running = not locks(f.fileno(), fcntl.LOCK_SH)
     text, why = contents(sound.with_suffix(".txt")), contents(sound.with_suffix(".failed"))
-    if text is not None:
+    if running:
+        state, text, why = "running", None, None
+    elif text is not None:
         state, why = "done", None if text else NOTHING
-    elif why is not None:
-        state = "failed"
     else:
-        with sound.open("rb") as f:
-            state, why = ("failed", CUT_OFF) if lock(f.fileno()) else ("running", None)
+        state, why = "failed", why or CUT_OFF
     began = dt.datetime.strptime(sound.stem, ID_TIME).astimezone()
     return {"id": sound.stem, "start": began.isoformat(timespec="milliseconds"), "sound": str(sound), "state": state, "text": text, "why": why}
 
@@ -258,21 +260,25 @@ def contents(path: Path) -> str | None:
         return None
 
 
-def lock(fd: int) -> bool:
+def locks(fd: int, how: int) -> bool:
     """A dictation's sound is locked while a process listens to it or waits for its text, and free however that ends."""
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, how | fcntl.LOCK_NB)
         return True
     except BlockingIOError:
         return False
 
 
 def keep(sound: Path, text: str | None, why: str | None) -> tuple[str | None, str | None]:
-    if text is None:
-        sound.with_suffix(".failed").write_text(why)
-    else:
-        sound.with_suffix(".txt").write_text(text)
-        sound.with_suffix(".failed").unlink(missing_ok=True)
+    """Writes what became of a dictation beside its sound, whole or not at all, and hands it on, written or not."""
+    to, aside = sound.with_suffix(".failed" if text is None else ".txt"), sound.with_suffix(".part")
+    try:
+        aside.write_text(why if text is None else text)
+        aside.replace(to)
+        if text is not None:
+            sound.with_suffix(".failed").unlink(missing_ok=True)
+    except OSError as e:
+        return text, f"{f'{why}; ' if why else ''}{to} could not be written: {e.strerror}"
     return text, why
 
 
@@ -303,7 +309,7 @@ def listen(starter: int) -> None:
         return answer("no microphone is plugged in")
     sound = FOLDER / f"{dt.datetime.now().strftime(ID_TIME)[:-3]}.flac"
     with sound.open("xb") as held:
-        lock(held.fileno())
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX)
         try:
             capture = microphones.capture(microphone.name, RATE)
             # flush_packets keeps the file whole up to its last packet when everything is killed.
@@ -321,7 +327,7 @@ class Dictation:
     def __init__(self, server: socket.socket, sound: Path, microphone: str, capture: subprocess.Popen, encoder: subprocess.Popen):
         self.server, self.sound, self.microphone, self.capture, self.encoder = server, sound, microphone, capture, encoder
         self.watchers: list[socket.socket] = []
-        self.state: dict | None = None
+        self.told: bytes | None = None
 
     def run(self, answer: Callable[[str | None], None]) -> None:
         # Fetched while he speaks, so that the text waits for the request alone.
@@ -333,60 +339,66 @@ class Dictation:
         if not seconds:
             self.sound.unlink()
             why = f"{self.microphone} sent nothing"
-            self.tell("cancelled" if asked == "cancel" else "failed", None, why)
-            return answer(why)
-        try:
-            if asked == "cancel":
-                keep(self.sound, None, "cancelled")
-                self.tell("cancelled")
-            elif code:
-                self.tell("failed", *keep(self.sound, None, f"ffmpeg stopped writing the sound (exit {code}): is the disk full?"))
-            elif not heard:
-                keep(self.sound, "", None)
-                self.tell("done", "", f"{NOTHING}: {self.microphone} sent no sound")
-            else:
-                self.tell("waiting")
-                text, why = transcribe(self.sound, secrets.result())
-                if text and not asked:
-                    why = f"{self.microphone} went away, so the text ends there"
-                self.tell("failed" if text is None else "done", text, why)
-        except OSError as e:
-            self.tell("failed", None, f"its text could not be kept: {e}")
+            self.tell("failed", None, why)
+            answer(why)
+        elif asked == "cancel":
+            keep(self.sound, None, "cancelled")
+            self.tell("cancelled")
+        elif code:
+            self.tell("failed", *keep(self.sound, None, f"ffmpeg stopped writing the sound (exit {code}): is the disk full?"))
+        elif not heard:
+            self.tell("done", *keep(self.sound, "", f"{NOTHING}: {self.microphone} sent no sound"))
+        else:
+            self.tell("waiting")
+            text, why = transcribe(self.sound, secrets.result())
+            if text and not asked:
+                why = f"{self.microphone} went away, so the text ends there"
+            self.tell("failed" if text is None else "done", text, why)
 
     def hear(self, answer: Callable[[str | None], None]) -> tuple[str | None, float, bool]:
         """Keeps the sound until a stop, a cancel or the microphone's end: which it was, the seconds, and whether any
         of it was more than zeros."""
         asked, size, heard, sound = None, 0, False, self.capture.stdout
-        deadline = time.monotonic() + PATIENCE
         with selectors.DefaultSelector() as ready:
             ready.register(self.server, selectors.EVENT_READ)
             ready.register(sound, selectors.EVENT_READ)
+            # pw-record has until then to deliver its first sound, and later to end.
+            until = time.monotonic() + PATIENCE
             while True:
-                events = ready.select(None if deadline is None else max(0, deadline - time.monotonic()))
+                events = ready.select(None if until is None else max(0, until - time.monotonic()))
                 if not events:
                     self.capture.kill()
-                    deadline = None
+                    until = None
                 for key, _ in events:
                     if key.fileobj is self.server:
                         wants = self.greet()
-                        if wants in ("stop", "cancel") and not asked:
-                            asked, deadline = wants, time.monotonic() + PATIENCE
-                            self.capture.send_signal(signal.SIGINT)
-                        continue
-                    chunk = os.read(sound.fileno(), 1 << 16)
-                    if chunk and not size:
-                        self.tell("listening")
-                        answer(None)
-                        deadline = deadline if asked else None
-                    size, heard = size + len(chunk), heard or bool(chunk.strip(b"\0"))
-                    try:
-                        self.encoder.stdin.write(chunk) if chunk else self.encoder.stdin.close()
-                    except BrokenPipeError:
-                        self.capture.kill()
-                        chunk = b""
-                    if not chunk:
-                        self.capture.wait()
-                        return asked, size / 2 / RATE, heard
+                        ends = wants in ("stop", "cancel") and not asked
+                        asked = wants if ends else asked
+                        ends = ends and size > 0
+                    else:
+                        chunk = os.read(sound.fileno(), 1 << 16)
+                        if not chunk:
+                            self.capture.wait()
+                            self.write(None)
+                            return asked, size / 2 / RATE, heard
+                        if not size:
+                            self.tell("listening")
+                            answer(None)
+                            until = None
+                        # A stop that came before the first sound waits for it, or it would read as a dead microphone.
+                        ends = asked is not None and not size
+                        size, heard = size + len(chunk), heard or bool(chunk.strip(b"\0"))
+                        self.write(chunk)
+                    if ends:
+                        self.capture.send_signal(signal.SIGINT)
+                        until = time.monotonic() + PATIENCE
+
+    def write(self, chunk: bytes | None) -> None:
+        """Passes sound to ffmpeg, None its end; where ffmpeg has gone, the dictation ends."""
+        try:
+            self.encoder.stdin.write(chunk) if chunk else self.encoder.stdin.close()
+        except BrokenPipeError:
+            self.capture.kill()
 
     def greet(self) -> str:
         """What a client wants; it is told of every state from here on."""
@@ -394,18 +406,18 @@ class Dictation:
         conn.settimeout(1)
         try:
             wants = conn.makefile().readline().strip()
-            if self.state:
-                conn.sendall(self.state)
+            if self.told:
+                conn.sendall(self.told)
         except OSError:
             return ""
         self.watchers.append(conn)
         return wants
 
     def tell(self, state: str, text: str | None = None, why: str | None = None) -> None:
-        self.state = (json.dumps({"id": self.sound.stem, "state": state, "text": text, "why": why}) + "\n").encode()
+        self.told = (json.dumps({"id": self.sound.stem, "state": state, "text": text, "why": why}) + "\n").encode()
         for conn in self.watchers:
             try:
-                conn.sendall(self.state)
+                conn.sendall(self.told)
             except OSError:
                 pass  # it hung up
 
@@ -418,7 +430,7 @@ def names() -> list[str]:
 
 
 def fetched() -> dict[str, str] | Failed:
-    import httpx  # noqa: F401  (loaded here, while he speaks, for the request)
+    import httpx  # noqa: F401
 
     try:
         return fetch_secrets(MAI)
@@ -441,18 +453,26 @@ def transcribe(sound: Path, secrets: dict[str, str] | Failed) -> tuple[str | Non
     except httpx.HTTPError as e:
         return keep(sound, None, f"no answer from {MAI.company} ({type(e).__name__}): is the network up?")
     log(f"{sound.stem}: {MAI.company} answered {r.status_code} after {time.monotonic() - began:.1f} s")
-    if r.status_code != 200:
-        return keep(sound, None, f"{MAI.company} answered {r.status_code}: {re.sub(r'\s+', ' ', r.text)[:300]}")
+    return keep(sound, *answered(r.status_code, r.text))
+
+
+def answered(status: int, body: str) -> tuple[str | None, str | None]:
+    """What the service's answer says: the text, or None and why there is none."""
+    if status != 200:
+        return None, f"{MAI.company} answered {status}: {re.sub(r'\s+', ' ', body)[:300]}"
     try:
-        text = mai_text(r.json())
+        text = mai_text(json.loads(body))
     except (ValueError, KeyError) as e:
-        return keep(sound, None, f"{MAI.company} answered in another shape than dictate reads ({e!r}): {r.text[:200]}")
-    return keep(sound, text, None if text else NOTHING)
+        return None, f"{MAI.company} answered in another shape than dictate reads ({e!r}): {body[:200]}"
+    return text, None if text else NOTHING
 
 
 def log(line: str) -> None:
-    with LOG.open("a") as f:
-        f.write(f"{dt.datetime.now().isoformat(timespec='seconds')} {line}\n")
+    try:
+        with LOG.open("a") as f:
+            f.write(f"{dt.datetime.now().isoformat(timespec='seconds')} {line}\n")
+    except OSError:
+        pass  # a full disk, which must not cost the dictation
 
 
 if __name__ == "__main__":

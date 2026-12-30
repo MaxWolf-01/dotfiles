@@ -80,19 +80,21 @@ def ask_mai(env: dict[str, str], language: str, keyterms: list[str], dictated: b
     # $SCRIBE_AZURE_URL points it at a test server.
     host = os.environ.get("SCRIBE_AZURE_URL") or f"https://{env['AZURE_SPEECH_REGION']}.api.cognitive.microsoft.com"
     definition = {
-        "enhancedMode": {"enabled": True, "model": "MAI-Transcribe-2.5",
-                         "modelOptions": {**({} if dictated else {"timestamps": "word"}), "transcribeStyle": "verbatim"}},
-        **({} if dictated else {"diarization": {"enabled": True}}),
+        "enhancedMode": {"enabled": True, "model": "MAI-Transcribe-2.5", "modelOptions": {"transcribeStyle": "verbatim"}},
         "profanityFilterMode": "None",  # it answers with asterisks for a swear word unless told not to
         **({"locales": [language]} if language != "auto" else {}),
         **({"phraseList": {"phrases": keyterms}} if keyterms else {}),
     }
+    if not dictated:
+        definition["enhancedMode"]["modelOptions"]["timestamps"] = "word"
+        definition["diarization"] = {"enabled": True}
     return (f"{host}/speechtotext/transcriptions:transcribe?api-version=2025-10-15", {"Ocp-Apim-Subscription-Key": env["AZURE_SPEECH_KEY"]},
             {"definition": json.dumps(definition, ensure_ascii=False)})
 
 
 def mai_text(response: dict) -> str:
-    return " ".join(p["text"].strip() for p in response["combinedPhrases"]).strip()
+    """The whole text, which the service gives once for each channel; what is sent has one."""
+    return next((p["text"].strip() for p in response["combinedPhrases"]), "")
 
 
 def mai_words(response: dict) -> list[dict]:

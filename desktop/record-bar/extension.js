@@ -174,11 +174,13 @@ class RecordBar extends PanelMenu.Button {
             return;
         this._starting = true;
         this._showDictation(null);
+        pulse(this._dictate, true);
         run(['dictate', 'start'], this._cancellable, (ok, _output, errors) => {
             this._starting = false;
+            pulse(this._dictate, false);
             // Its file has told of a start that failed; a dictate that cannot run at all wrote none.
             if (!ok && !this._unwritten)
-                this._dictationFailed('Failed', reason(errors).replace(/^dictate: /, '') || 'dictate start failed');
+                this._dictationFailed('Failed', reason(errors) || 'dictate start failed');
         });
     }
 
@@ -642,7 +644,7 @@ function copy(text) {
 
 // The line that says why a command failed.
 function reason(errors) {
-    return errors.trim().split('\n').pop();
+    return errors.trim().split('\n').pop().replace(/^dictate: /, '');
 }
 
 function pulse(actor, on) {
