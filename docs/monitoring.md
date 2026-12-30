@@ -4,11 +4,12 @@ Every scheduled job here — backups, syncs, the DNS audit, yapit's weekly
 report — writes down what it did. A notification is reserved for something that
 needs a person and will not resolve itself.
 
-Three layers carry the rest:
+Four layers carry the rest:
 
 | Layer | What it holds | Where |
 | --- | --- | --- |
 | Job run log | one JSON line per run: outcome, why, the run's own numbers | `~/logs/runs/<unit>.jsonl`, appended by `bin/run-log` |
+| Run output | what a run printed, for 90 days | `~/logs/runs/output/<unit>/`, kept by `bin/run-log exec` |
 | Overdue watchdog | the one job whose purpose is to alert: one email naming every unit that stopped succeeding | `bin/overdue-check`, daily on both hosts |
 | Dashboards | one static HTML page per topic, rebuilt on a timer, read when there is time | `~/Documents/dashboards/` |
 
@@ -35,8 +36,8 @@ Everything that can send one, and where it points:
 
 | Subject | Sender | What it means | Where to look next |
 | --- | --- | --- | --- |
-| `❌ <unit> - Backup Failed` | `backup/restic_backup.sh` | that run left no snapshot; the message carries restic's own error | the same run is a `fail` line in `~/logs/runs/<unit>.jsonl`, with the path to the error log |
-| `⚠️ <unit> - Integrity Check Failed` | `backup/restic_backup.sh` | `restic check` found damage in the repository; the message, the attachment, and the `check_log` path in the job run log carry restic's full output | `/backup-audit <unit>`, which opens the repo and reports what is broken |
+| `❌ <unit> - Backup Failed` | `backup/restic_backup.sh` | that run left no snapshot; the message carries restic's own error | the same run is a `fail` line in `~/logs/runs/<unit>.jsonl`, whose `output` is what the run printed |
+| `⚠️ <unit> - Integrity Check Failed` | `backup/restic_backup.sh` | `restic check` found damage in the repository; the message, the attachment, and the `output` the job run log names carry restic's full output | `/backup-audit <unit>`, which opens the repo and reports what is broken |
 | `🕸️ <n> overdue: <unit> +<rest>` / `🕸️ <n> expiring: <credential file> +<rest>` / `🕸️ <n> unchecked: <unit> +<rest>` | `bin/overdue-check` | under `Overdue:`, a unit or repo with no successful run inside its bound. Under `Expiring:`, a credential in `creds/env/` near the date its `<NAME>__VALID_UNTIL` gives, a Claude Code setup-token's `CLAUDE__VALID_UNTIL` among them (how near: `overdue-check --help`). Under `Could not check:`, one whose evidence could not be read at all: a repository that answers but cannot be opened, a credential with no date, or an age key still locked after a reboot | overdue: the unit's job run log, then its bound (below). Expiring: the line names the renewal. Could not check: `/backup-audit`, which opens the repositories |
 | `⚠️ Yapit health` | `scripts/report.sh` in `~/repos/code/yapit-tts/yapit` | the week's report found issues | the report itself, on the yapit dashboard |
 | `❌ / ⚠️ / ✅ yapit deploy: <commit>` | `scripts/deploy.sh`, run by hand from the yapit repo | a production deploy failed partway (`❌`), went out unverified or left a worker host behind (`⚠️`), or shipped (`✅`) — deploys are rare and hand-run, so completion mails too | the mail names what went wrong; then the deploy terminal output and `/opt/yapit/deploys.log` on yapit-prod |
@@ -69,6 +70,7 @@ read over ssh by whatever needs them.
 jq -R 'fromjson?' ~/logs/runs/working-rsyncnet.jsonl  # every run, oldest first
 jq -R 'fromjson? | select(.outcome != "ok")' ~/logs/runs/*.jsonl  # everything that did not work
 ssh pc cat logs/runs/phone-sync.jsonl | jq -R 'fromjson?'
+zstdcat "$(tail -n 1 ~/logs/runs/working-rsyncnet.jsonl | jq -r .output)"  # what the last run printed
 ```
 
 `-R 'fromjson?'` passes over a line that does not parse. A full disk or a crash
@@ -193,6 +195,9 @@ From there:
 1. Have the job call `bin/run-log` on every path it can end on, including the
    ones where it deliberately does nothing. Reach it by a path relative to the
    script — systemd units pin their own PATH and none of them carries `~/bin`.
+   Where what it prints is worth more than the journal's days, run it under
+   `run-log exec`, as the first lines of `backup/phone_sync.sh` do; its unit's
+   PATH then needs `gnugrep` and `zstd` beside `jq`.
 2. Add its line to `secrets/monitoring/overdue.conf`.
 3. Run it once. A unit with no successful run on record reads as overdue from
    the moment its line exists, so seeding it stops the next morning's alert

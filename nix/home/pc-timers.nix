@@ -7,12 +7,12 @@ let
   secrets = "${dotfiles}/secrets";
 
   backupPath = lib.makeBinPath (with pkgs; [
-    bash coreutils util-linux gnused gnugrep restic openssh sops curl jq age sqlite
+    bash coreutils util-linux gnused gnugrep restic openssh sops curl jq zstd age sqlite
   ]);
 
-  # jq: bin/run-log builds its JSON line with it
+  # jq and zstd: bin/run-log's
   syncPath = lib.makeBinPath (with pkgs; [
-    bash coreutils util-linux rsync openssh gnugrep jq
+    bash coreutils util-linux rsync openssh gnugrep jq zstd
   ]);
 
   # A Python script that logs its runs and mails: uv runs it (PEP 723 shebang),

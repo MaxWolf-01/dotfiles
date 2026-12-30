@@ -53,13 +53,16 @@ if [ -d "$HOME/data/github-traffic" ]; then
 fi
 
 # --- job run logs -----------------------------------------------------------
-# One line per run of each of pc's scheduled jobs. Appended to while this copies,
-# so the last line can be cut short, which every reader of them passes over.
+# One line per run of each of pc's scheduled jobs, and what the ended runs printed.
+# A line is appended to while this copies, so the last one can be cut short, which
+# every reader of them passes over. A running job's .log is left out: it is
+# replaced by its .zst when the job ends, and a copy of it would then fail.
 run_logs_stage="$stage/run-logs"
 rm -rf "$run_logs_stage"
 mkdir -p "$run_logs_stage"
-if [ -d "$HOME/logs/runs" ]; then
-    cp -a "$HOME/logs/runs/." "$run_logs_stage/"
+run_logs=("$HOME/logs/runs"/*.jsonl "$HOME/logs/runs"/output/*/*.zst)
+if [ ${#run_logs[@]} -gt 0 ]; then
+    (cd "$HOME/logs/runs" && cp -a --parents "${run_logs[@]#"$PWD/"}" "$run_logs_stage/")
 fi
 
 # --- sftpgo (file drop) ----------------------------------------------------

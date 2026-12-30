@@ -69,9 +69,10 @@ if [ -z "$config_file" ] || [ ! -f "$config_file" ]; then
     exit 1
 fi
 
-source "$config_file"
-
 config_name="$("$bin_dir/restic-config-name" "$config_file")" || exit 1
+[ -n "${RUN_LOG_OUTPUT:-}" ] || exec "$run_log_bin" exec "$config_name" -- "$0" "$@"
+
+source "$config_file"
 
 # Validate required variables before using them (set -u would exit silently otherwise)
 required_vars="repo_path password_command backup_dirs_file base_path compression keep_within keep_within_daily keep_within_weekly keep_within_monthly"
@@ -177,18 +178,17 @@ restic_repo() {
         --option "rclone.program=${rclone_program:-rclone}"
 }
 
-log_dir="$HOME/logs/backup"
-mkdir -p "$log_dir"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 
 # Does the repository exist? --no-lock, because the probe only reads the config:
 # a lock an interrupted run left behind must not read as a missing repository.
-timestamp=$(date +%Y%m%d_%H%M%S)
-repo_check_log="$log_dir/repo_check_${config_name}_${timestamp}.log"
-if ! restic_repo cat config --no-lock >"$repo_check_log" 2>&1; then
+repo_probe="$work/repo_probe"
+if ! restic_repo cat config --no-lock >"$repo_probe" 2>&1; then
     # An unreachable target is expected: rsync.net down, pc off, no network.
     # Nobody is woken for it; the skip lands in the run log, which is where a
     # streak of them shows up.
-    if reason=$("$unreachable_reason" --repo "$repo_path" --rclone-program "${rclone_program:-}" "$repo_check_log"); then
+    if reason=$("$unreachable_reason" --repo "$repo_path" --rclone-program "${rclone_program:-}" "$repo_probe"); then
         echo "Skipping $config_name: cannot reach $repo_path ($reason)"
         log_run skip --reason "target unreachable: $reason"
         exit 0
@@ -198,31 +198,29 @@ if ! restic_repo cat config --no-lock >"$repo_check_log" 2>&1; then
     # Every other failure is a repository that may well exist, and initialising
     # over it fails while naming a cause that was never true. restic 0.19.1:
     #   Fatal: repository does not exist: unable to open config file: ...
-    if ! grep -q 'repository does not exist' "$repo_check_log"; then
+    if ! grep -q 'repository does not exist' "$repo_probe"; then
         fail_out "could not open repository at $repo_path" \
             "Could not open the restic repository at $repo_path. restic did not say
 the repository was missing, so nothing was initialised.
 
 ERROR OUTPUT:
-$(cat "$repo_check_log" 2>/dev/null)
+$(cat "$repo_probe" 2>/dev/null)
 
-Log: $repo_check_log
 Config: $config_file
 Repo: $repo_path
 Password command: $password_command"
     fi
 
     echo "Initializing restic repository at $repo_path"
-    init_log="$log_dir/repo_init_${config_name}_${timestamp}.log"
-    if ! restic_repo init >"$init_log" 2>&1; then
-        error_details=$(cat "$init_log" "$repo_check_log" 2>/dev/null)
+    init_output="$work/repo_init"
+    if ! restic_repo init >"$init_output" 2>&1; then
+        error_details=$(cat "$init_output" "$repo_probe" 2>/dev/null)
         fail_out "could not initialise repository at $repo_path" \
             "Failed to initialize restic repository at $repo_path
 
 ERROR OUTPUT:
 $error_details
 
-Logs: $repo_check_log, $init_log
 Config: $config_file
 Repo: $repo_path
 Password command: $password_command"
@@ -232,11 +230,10 @@ fi
 # Remove stale locks (>30min unrefreshed or dead PID on same host)
 restic_repo unlock 2>/dev/null
 
-backup_output=$(mktemp)
-error_log=$(mktemp)
-repo_stats_out=$(mktemp)
-check_output=$(mktemp)
-trap "rm -f $backup_output $error_log $repo_stats_out $check_output" EXIT
+backup_output="$work/backup_output"
+backup_errors="$work/backup_errors"
+repo_stats_out="$work/repo_stats"
+check_output="$work/restic_check_$config_name.log"
 
 echo "Starting backup for $config_name..."
 backup_start_time=$(date +%s)
@@ -269,7 +266,7 @@ sed "s|^|$base_path/|" "$backup_dirs_file" | \
     $exclude_opts \
     $scan_option \
     ${backup_opts:-} \
-    --json 2>"$error_log" | tee "$backup_output"
+    --json 2>"$backup_errors" | tee "$backup_output"
 backup_exit=${PIPESTATUS[1]}
 
 # 0 = clean, 3 = snapshot created but some files unreadable (e.g. race with
@@ -369,7 +366,6 @@ ${stats_error:-nothing}" >&2
     # text — read error, hash mismatch, dropped connection — is the only record
     # of what broke.
     echo "Checking repository integrity..."
-    check_log=""
     check_interrupted=""
     # Keep check's throwaway cache off tmpfs. It builds a fresh one per run
     # either way, so nothing is carried between runs and the check still reads
@@ -380,9 +376,7 @@ ${stats_error:-nothing}" >&2
     if restic_repo check --cache-dir "$HOME/.cache/restic-check" $check_args >"$check_output" 2>&1; then
         check_status="passed"
     else
-        check_log="$log_dir/restic_check_${config_name}_$(date +%Y%m%d_%H%M%S).log"
-        cp "$check_output" "$check_log"
-        echo "Check log saved to: $check_log"
+        cat "$check_output"
         # What restic 0.19.1 prints when its ssh process died under the check,
         # over sftp, and what 0.20.0 prints over rclone. It never reconnects, so
         # every read after that fails and it calls a repository it cannot reach
@@ -423,15 +417,11 @@ ${stats_error:-nothing}" >&2
 
     # Unreadable files are reported as JSON error lines, but other exit-3 causes
     # (a missing source dir) only show up as plain stderr — so this count can be
-    # zero while the run still had warnings. Whoever reads `warnings` has to be
-    # able to reach the text, hence the path alongside it.
+    # zero while the run still had warnings.
     warn_count=0
-    warning_log=""
     if [ "$had_warnings" = true ]; then
-        warn_count=$(grep -c '"message_type":"error"' "$error_log" || true)
-        warning_log="$log_dir/restic_warning_${config_name}_$(date +%Y%m%d_%H%M%S).log"
-        cat "$error_log" > "$warning_log"
-        echo "Warning log saved to: $warning_log"
+        warn_count=$(grep -c '"message_type":"error"' "$backup_errors" || true)
+        cat "$backup_errors"
     fi
 
     # $ARGS.named collects every --arg/--argjson above into one object, so each
@@ -452,13 +442,9 @@ ${stats_error:-nothing}" >&2
         --argjson repo_size "$repo_size" \
         --argjson repo_snapshots "$repo_snapshots" \
         --argjson warnings "$warn_count" \
-        --arg warning_log "$warning_log" \
-        --arg check_log "$check_log" \
         --arg read_back "$read_back" \
         '$ARGS.named
-         | if .warning_log == "" then del(.warning_log) else . end
          | if .read_back == "" then del(.read_back) else . end
-         | if .check_log == "" then del(.check_log) else . end
          | if .check == "interrupted" then del(.check, .check_scope) else del(.check_interrupted) end
          | if .repo_size == null then del(.repo_size, .repo_snapshots) else . end
          | if .snapshot_id == "" then del(.snapshot_id) else . end')
@@ -474,11 +460,11 @@ ${stats_error:-nothing}" >&2
 💾 Size: $(format_bytes $data_added) added
 
 ⚠️ The $check_description integrity check failed. Last lines:
-$(tail -n 40 "$check_log")
+$(tail -n 40 "$check_output")
 
-Full output attached; local copy: $check_log"
+Full output attached."
 
-        alert=$(deliver_alert "⚠️ $config_name - Integrity Check Failed" --attach "$check_log" <<<"$message")
+        alert=$(deliver_alert "⚠️ $config_name - Integrity Check Failed" --attach "$check_output" <<<"$message")
         stats=$(jq --arg alert "$alert" '. + {alert: $alert}' <<<"$stats")
         log_run fail --reason "$check_description integrity check failed" --stats "$stats"
     fi
@@ -494,13 +480,13 @@ else
     backup_duration=$((backup_end_time - backup_start_time))
 
     # Extract error message
-    error_message=$(cat "$error_log" 2>/dev/null | head -20)
+    error_message=$(cat "$backup_errors" 2>/dev/null | head -20)
     if [ -z "$error_message" ]; then
         error_message="Unknown error occurred during backup"
     fi
 
-    # Save error log locally
-    local_log_file="$log_dir/restic_error_${config_name}_$(date +%Y%m%d_%H%M%S).log"
+    cat "$backup_errors"
+    error_report="$work/restic_error_$config_name.log"
     {
         echo "=== BACKUP ERROR LOG ==="
         echo "Config: $config_file"
@@ -509,23 +495,21 @@ else
         echo "Duration: $(format_duration $backup_duration)"
         echo ""
         echo "=== ERROR OUTPUT ==="
-        cat "$error_log" 2>/dev/null || echo "No error output captured"
+        cat "$backup_errors" 2>/dev/null || echo "No error output captured"
         echo ""
         echo "=== BACKUP OUTPUT ==="
         cat "$backup_output" 2>/dev/null || echo "No backup output captured"
-    } > "$local_log_file"
-    echo "Error log saved to: $local_log_file"
+    } > "$error_report"
 
-    alert=$(deliver_alert "❌ $config_name - Backup Failed" --attach "$local_log_file" <<<"Restic backup failed (exit $backup_exit) after $(format_duration $backup_duration).
+    alert=$(deliver_alert "❌ $config_name - Backup Failed" --attach "$error_report" <<<"Restic backup failed (exit $backup_exit) after $(format_duration $backup_duration).
 
 $error_message
 
-Full log attached; local copy: $local_log_file")
+Full log attached.")
     log_run fail \
         --reason "restic backup exited $backup_exit: $(head -1 <<<"$error_message")" \
         --stats "$(jq -n --argjson duration_s "$backup_duration" \
                         --argjson exit_code "$backup_exit" \
-                        --arg error_log "$local_log_file" \
                         --arg alert "$alert" '$ARGS.named')"
 
     exit 1

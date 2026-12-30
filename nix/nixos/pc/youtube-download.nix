@@ -19,19 +19,18 @@ let
     exec ${pkgs.yt-dlp}/bin/yt-dlp "$@"
   '';
 
-  # jq: bin/run-log builds its JSON line with it. No curl — the script's only
+  # jq and zstd: bin/run-log's. No curl — the script's only
   # use for one was the notification it no longer sends, and this unit is
   # sandboxed precisely because yt-dlp handles hostile content.
   ytPath = lib.makeBinPath [
     yt-dlp-wrapped
-    pkgs.bash pkgs.coreutils pkgs.gnused pkgs.gnugrep pkgs.ffmpeg pkgs.jq
+    pkgs.bash pkgs.coreutils pkgs.gnused pkgs.gnugrep pkgs.ffmpeg pkgs.jq pkgs.zstd
   ];
 in
 {
   # The run log directory has to exist outside the sandbox before BindPaths can
   # map it in; run-log's own mkdir would land on the unit's tmpfs home instead.
   systemd.tmpfiles.rules = [
-    "d /home/max/logs/youtube 0755 max users -"
     "d /home/max/logs/runs 0755 max users -"
   ];
 
@@ -70,7 +69,6 @@ in
       ];
       BindPaths = [
         "/home/max/data/yt"
-        "/home/max/logs/youtube"
         "/home/max/logs/runs"
         "-${cookieFile}"
       ];
