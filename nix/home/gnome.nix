@@ -22,6 +22,8 @@
   xdg.dataFile."gnome-shell/extensions/update-dot@maxwolf-01".source = ../../desktop/update-dot;
   # The quota spender on pc (the agents repo's bin/quota-spender), followed over ssh.
   xdg.dataFile."gnome-shell/extensions/spender-dot@maxwolf-01".source = ../../desktop/spender-dot;
+  # What is blocked on max (mx's `notify`), as a card.
+  xdg.dataFile."gnome-shell/extensions/ask-card@maxwolf-01".source = ../../desktop/ask-card;
   # The laptop mode switch (bin/mode).
   xdg.dataFile."gnome-shell/extensions/mode-switch@maxwolf-01".source = ../../desktop/mode-switch;
   # Recording from the bar (bin/rec), and the latest recordings' way to a shared report (bin/scribe).
@@ -55,6 +57,7 @@
         "vpn-dot@maxwolf-01"
         "update-dot@maxwolf-01"
         "spender-dot@maxwolf-01"
+        "ask-card@maxwolf-01"
         # Last: each of these goes to the left end of the bar's right side, so the two strips stay apart from the dots.
         "mode-switch@maxwolf-01"
         "record-bar@maxwolf-01"
@@ -185,7 +188,7 @@
       binding = "<Primary><Super>n";
     };
 
-    # Custom: what a waiting notification's button does (notify, one of mx's commands). By its path: GNOME's own PATH has no mx on it.
+    # Custom: what "Go to prompt" of the newest ask does (notify, one of mx's commands). By its path: GNOME's own PATH has no mx on it.
     "org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom2" = {
       name = "Go to what waits on me";
       command = "${config.home.homeDirectory}/repos/github/MaxWolf-01/agents/mx/bin/notify go";

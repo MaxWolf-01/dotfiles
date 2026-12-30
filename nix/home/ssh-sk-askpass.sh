@@ -227,8 +227,8 @@ if [ $first -ne 0 ]; then
         # Named by its tmux session, as a pane id such as %42 tells max nothing.
         target=${pane:+$(tmux display-message -p -t "$pane" '#S:#I.#P' 2>/dev/null)}
         who=${target%%:*}
-        notify raise "$key" --while "$PPID" ${pane:+--tmux "${target:-$pane}"} \
-            "${who:-$hosts} waits for you" "$hosts${command:+: ${command% }}" {lock}>&-
+        notify raise "$key" --while "$PPID" --touch ${pane:+--tmux "${target:-$pane}"} ${command:+--host "$hosts" --command "${command% }"} \
+            "${who:-$hosts} waits for you" {lock}>&-
     fi
     own
 fi
