@@ -11,10 +11,11 @@ import json
 import math
 import os
 import re
+import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from scribe.common import Failed
+from scribe.common import Failed, run_cmd
 
 
 @dataclass(frozen=True)
@@ -173,3 +174,16 @@ def from_environment(s: Service) -> dict[str, str]:
     if lacking := s.missing(os.environ):
         raise Failed(f"{', '.join(lacking)} is not set. Run the step as `with-secrets {s.credentials} scribe ...`; `scribe make` fetches it itself.")
     return s.filled(os.environ)
+
+
+def fetch_secrets(s: Service) -> dict[str, str]:
+    """The transcription service's key and what goes with it: from the environment, else through with-secrets."""
+    if not s.missing(os.environ):
+        return s.filled(os.environ)
+    if not shutil.which("with-secrets"):
+        raise Failed(f"{', '.join(s.missing(os.environ))} is not set and with-secrets is not on PATH to fetch it")
+    said = run_cmd(["with-secrets", s.credentials, "sh", "-c", 'for n; do printenv "$n" || echo; done', "sh", *s.variables], f"fetching the {s.company} key")
+    got = dict(zip(s.variables, said.splitlines()))
+    if s.missing(got):
+        raise Failed(f"with-secrets {s.credentials} gave no {', '.join(s.missing(got))}")
+    return s.filled(got)
