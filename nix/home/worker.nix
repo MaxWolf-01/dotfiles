@@ -49,6 +49,8 @@ let
     runtimeInputs = with pkgs; [
       bash coreutils findutils gawk git gnugrep gnused procps systemd tmux util-linux
       osConfig.virtualisation.docker.rootless.package
+      # A worker user has no checkout of this repo to run it from.
+      (writeScriptBin "stale-caches" (builtins.readFile ../../bin/stale-caches))
     ];
     text = builtins.readFile ./worker-leftovers.sh;
   };
