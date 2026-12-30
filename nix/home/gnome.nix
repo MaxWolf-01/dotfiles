@@ -198,7 +198,7 @@
       name = "Dictate";
       command = let home = config.home.homeDirectory; in
         "env PATH=${home}/.nix-profile/bin:${home}/.local/bin:${home}/bin:/usr/local/bin:/usr/bin:/bin ${home}/bin/dictate toggle";
-      binding = "<Primary><Alt>space";
+      binding = "<Primary><Super>space";
     };
 
     # ibus lives under /desktop/ibus/, not /org/freedesktop/ibus/.
