@@ -19,7 +19,9 @@ without it a project gets transcript, notes and page, and slides where a video i
 
 A project's time is the clock with the gaps taken out: its recordings and stretches are laid
 where the clock puts them, time in which none ran is cut, and where two overlap their audio
-is mixed. Recordings are found with `rec path`, and nothing else here knows where they are.
+is mixed. A recording that took the computer's sound too has its two sides transcribed apart, each paid
+for by the hour: every word of the microphone's is `me`'s, and the voices of the computer's side are told apart
+like any others. Recordings are found with `rec path`, and nothing else here knows where they are.
 
 Beside project.toml, make writes conversation.json, analysis.json, clean.json, figures.json and
 slides/, <folder>.md, analysis.md, clean.md, report.html and audio.opus, and in cache/ what
@@ -43,7 +45,7 @@ import subprocess
 import tempfile
 import tomllib
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from scribe import clean as clean_step
@@ -52,8 +54,9 @@ from scribe import people as people_store
 from scribe import voices as voices_step
 from scribe import words as words_step
 from scribe.common import LOG, Failed, Progress, encode, hms, read_json, recording_date, run_cmd, sha256_of, slug, write_json
-from scribe.conversation import labels, people, shape_of, with_surnames
+from scribe.conversation import by_utterance, labels, people, shape_of, with_surnames
 from scribe.page import render_folder
+from scribe.sides import MICROPHONE
 from scribe.services import DEFAULT, UNNAMED, fetch_secrets, service
 
 
@@ -70,7 +73,7 @@ SLIDES = Path(__file__).resolve().parent / "slides.py"
 
 
 class Entry:
-    """One line of `recordings`: the recording, its audio, and the clock times it is cut to."""
+    """One line of `recordings`, or one side of it: the recording, its audio, and the clock times it is cut to."""
 
     id: str
     audio: list
@@ -79,6 +82,8 @@ class Entry:
     span: tuple[float, float] | None = None
     pieces: list = field(default_factory=list)
     """(clock from, clock to, file, seconds into the file) for every stretch of a file the entry holds."""
+    side: str | None = None
+    """Which channel its audio is, in a recording that took the computer's sound too."""
 
 
 def make(folder: Path, again: list[str] = (), audio: Path | None = None, video: Path | None = None, model: str = "opus",
@@ -242,9 +247,10 @@ class Make:
             self.progress.say("made " + ", ".join(self.ran))
 
     def voices_key(self) -> str:
-        v = read_verdicts(self.folder)
-        return digest(read_json(self.folder / "cache" / "words.json"), self.p.get("people", []), self.p.get("context", ""),
-                      *([v] if v else []))  # a project with none keeps the key it had before verdicts
+        v, words = read_verdicts(self.folder), read_json(self.folder / "cache" / "words.json")
+        two_sided = any(w.get("speaker_id") == MICROPHONE for w in words["words"])
+        return digest(words, self.p.get("people", []), self.p.get("context", ""),
+                      *([v] if v else []), *([self.p.get("me", "")] if two_sided else []))  # what is absent leaves the key as it was before there was such a thing
 
     def reckon(self) -> None:
         """After a rename: the conversation as it is now is what the notes and the clean-up are made from."""
@@ -267,7 +273,7 @@ class Make:
             merged = {**got, "stretches": []}
         else:
             entries = self.entries()
-            got = [self.words_of(e.id + (f"#{e.clock[0]:%H%M}-{e.clock[1]:%H%M}" if e.clock else ""), e.audio, e.running, e.span) for e in entries]
+            got = [self.words_of(e.id + (f"#{e.clock[0]:%H%M}-{e.clock[1]:%H%M}" if e.clock else "") + (f" {e.side}" if e.side else ""), e.audio, e.running, e.span) for e in entries]
             merged = self.merge(entries, got)
         if not out.exists() or read_json(out) != merged:
             write_json(out, merged)
@@ -311,7 +317,7 @@ class Make:
 
     def entries(self) -> list[Entry]:
         if not hasattr(self, "_entries"):
-            self._entries = [self.entry(x) for x in self.p["recordings"]]
+            self._entries = [e for x in self.p["recordings"] for e in sides_of(self.entry(x))]
         return self._entries
 
     def entry(self, line: str) -> Entry:
@@ -359,15 +365,18 @@ class Make:
             stretches.append({"at": round(at, 3), "seconds": round((hi - lo).total_seconds(), 3), "clock": lo.isoformat(timespec="milliseconds")})
             at += (hi - lo).total_seconds()
 
-        words = []
+        spoken = []
         for n, (e, w) in enumerate(zip(entries, got)):
+            words = []
             for x in w["words"]:
                 f = next((a for a in reversed(e.audio) if a.at <= x["start"]), e.audio[0])
                 c = dt.datetime.fromisoformat(f.clock) + dt.timedelta(seconds=x["start"] - f.at)
                 s = project_time(stretches, c)
                 words.append({**x, "start": round(s, 3), "end": round(s + x["end"] - x["start"], 3),
-                              **({"speaker_id": f"r{n + 1}:{x.get('speaker_id')}"} if len(entries) > 1 else {})})
-        words.sort(key=lambda x: x["start"])
+                              **({"speaker_id": MICROPHONE} if e.side == MICROPHONE else
+                                 {"speaker_id": f"r{n + 1}:{x.get('speaker_id')}"} if len(entries) > 1 else {})})
+            spoken.append(words)
+        words = by_utterance(spoken) if any(e.side for e in entries) else sorted((x for one in spoken for x in one), key=lambda x: x["start"])
         for st in stretches:
             st["recording"] = next(e.id for e in entries for lo, hi, *_ in e.pieces if lo <= dt.datetime.fromisoformat(st["clock"]) < hi)
         lang = next((w["language"] for w in got if w.get("language")), None)
@@ -384,12 +393,14 @@ class Make:
             raise Failed("this step has to hear the talk, whose audio is gone: give it again with --audio FILE")
         return audio
 
-    def cut(self, a: float, b: float, to: Path) -> None:
-        """Seconds a to b of the audio the conversation's times refer to, as 16 kHz mono WAV at `to`."""
+    def cut(self, a: float, b: float, to: Path, microphone: bool) -> None:
+        """Seconds a to b of the audio the conversation's times refer to, as 16 kHz mono WAV at `to`: of the
+        microphone's side of calls, or of everything else."""
         if self.p.get("url"):
             words_step.pcm(self.talk_file(), a, b, to, fmt="wav")
         else:
-            build_audio(self.entries(), read_json(self.folder / "cache" / "words.json")["stretches"], to, a, b)
+            build_audio([e for e in self.entries() if (e.side == MICROPHONE) == microphone],
+                        read_json(self.folder / "cache" / "words.json")["stretches"], to, a, b)
 
     def opus(self) -> None:
         """audio.opus, the audio the page plays, made once from the project's audio."""
@@ -559,6 +570,14 @@ def subprocess_in(cwd: Path, cmd: list[str]) -> str:
     return r.stdout
 
 
+def sides_of(entry: Entry) -> list[Entry]:
+    """The entry, or where its recording took the computer's sound too, one entry for each side."""
+    channels = read_json(entry.audio[0].path.parent / "recording.json").get("channels", [])
+    return [replace(entry, side=side, audio=[replace(a, channel=n) for a in entry.audio],
+                    pieces=[(lo, hi, replace(a, channel=n), off) for lo, hi, a, off in entry.pieces])
+            for n, side in enumerate(channels)] or [entry]
+
+
 def project_time(stretches: list[dict], clock: dt.datetime) -> float:
     """Seconds into the project of a clock time, as the stretches lay the clock out."""
     for st in reversed(stretches):
@@ -603,7 +622,7 @@ def build_audio(entries: list[Entry], stretches: list[dict], out: Path, frm: flo
                 lst.write_text("".join("file '" + str(a.path).replace("'", "'\\''") + "'\n" for a, _, _ in files))
                 inputs.append(lst)
                 graph.append(f"[{k}:a:0]atrim=start={files[0][1]:.6f}:duration={end - s:.6f},asetpts=N/SR/TB,"
-                             f"aresample=16000,aformat=sample_fmts=fltp:channel_layouts=mono[r{k}]")
+                             f"{'' if e.audio[0].channel is None else words_step.only(e.audio[0].channel) + ','}aresample=16000,aformat=sample_fmts=fltp:channel_layouts=mono[r{k}]")
                 parts.append(f"[r{k}]")
                 at = end
             if parts:

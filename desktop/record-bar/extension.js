@@ -37,7 +37,7 @@ const PATH = [
 // The house style's tooltip delays.
 const HOVER_MS = 750;
 const FOCUS_MS = 500;
-const COSTS = 'Makes the transcript, notes and a report.\nThe transcription is paid by the hour, and once.';
+const COSTS = 'Makes the transcript, notes and a report.\nThe transcription is paid by the hour, and once; each side of a call counts.';
 
 const RecordBar = GObject.registerClass(
 class RecordBar extends PanelMenu.Button {
@@ -61,6 +61,9 @@ class RecordBar extends PanelMenu.Button {
         this._dictate.connect('clicked', () => this._toggleDictation());
         [this._record, this._recordIcon, this._recordText] = stateButton();
         this._record.connect('clicked', () => this._rec(this._state ? 'stop' : 'start'));
+        // Lit while a recording takes the computer's sound too, amber until the computer played any; dim while one does not.
+        this._call = iconButton('audio-headphones-symbolic');
+        this._call.connect('clicked', () => this._rec('start', '--computer'));
         this._pause = iconButton('media-playback-pause-symbolic');
         this._pause.connect('clicked', () => this._rec(this._state?.state === 'recording' ? 'pause' : 'resume'));
         this._open = iconButton('view-list-symbolic');
@@ -71,6 +74,7 @@ class RecordBar extends PanelMenu.Button {
             [this._cancel, () => 'Cancel\nNothing is sent; the sound is kept.'],
             [this._dictate, () => this._dictationHint()],
             [this._record, () => this._state ? `Stop\n${describe(this._state)}` : 'Record from the best microphone plugged in'],
+            [this._call, () => 'Record a call, with headphones on\nThe microphone, and apart from it what the computer plays.'],
             [this._pause, () => this._pause.accessible_name],
             [this._open, () => 'Latest dictations, to copy, and recordings, to transcribe and share'],
         ])
@@ -261,6 +265,10 @@ class RecordBar extends PanelMenu.Button {
         this._recordIcon.icon_name = state ? 'media-playback-stop-symbolic' : 'audio-input-microphone-symbolic';
         this._recordText.text = !state ? '' : look === 'trouble' ? troubleOf(state) : length(state.seconds);
         this._recordText.visible = state !== null;
+        const both = ['heard', 'unheard'].includes(state?.computer);
+        this._call.accessible_name = !state ? 'Record a call' : both ? 'The computer\'s sound is recorded too' : 'The computer\'s sound is not recorded';
+        this._call.style_class = `record-bar-button${both ? ` record-bar-both-${state.computer}` : ''}`;
+        this._call.reactive = this._call.can_focus = !state;
         const goes = !state || state.state === 'recording';
         this._pause.child.icon_name = goes ? 'media-playback-pause-symbolic' : 'media-playback-start-symbolic';
         this._pause.accessible_name = goes ? 'Pause' : 'Resume';
@@ -268,13 +276,13 @@ class RecordBar extends PanelMenu.Button {
         this._showHint();
     }
 
-    _rec(verb) {
+    _rec(verb, ...options) {
         // The recorder says it stopped a moment before the stop returns: a click then is still that stop's.
         if (this._running === verb || (this._running === 'stop' && verb === 'start'))
             return;
         this._running = verb;
         pulse(this._record, true);
-        run(['rec', verb], this._cancellable, (ok, _output, errors) => {
+        run(['rec', verb, ...options], this._cancellable, (ok, _output, errors) => {
             if (this._running === verb) {
                 this._running = null;
                 pulse(this._record, false);
@@ -594,15 +602,15 @@ function lookOf(state) {
         return 'idle';
     if (state.state === 'paused')
         return 'paused';
-    return state.state === 'recording' && !state.silent ? 'recording' : 'trouble';
+    return state.state === 'recording' && !state.silent && state.computer !== 'lost' ? 'recording' : 'trouble';
 }
 
-function troubleOf({state, muted}) {
-    return {'microphone-gone': 'no microphone', 'ffmpeg-failed': 'not saving'}[state] ?? (muted ? 'muted' : 'no sound');
+function troubleOf({state, silent, muted}) {
+    return {'microphone-gone': 'no microphone', 'ffmpeg-failed': 'not saving'}[state] ?? (muted ? 'muted' : silent ? 'no sound' : 'one side only');
 }
 
 function describe(state) {
-    const so_far = `${length(state.seconds)} so far, from ${state.microphone}`;
+    const so_far = `${length(state.seconds)} so far, from ${state.microphone}${state.computer ? ' and the computer' : ''}`;
     switch (state.state) {
     case 'paused':
         return `Paused, ${so_far}`;
@@ -611,8 +619,12 @@ function describe(state) {
     case 'ffmpeg-failed':
         return `ffmpeg stopped writing: is the disk full?\n${so_far}`;
     }
-    if (!state.silent)
-        return `Recording, ${so_far}`;
+    if (!state.silent) {
+        return {
+            lost: `The computer's sound is no longer recorded: pause and resume take it again\n${so_far}`,
+            unheard: `Recording, ${so_far}\nThe computer has played nothing yet`,
+        }[state.computer] ?? `Recording, ${so_far}`;
+    }
     return `${state.muted ? 'The microphone is muted: pause and resume unmute it' : 'The microphone sends no sound'}\n${so_far}`;
 }
 

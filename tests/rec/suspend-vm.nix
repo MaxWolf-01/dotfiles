@@ -15,6 +15,7 @@ let
     fileset = lib.fileset.unions [
       ../../bin/rec
       ../../scribe/microphones.py
+      ../../scribe/sides.py
       ../check.py
       ./fake-bin/canberra-gtk-play
       ./fake-bin/notify
@@ -32,6 +33,8 @@ pkgs.testers.runNixOSTest {
     # virtiofs, which a test VM mounts its store and its shares over, refuses to suspend.
     virtualisation.useNixStoreImage = true;
     virtualisation.sharedDirectories = pkgs.lib.mkForce { };
+    # Python's manual, which the system would build along, does not build in the pinned nixpkgs.
+    documentation.enable = false;
     # On the clock source a test VM picks, acpi_pm, no timer fires after the wake.
     boot.kernelParams = pkgs.lib.mkAfter [ "clocksource=kvm-clock" ];
     users.users.max = { isNormalUser = true; uid = 1000; };

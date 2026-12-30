@@ -56,6 +56,28 @@ def stretches(words: list[dict], by: str = "spk", max_gap: float = 1.0) -> list[
     return out
 
 
+PAUSE = 0.6
+"""Seconds of silence that end an utterance."""
+
+
+def by_utterance(spoken: list[list[dict]]) -> list[dict]:
+    """The words of several streams heard at once, as a transcription gives them, in one order: an utterance, up to a
+    sentence's end or a pause, stays whole where another stream speaks into it, which then follows it."""
+    keyed = []
+    for words in spoken:
+        begun, last, gap = 0.0, None, []
+        for x in words:
+            if x["type"] == "spacing":
+                gap.append(x)
+                continue
+            if (last is None or x["start"] - last["end"] > PAUSE or x.get("speaker_id") != last.get("speaker_id")
+                    or SENTENCE_END.search(last["text"])):
+                begun = x["start"]
+            keyed += [(begun, y) for y in (*gap, x)]
+            last, gap = x, []
+    return [x for _, x in sorted(keyed, key=lambda k: k[0])]
+
+
 def talking_time(runs: list[dict]) -> dict[str, float]:
     total: dict[str, float] = {}
     for st in runs:

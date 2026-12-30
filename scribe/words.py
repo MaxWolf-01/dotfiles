@@ -4,10 +4,10 @@ Every response paid for is kept in $XDG_DATA_HOME/scribe/transcriptions/, one fi
 request, named by the audio it covers:
 
     {"files": [{"sha256", "seconds"}], "start": float, "end": float,
-     "at": "ISO 8601", "request": {"service", "model", ...}, "response": {...}}
+     "channel"?: int, "at": "ISO 8601", "request": {"service", "model", ...}, "response": {...}}
 
 `files` is the run of audio files the request's audio was cut from, by their content;
-`start` and `end` are seconds from the start of the first of them. Audio is found again by
+`start` and `end` are seconds from the start of the first of them; `channel` is there where one channel of them was sent alone. Audio is found again by
 those hashes, wherever it is kept and under whatever name, so no second of it is sent to one service
 twice. `response` is as the service gave it; `scribe/services.py` reads it.
 A piece of a recording that still runs ends at a quiet moment, never inside a word.
@@ -47,6 +47,8 @@ class Audio:
     clock: str | None = None
     at: float = 0.0
     """Seconds of the input before this file."""
+    channel: int | None = None
+    """The one channel of the file that is meant; without it, all of them mixed."""
 
 
 def store() -> Path:
@@ -160,7 +162,7 @@ def placed(audio: list[Audio], by: str) -> list[dict]:
     for i, x in enumerate(audio):
         for f in store().glob(f"{x.sha256}-*.json") if store().is_dir() else []:
             r = read_json(f)
-            if service_of(r) != by:
+            if service_of(r) != by or r.get("channel") != x.channel:
                 continue
             run = [y["sha256"] for y in r["files"]]
             if [y.sha256 for y in audio[i : i + len(run)]] != run:
@@ -182,8 +184,14 @@ def pcm(audio: list[Audio], a: float, b: float, to: Path, fmt: str = "flac") -> 
         lst = Path(tmp) / "files.txt"
         lst.write_text("".join(f"file '{str(x.path).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'\n" for x in audio))
         run_cmd(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-ss", f"{a:.3f}", "-t", f"{b - a:.3f}",
+                 *(["-af", only(audio[0].channel)] if audio[0].channel is not None else []),
                  "-map", "0:a:0", "-vn", "-ac", "1", "-ar", str(RATE), "-sample_fmt", "s16", "-c:a", "flac" if fmt == "flac" else "pcm_s16le",
                  str(to)], "cutting the audio")
+
+
+def only(channel: int) -> str:
+    """ffmpeg's filter that leaves this channel."""
+    return f"pan=mono|c0=c{channel}"
 
 
 def quiet_end(audio: list[Audio], a: float, b: float) -> float:
@@ -258,6 +266,7 @@ def request(audio: list[Audio], a: float, b: float, language: str, keyterms: lis
     run_of = audio[first : last + 1]
     start, now = a - audio[first].at, dt.datetime.now().astimezone().isoformat(timespec="milliseconds")
     record = {"files": [{"sha256": x.sha256, "seconds": x.seconds} for x in run_of], "start": round(start, 3), "end": round(b - audio[first].at, 3),
+              **({"channel": audio[first].channel} if audio[first].channel is not None else {}),
               "at": now, "request": {"service": by, "model": asked.model, "transcription_id": body.get("transcription_id"), "bytes": total, "seconds": round(time.monotonic() - started, 1),
                                      "audio_seconds": round(b - a, 3), "keyterms": terms, "headers": headers}, "response": body}
     write_json(store() / f"{audio[first].sha256}-{start:.3f}-{int(time.time() * 1000)}.json", record)

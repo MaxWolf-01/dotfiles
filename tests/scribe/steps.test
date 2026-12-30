@@ -117,7 +117,7 @@ class Service(http.server.ThreadingHTTPServer):
                     seconds = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f.name],
                                                    capture_output=True, text=True).stdout)
                 tag = chr(ord("a") + len(self.requests) % 26)
-                self.requests.append({"seconds": seconds, **({"key": handler.headers["Ocp-Apim-Subscription-Key"],
+                self.requests.append({"seconds": seconds, "tones": tones(audio), **({"key": handler.headers["Ocp-Apim-Subscription-Key"],
                                                               "definition": json.loads(form["definition"])} if mai else {})})
                 words = []
                 for k in range(int(seconds)):
@@ -217,6 +217,15 @@ class Work:
         (folder / "recording.json").write_text(json.dumps({
             "id": rid, "machine": "test", "microphone": None, "start": start.isoformat(timespec="milliseconds"),
             "end": None if running else at.isoformat(timespec="milliseconds"), "files": files}))
+        return folder
+
+    def call(self, rid: str, start: dt.datetime, seconds: float) -> Path:
+        """A recording that took the computer's sound too, as rec writes one: 500 Hz in the microphone's channel, 800 Hz in the computer's."""
+        folder = self.recording(rid, start, [seconds])
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"sine=frequency=500:duration={seconds}", "-f", "lavfi", "-i",
+                        f"sine=frequency=800:duration={seconds}", "-filter_complex", "amerge=inputs=2", "-ac", "2", "-ar", "48000", str(folder / "0001.flac")], check=True)
+        said = json.loads((folder / "recording.json").read_text())
+        (folder / "recording.json").write_text(json.dumps({**said, "channels": ["microphone", "computer"]}))
         return folder
 
     def project(self, name: str, toml: str, service: str = "elevenlabs") -> Path:
@@ -392,6 +401,73 @@ def audio(w: Work) -> None:
     want = [{500}] * 6 + [{500, 800}] * 4 + [{800}] * 6 + [{1200}] * 5
     wrong = [(k, sorted(h), sorted(x)) for k, (h, x) in enumerate(zip(heard, want)) if h != x]
     expect(not wrong, f"(second, tones heard, tones recorded then): {wrong}")
+
+
+def tones(audio: bytes) -> set[int]:
+    """Which of the tones the recordings of calls are made of the audio holds."""
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", "pipe:0", "-t", "1", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"], input=audio, capture_output=True).stdout
+    loud = {hz: tone_power(memoryview(raw).cast("h"), hz) for hz in (500, 800)}
+    return {hz for hz, p in loud.items() if p > max(loud.values()) / 20}
+
+
+BY_SIDE_STUB = r"""#!/usr/bin/env python3
+# The voice fingerprint model on a call: whatever holds the microphone's tone sounds like max, as he does where he talks over the
+# others; the computer's side alone sounds as $SCRIBE_TEST_VOICES says.
+import io, json, os, subprocess, sys
+sys.path.insert(0, os.environ["SCRIBE_TEST_DIR"])
+from steps import tones
+ask = sys.stdin.read()
+if 500 in tones(open(json.loads(ask)["audio"], "rb").read()):
+    os.environ["SCRIBE_TEST_VOICES"] = os.environ["SCRIBE_TEST_MAX"]
+sys.exit(subprocess.run([os.environ["SCRIBE_TEST_LABELS"]], input=ask, text=True).returncode)
+"""
+
+
+@prop("a recording with the computer's sound makes one transcript: the microphone's words are all of `me`, the others are told apart by "
+      "their own side's sound, each side is paid for once, and the page plays both")
+def both_sides(w: Work) -> None:
+    w.call("call", DAY.replace(hour=9), 60.0)
+    stub, alone, lone = w.root / "by-side.py", w.root / "voices-call.json", w.root / "voices-max.json"
+    stub.write_text(BY_SIDE_STUB)
+    stub.chmod(0o755)
+    (w.root / "steps.py").symlink_to(Path(__file__).resolve())
+    alone.write_text(json.dumps([[k, k + 1, "bea" if k // 5 % 2 else "ann"] for k in range(60)]))
+    lone.write_text(json.dumps([[0, 60, "moritz"]]))
+    env = {"XDG_DATA_HOME": str(w.root / "data-call"), "SCRIBE_EMBED": str(stub), "SCRIBE_TEST_LABELS": str(FIXTURE / "embed-by-label.py"), "SCRIBE_TEST_DIR": str(w.root),
+           "SCRIBE_TEST_VOICES": str(alone), "SCRIBE_TEST_MAX": str(lone), "SCRIBE_TEST_NAMES": json.dumps({"r2:speaker_0": "Ann", "r2:speaker_1": "Bea"})}
+    toml = 'recordings = ["call"]\nme = "%s"\nwant = ["transcript"]\n'
+    out = w.project("call", toml % "Moritz")
+
+    def said_by() -> dict[str, set[str]]:
+        """Who the words of each request are given to."""
+        conv = json.loads((out / "conversation.json").read_text())
+        expect(len(conv["words"]) == 120, f"{len(conv['words'])} words of the 120 said are there")
+        name, by = {sp["id"]: sp["name"] for sp in conv["speakers"]}, {}
+        for x in conv["words"]:
+            by.setdefault(x["w"].strip()[0], set()).add(name[x["spk"]])
+        return by
+
+    mark = w.mark()
+    w.scribe("make", str(out), env=env)
+    calls, sent = w.since(mark)
+    expect([r["tones"] for r in sent] == [{500}, {800}], f"the requests held the tones {[r['tones'] for r in sent]}, not one side each")
+    asked = [c for c in calls if c.startswith("claude")]
+    expect(asked == ["claude names r2:speaker_0 r2:speaker_1"], f"Claude was asked {asked}, and `me` needs no asking")
+    first = ord("a") + mark[1] % 26
+    mine, theirs = chr(first), chr(ord("a") + (mark[1] + 1) % 26)
+    expect(said_by() == {mine: {"Moritz"}, theirs: {"Ann", "Bea"}}, f"the words of each request are said by {said_by()}")
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out / "audio.opus"), "-f", "flac", "-"], capture_output=True).stdout
+    expect(tones(raw) == {500, 800}, f"the page's audio holds {tones(raw)}")
+
+    # Known by voice, he is himself by the name project.toml gives, and nobody on the other side is taken for him.
+    w.scribe("rename", str(out), "Moritz", env=env)
+    mark = w.mark()
+    made = w.scribe("make", str(out), "--again", "voices", env=env).stderr
+    expect(said_by() == {mine: {"Moritz"}, theirs: {"Ann", "Bea"}} and "Moritz (moritz)" in made, f"known by voice, {said_by()}, and make ended {made[-300:]}")
+    (out / "project.toml").write_text(toml % "Kim" + 'service = "elevenlabs"\n')
+    w.scribe("make", str(out), env=env)
+    expect(said_by() == {mine: {"Kim"}, theirs: {"Ann", "Bea"}}, f"with another `me`, {said_by()}")
+    expect(not w.since(mark)[1], "making it again paid again")
 
 
 def tone_power(samples, hz: float, rate: int = 8000) -> float:
