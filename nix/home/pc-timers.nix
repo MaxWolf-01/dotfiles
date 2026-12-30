@@ -504,7 +504,8 @@ in
   # --- mx's whole slow check, on xmg19 ---
   # Runs only when something landed since the last run; a failure becomes an open ticket of the
   # agents repo: `tools/nightly_check.ts --help`. Here because pc is up all night, reaches xmg19
-  # and holds the tracker, which xmg19 does not. uv runs the tracker, jq builds bin/run-log's line.
+  # and holds the tracker, which xmg19 does not. uv runs the tracker, mx/bin is where the agent
+  # repo's hooks find it to push the ticket, jq builds bin/run-log's line.
 
   systemd.user.services.nightly-check = {
     Unit = {
@@ -516,7 +517,7 @@ in
       Type = "oneshot";
       TimeoutStartSec = "4h"; # past the 3 h the check may take there
       Environment = [
-        "PATH=${lib.makeBinPath (with pkgs; [ bash bun coreutils git jq openssh uv ])}"
+        "PATH=${agents}/mx/bin:${lib.makeBinPath (with pkgs; [ bash bun coreutils git jq openssh uv ])}"
         "SSH_AUTH_SOCK=${sshAuthSock}"
       ];
       ExecStart = "${agents}/tools/nightly_check.ts --host agent-hl@xmg19 --run-log ${dotfiles}/bin/run-log";
