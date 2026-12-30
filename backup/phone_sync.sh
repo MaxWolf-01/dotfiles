@@ -11,7 +11,7 @@
 set -uo pipefail
 
 PHONE_HOST="phone"
-DEST="/home/max/data/phone"
+DEST="${PHONE_SYNC_DEST:-/home/max/data/phone}"
 
 # Reached relative to this script, not through PATH: the systemd unit pins its
 # own PATH and it does not carry ~/bin.

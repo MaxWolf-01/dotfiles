@@ -12,7 +12,6 @@ set -uo pipefail
 # own PATH and it does not carry ~/bin. The unit also runs sandboxed, so
 # nix/nixos/pc/youtube-download.nix has to bind this path in.
 run_log_bin="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../bin/run-log"
-[ -n "${RUN_LOG_OUTPUT:-}" ] || exec "$run_log_bin" exec youtube-download -- "$0" "$@"
 
 # Recording the run must never decide whether the download succeeded: run-log
 # explains itself on stderr and the download carries on.
@@ -29,6 +28,7 @@ if [ -z "$playlist_file" ] || [ -z "$output_dir" ]; then
     echo "Example: https://youtube.com/playlist?list=XXX|audio|MusicPlaylist"
     exit 1
 fi
+[ -n "${RUN_LOG_OUTPUT:-}" ] || exec "$run_log_bin" exec youtube-download -- "$0" "$@"
 
 if [ ! -f "$playlist_file" ]; then
     echo "Playlist file not found: $playlist_file"
