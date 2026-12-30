@@ -205,7 +205,7 @@ pkgs.testers.runNixOSTest {
         asks_only("kept", "starter", "early", "late", "latest")
 
     with subtest("a sudo in a new session of that tmux asks the login that opened the session"):
-        login("visitor", f"tmux new-session -s visit {shlex.quote(sudo_once('visit') + '; sleep infinity')}")
+        login("visitor", f"tmux new-session -d -s visit {shlex.quote(sudo_once('visit') + '; sleep infinity')}; sleep infinity")
         asks_only("visit", "visitor", "starter", "early", "late", "latest")
 
     with subtest("once the login that started a tmux has ended, a sudo in it asks the newest one still open"):
