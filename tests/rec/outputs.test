@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+# tier: full-path (PipeWire and WirePlumber, with outputs made up)
+"""Record what a real PipeWire plays with `rec start --computer`, while the output changes and goes away. Run it directly.
+
+PipeWire and WirePlumber run here on a session bus and a runtime directory of their own, with two outputs and a silent
+microphone. A tone played into the default output is in the computer's channel, whichever output that is by then.
+"""
+
+import array
+import json
+import math
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from stage import FAKES, RATE  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from check import BIN, check, finish, needs, until, uv_homes  # noqa: E402
+
+needs("ffmpeg", "ffprobe", "pipewire", "wireplumber", "pw-record", "pw-play", "pw-cli", "wpctl", "dbus-run-session")
+if "REC_OUTPUTS_BUS" not in os.environ:
+    os.execvpe("dbus-run-session", ["dbus-run-session", "--", sys.executable, __file__], {**os.environ, "REC_OUTPUTS_BUS": "1"})
+
+tmp = tempfile.TemporaryDirectory()
+root = Path(tmp.name)
+for name in ("run", "bin", "home"):
+    (root / name).mkdir(mode=0o700)
+for fake in ("canberra-gtk-play", "notify", "systemd-inhibit", "systemd-run", "tmux"):
+    (root / "bin" / fake).symlink_to(FAKES / fake)
+env = {**os.environ, **uv_homes(), "PATH": f"{root / 'bin'}:{os.environ['PATH']}", "HOME": str(root / "home"), "XDG_RUNTIME_DIR": str(root / "run"),
+       "XDG_DATA_HOME": str(root / "data"), "XDG_STATE_HOME": str(root / "state"), "XDG_CONFIG_HOME": str(root / "config"),
+       "FAKE_NOTIFY_LOG": str(root / "notify.log")}
+env.pop("TMUX_PANE", None)
+
+
+def run(*args: str) -> str:
+    return subprocess.run(args, env=env, capture_output=True, text=True, timeout=60).stdout
+
+
+def node(name: str) -> str | None:
+    """PipeWire's number for a node, once WirePlumber lists it."""
+    found = [o for o in json.loads(run("pw-dump") or "[]") if ((o.get("info") or {}).get("props") or {}).get("node.name") == name]
+    return str(found[0]["id"]) if found and run("wpctl", "get-volume", str(found[0]["id"])) else None
+
+
+def add(name: str, kind: str) -> None:
+    run("pw-cli", "create-node", "adapter", f"{{ factory.name=support.null-audio-sink node.name={name} node.description={name} "
+                                            f"media.class={kind} object.linger=true audio.position=[FL FR] }}")
+    until(lambda: node(name), f"{name} to be there")
+
+
+def play(hz: int) -> None:
+    run("ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"sine=f={hz}:r={RATE}:d=1", str(root / "tone.wav"))
+    run("pw-play", str(root / "tone.wav"))
+
+
+def heard(samples: array.array) -> list[int]:
+    """The tones in the order they sound, each named once, from a tenth of a second at a time."""
+    def power(part, hz: int) -> float:
+        return abs(sum(s * complex(math.cos(x := 2 * math.pi * hz * k / RATE), math.sin(x)) for k, s in enumerate(part)))
+
+    found = []
+    for at in range(0, len(samples) - RATE // 10, RATE // 10):
+        part = samples[at : at + RATE // 10]
+        if max(map(abs, part)) > 100:
+            loudest = max(TONES, key=lambda hz: power(part, hz))
+            found += [loudest] if not found or found[-1] != loudest else []
+    return found
+
+
+TONES = (400, 700, 1100)
+logs = (root / "pipewire.log").open("w")
+daemons = [subprocess.Popen(["pipewire"], env=env, stdout=logs, stderr=logs)]
+try:
+    until(lambda: (root / "run" / "pipewire-0").exists(), "PipeWire to start")
+    daemons.append(subprocess.Popen(["wireplumber"], env=env, stdout=logs, stderr=logs))
+    until(lambda: "WirePlumber" in run("wpctl", "status"), "WirePlumber to start")
+    add("speakers", "Audio/Sink")
+    add("headphones", "Audio/Sink")
+    add("mic", "Audio/Source")
+    run("wpctl", "set-default", node("speakers"))
+    check("it records the microphone and the computer", True, "from mic and the computer" in run(str(BIN / "rec"), "start", "--computer"))
+    play(TONES[0])
+    run("wpctl", "set-default", node("headphones"))
+    play(TONES[1])
+    run("pw-cli", "destroy", node("headphones"))
+    until(lambda: node("headphones") is None, "the headphones to be gone")
+    play(TONES[2])
+    check("the computer's sound was heard", "heard", json.loads(run(str(BIN / "rec"), "status", "--json"))["computer"])
+    run(str(BIN / "rec"), "stop")
+    [recording] = json.loads(run(str(BIN / "rec"), "ls", "--json"))
+    raw = b"".join(subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(root / "data" / "recordings" / recording["id"] / f["file"]),
+                                   "-f", "s16le", "-"], capture_output=True).stdout for f in recording["files"])
+    both = array.array("h", raw)
+    check("what the default output played is in the computer's channel, across its change and its going away", list(TONES), heard(both[1::2]))
+    check("and none of it in the microphone's", [], heard(both[0::2]))
+finally:
+    run(str(BIN / "rec"), "stop")
+    for daemon in reversed(daemons):
+        daemon.send_signal(signal.SIGTERM)
+        daemon.wait(10)
+finish()

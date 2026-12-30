@@ -15,6 +15,7 @@ let
     fileset = lib.fileset.unions [
       ../../bin/rec
       ../../scribe/microphones.py
+      ../../scribe/sides.py
       ../check.py
       ./fake-bin/canberra-gtk-play
       ./fake-bin/notify

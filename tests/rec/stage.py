@@ -80,6 +80,8 @@ class Stage:
             "FAKE_NOTIFY_LOG": str(self.notified),
             "FAKE_MIC_GONE": str(self.gone),
             "FAKE_MIC_SENDS": str(self.root / "mic-sends"),
+            "FAKE_COMPUTER_SENDS": str(self.root / "computer-sends"),
+            "FAKE_COMPUTER_GONE": str(self.root / "computer-gone"),
             "REC_FILE_SECONDS": str(file_seconds),
             "TZ": "Europe/Berlin",
         }

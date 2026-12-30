@@ -1,4 +1,5 @@
-"""The microphones PipeWire has: which is best, whether it is muted, and its sound. `rec` and `dictate` record with it."""
+"""The microphones PipeWire has: which is best, whether it is muted, and its sound; and the sound the computer plays.
+`rec` and `dictate` record with it."""
 
 import ctypes
 import json
@@ -89,6 +90,16 @@ def capture(microphone: str, rate: int) -> subprocess.Popen:
     return subprocess.Popen(
         ["pw-record", "--target", microphone, "-P", "{ node.dont-fallback = true, node.dont-reconnect = true }",
          "--rate", str(rate), "--channels", "1", "--format", "s16", "--raw", "-"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, preexec_fn=die_with_parent,
+    )
+
+
+def capture_computer(rate: int) -> subprocess.Popen:
+    """pw-record, printing what the computer plays as 16-bit mono samples until it gets SIGINT.
+
+    With no target, WirePlumber moves it along whenever the default output changes; while there is no output, it prints nothing."""
+    return subprocess.Popen(
+        ["pw-record", "-P", "{ stream.capture.sink = true }", "--rate", str(rate), "--channels", "1", "--format", "s16", "--raw", "-"],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, preexec_fn=die_with_parent,
     )
 
