@@ -14,12 +14,18 @@ A dictation is two files in ~/Documents/dictation/dictate/, named by its start: 
 nothing was heard. A dictation without its text has a .failed file that says why, and `dictate send` sends it again.
 Nothing here deletes a dictation, a cancelled one included.
 
+A text has every word as spoken (the style "verbatim"), or no "um"s and repeated words ("clean"), and is then named
+2026-12-30-150405-123.clean.txt. Unless --style says which, it is clean while the file $XDG_STATE_HOME/dictate/clean
+exists: the switch in the record bar's panel, read as the sound is sent. A dictation can have a text in each style,
+and dictate ls has the one written last.
+
 ~/Documents/dictation/names.txt holds the names and terms the transcription should expect, one a line; they go
 along with every request.
 
 JSON schema (`dictate ls --json`, a list of these):
 
-    {"id": "str", "start": "ISO 8601", "sound": "path", "state": "running|done|failed", "text": "str|null", "why": "str|null"}
+    {"id": "str", "start": "ISO 8601", "sound": "path", "state": "running|done|failed", "text": "str|null",
+     "style": "verbatim|clean|null", "why": "str|null"}
 
 A program follows a dictation by sending "watch" and a newline to the abstract unix socket "dictate:$XDG_RUNTIME_DIR",
 which answers while the dictation listens, with a line of JSON at each change until it ends:
@@ -41,7 +47,7 @@ Examples:
     dictate stop | wl-copy
     dictate ls
     dictate ls --json | jq -r '.[] | select(.state == "failed") | .id'
-    dictate send 2026-12-30-150405-123
+    dictate send 2026-12-30-150405-123 --style clean
 """
 
 import datetime as dt
@@ -68,13 +74,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scribe import microphones  # noqa: E402
 from scribe.common import Failed  # noqa: E402
-from scribe.services import SERVICES, ask_mai, fetch_secrets, mai_text  # noqa: E402
+from scribe.services import SERVICES, Style, ask_mai, fetch_secrets, mai_text  # noqa: E402
 
 MAI = SERVICES["mai"]
 RATE = 16000
 FOLDER = Path.home() / "Documents/dictation/dictate"
 NAMES = FOLDER.parent / "names.txt"
-LOG = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "dictate" / "dictate.log"
+STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "dictate"
+LOG, CLEAN = STATE / "dictate.log", STATE / "clean"
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
 # An abstract socket: it goes when the process does, however it ends, so it is also what says that one listens.
 ADDRESS = "\0dictate:" + RUNTIME
@@ -89,6 +96,9 @@ PATIENCE = 3.0
 class Start:
     """Start listening."""
 
+    style: Style | None = None
+    """The style of its text, whatever the switch says."""
+
 
 @dataclass
 class Stop:
@@ -98,6 +108,9 @@ class Stop:
 @dataclass
 class Toggle:
     """Stop the dictation that listens, or start one: for a single key."""
+
+    style: Style | None = None
+    """The style of the text, whatever the switch says, where this starts one."""
 
 
 @dataclass
@@ -117,10 +130,12 @@ class Ls:
 
 @dataclass
 class Send:
-    """Send a dictation's sound again, and print its text."""
+    """Send a dictation's sound again, and print its text. A text it has in the other style stays."""
 
     id: Annotated[str, tyro.conf.Positional]
     """The dictation's id, as dictate ls lists it."""
+    style: Style | None = None
+    """The style of the text, whatever the switch says."""
 
 
 Command = (
@@ -137,17 +152,17 @@ def main() -> None:
     cmd = tyro.cli(Command, description=__doc__)
     match cmd:
         case Start():
-            start()
+            start(cmd.style)
         case Stop():
             end("stop") or fail("no dictation listens; dictate start starts one")
         case Toggle():
-            end("stop") or start()
+            end("stop") or start(cmd.style)
         case Cancel():
             end("cancel") or fail("no dictation listens")
         case Ls():
             ls(cmd)
         case Send():
-            send(cmd.id)
+            send(cmd.id, cmd.style)
 
 
 def fail(message: str) -> NoReturn:
@@ -158,7 +173,7 @@ def fail(message: str) -> NoReturn:
 # --- the commands
 
 
-def start() -> None:
+def start(style: Style | None) -> None:
     FOLDER.mkdir(parents=True, exist_ok=True)
     LOG.parent.mkdir(parents=True, exist_ok=True)
     reader, writer = os.pipe()
@@ -168,7 +183,7 @@ def start() -> None:
         nothing, log_file = os.open(os.devnull, os.O_RDWR), os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         for stream, to in enumerate((nothing, log_file, log_file)):
             os.dup2(to, stream)
-        listen(writer)
+        listen(writer, style)
         return
     os.close(writer)
     with open(reader) as said:
@@ -222,14 +237,14 @@ def ls(cmd: Ls) -> None:
         print(f"{dim}{d['id']}{plain}\t{said}")
 
 
-def send(id: str) -> None:
+def send(id: str, style: Style | None) -> None:
     sound = FOLDER / f"{id}.flac"
     if not sound.is_file():
         fail(f"no dictation {id}; dictate ls lists them")
     with sound.open("rb") as held:
         if not locks(held.fileno(), fcntl.LOCK_EX):
             fail(f"{id} is listening or being sent already")
-        hand_over(*transcribe(sound, fetched()))
+        hand_over(*transcribe(sound, fetched(), style))
 
 
 # --- a dictation on disk: what is beside its sound says what became of it
@@ -242,15 +257,28 @@ def read(sound: Path) -> dict:
     # Before its files are read: a process that ends in between has written them.
     with sound.open("rb") as f:
         running = not locks(f.fileno(), fcntl.LOCK_SH)
-    text, why = contents(sound.with_suffix(".txt")), contents(sound.with_suffix(".failed"))
+    text, style = latest_text(sound)
+    why = contents(sound.with_suffix(".failed"))
     if running:
-        state, text, why = "running", None, None
+        state, text, style, why = "running", None, None, None
     elif text is not None:
         state, why = "done", None if text else NOTHING
     else:
         state, why = "failed", why or CUT_OFF
     began = dt.datetime.strptime(sound.stem, ID_TIME).astimezone()
-    return {"id": sound.stem, "start": began.isoformat(timespec="milliseconds"), "sound": str(sound), "state": state, "text": text, "why": why}
+    return {"id": sound.stem, "start": began.isoformat(timespec="milliseconds"), "sound": str(sound), "state": state, "text": text, "style": style, "why": why}
+
+
+TEXTS: dict[Style, str] = {"verbatim": ".txt", "clean": ".clean.txt"}
+
+
+def latest_text(sound: Path) -> tuple[str, Style] | tuple[None, None]:
+    """The text written last and its style; an empty one only where the other style has none either."""
+    there = [(path, style) for style, suffix in TEXTS.items() if (path := sound.with_suffix(suffix)).exists()]
+    if not there:
+        return None, None
+    path, style = max(there, key=lambda t: (t[0].stat().st_size > 0, t[0].stat().st_mtime_ns))
+    return path.read_text(), style
 
 
 def contents(path: Path) -> str | None:
@@ -269,9 +297,11 @@ def locks(fd: int, how: int) -> bool:
         return False
 
 
-def keep(sound: Path, text: str | None, why: str | None) -> tuple[str | None, str | None]:
+def keep(sound: Path, text: str | None, why: str | None, style: Style = "verbatim") -> tuple[str | None, str | None]:
     """Writes what became of a dictation beside its sound, whole or not at all, and hands it on, written or not."""
-    to, aside = sound.with_suffix(".failed" if text is None else ".txt"), sound.with_suffix(".part")
+    if text is None and latest_text(sound)[1]:
+        return text, why
+    to, aside = sound.with_suffix(".failed" if text is None else TEXTS[style]), sound.with_suffix(".part")
     try:
         aside.write_text(why if text is None else text)
         aside.replace(to)
@@ -285,7 +315,7 @@ def keep(sound: Path, text: str | None, why: str | None) -> tuple[str | None, st
 # --- listening: one process from a start to its text, told what to do through ADDRESS
 
 
-def listen(starter: int) -> None:
+def listen(starter: int, style: Style | None) -> None:
     def answer(why: str | None) -> None:
         try:
             STARTED.write_text(why or "")
@@ -320,11 +350,13 @@ def listen(starter: int) -> None:
             sound.unlink()
             return answer(f"cannot record: {e}")
         microphones.unmute(microphone, log)
-        Dictation(server, sound, microphone.description, capture, encoder).run(answer)
+        Dictation(server, sound, microphone.description, capture, encoder, style).run(answer)
 
 
 class Dictation:
-    def __init__(self, server: socket.socket, sound: Path, microphone: str, capture: subprocess.Popen, encoder: subprocess.Popen):
+    def __init__(self, server: socket.socket, sound: Path, microphone: str, capture: subprocess.Popen, encoder: subprocess.Popen,
+                 style: Style | None):
+        self.style = style
         self.server, self.sound, self.microphone, self.capture, self.encoder = server, sound, microphone, capture, encoder
         self.watchers: list[socket.socket] = []
         self.told: bytes | None = None
@@ -350,7 +382,7 @@ class Dictation:
             self.tell("done", *keep(self.sound, "", f"{NOTHING}: {self.microphone} sent no sound"))
         else:
             self.tell("waiting")
-            text, why = transcribe(self.sound, secrets.result())
+            text, why = transcribe(self.sound, secrets.result(), self.style)
             if text and not asked:
                 why = f"{self.microphone} went away, so the text ends there"
             self.tell("failed" if text is None else "done", text, why)
@@ -438,13 +470,14 @@ def fetched() -> dict[str, str] | Failed:
         return e
 
 
-def transcribe(sound: Path, secrets: dict[str, str] | Failed) -> tuple[str | None, str | None]:
+def transcribe(sound: Path, secrets: dict[str, str] | Failed, style: Style | None) -> tuple[str | None, str | None]:
     """The sound's text, or None and why there is none; kept either way."""
     import httpx
 
     if isinstance(secrets, Failed):
         return keep(sound, None, str(secrets))
-    url, auth, fields = ask_mai(secrets, "auto", names(), dictated=True)
+    style = style or ("clean" if CLEAN.exists() else "verbatim")
+    url, auth, fields = ask_mai(secrets, "auto", names(), dictated=style)
     began = time.monotonic()
     try:
         with sound.open("rb") as f:
@@ -453,7 +486,7 @@ def transcribe(sound: Path, secrets: dict[str, str] | Failed) -> tuple[str | Non
     except httpx.HTTPError as e:
         return keep(sound, None, f"no answer from {MAI.company} ({type(e).__name__}): is the network up?")
     log(f"{sound.stem}: {MAI.company} answered {r.status_code} after {time.monotonic() - began:.1f} s")
-    return keep(sound, *answered(r.status_code, r.text))
+    return keep(sound, *answered(r.status_code, r.text), style)
 
 
 def answered(status: int, body: str) -> tuple[str | None, str | None]:
