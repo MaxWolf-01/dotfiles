@@ -166,9 +166,11 @@ pkgs.testers.runNixOSTest {
         laptop.succeed(on_laptop(f"job run {job} --tty -- ssh -t pc {shlex.quote('echo open; ' + then)}"))
         logged(job, "open")
 
-    def ends(job):
-        laptop.succeed(on_laptop(f"job stop {job}"))
-        pc.wait_until_fails(f"pgrep -f 'echo open; echo {job};'", timeout=30)
+    def ends(*jobs, still_open):
+        """The logins of these jobs have ended, which leaves pc with the agent sockets of `still_open` others."""
+        for job in jobs:
+            laptop.succeed(on_laptop(f"job stop {job}"))
+        pc.wait_until_succeeds(f"[ $(ls /home/max/.ssh/agent | wc -l) = {still_open} ]", timeout=30)
 
     def sudo_once(name):
         """A sudo that starts once /tmp/{name} is there and leaves /tmp/{name}.through."""
@@ -186,27 +188,25 @@ pkgs.testers.runNixOSTest {
         pc.wait_until_succeeds(f"test -e /tmp/{name}.through", timeout=30)
         until_waits(asked, "")
 
-    laptop.succeed(on_laptop("job stop typed; job stop touched"))
+    ends("typed", "touched", still_open=0)
 
     with subtest("a sudo asks its own login's agent, though others began and ended since"):
-        login("early", f"echo early; {sudo_once('own')}; sleep infinity")
-        login("late", "echo late; sleep infinity")
+        login("early", f"{sudo_once('own')}; sleep infinity")
+        login("late")
         laptop.succeed(on_laptop("ssh pc true"))
         asks_only("own", "early", "late")
 
     with subtest("a sudo in a tmux asks the agent of the login that started it, while that is open"):
-        login("starter", f"echo starter; tmux new-session -d -s kept {shlex.quote(sudo_once('kept') + '; ' + sudo_once('left') + '; sleep infinity')}; sleep infinity")
-        login("latest", "echo latest; sleep infinity")
+        login("starter", f"tmux new-session -d -s kept {shlex.quote(sudo_once('kept') + '; ' + sudo_once('left') + '; sleep infinity')}; sleep infinity")
+        login("latest")
         asks_only("kept", "starter", "early", "late", "latest")
 
     with subtest("once that login has ended, it asks the newest one still open"):
-        ends("starter")
-        ends("latest")
+        ends("starter", "latest", still_open=2)
         asks_only("left", "late", "early")
 
     with subtest("with no login open, sudo goes on to the password at once"):
-        ends("early")
-        ends("late")
+        ends("early", "late", still_open=0)
         pc.succeed("su - max -c 'tmux new-session -d -s alone \"sudo -k; sudo true\"'")
         pc.wait_until_succeeds("su - max -c 'tmux capture-pane -p -t alone' | grep 'password for max'", timeout=5)
   '';
