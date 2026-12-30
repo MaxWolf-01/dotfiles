@@ -84,7 +84,7 @@ checkouts() {
     done
 }
 
-stale-caches ${dry:+--dry-run} uv || failed=1
+stale-caches ${dry:+--dry-run} --uv-days 3 uv || failed=1
 docker_images
 checkouts
 exit "$failed"

@@ -358,8 +358,8 @@ in
   };
 
   systemd.user.timers.stale-caches = {
-    Unit.Description = "Clear uv's and npm's caches, daily";
-    Timer = { OnCalendar = "daily"; Persistent = true; };
+    Unit.Description = "Clear uv's and npm's caches, weekly";
+    Timer = { OnCalendar = "weekly"; Persistent = true; };
     Install.WantedBy = [ "timers.target" ];
   };
 
