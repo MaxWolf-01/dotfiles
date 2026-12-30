@@ -41,6 +41,10 @@ JSON schema (`rec status --json`):
 it has delivered nothing, or nothing but exact zeros, for 3 seconds. `muted` says why, where
 the microphone was muted when it fell silent; `heard` is true once any sound arrived in the recording.
 
+`rec status --watch` prints that JSON now and again whenever anything in it but `seconds` changes, and at each full
+minute of audio; its last line says "stopped", or is missing where the recorder was killed. A program that
+waits for a recording watches $XDG_RUNTIME_DIR/rec-started, a file written as each one starts.
+
 Exit codes: 0 done; 1 nothing to act on (no recording runs, no such id, no
 microphone), or the recorder refused; 2 usage.
 
@@ -53,6 +57,7 @@ Examples:
     rec
     rec toggle
     rec status --quiet && echo recording
+    rec status --watch | jq --unbuffered -r .state
     rec stop
     rec ls
     rec ls --json | jq -r '.[] | select(.end == null) | .id'
@@ -114,6 +119,8 @@ class Status:
     """Print the recorder's state as JSON."""
     quiet: bool = False
     """Print nothing; the exit code says it."""
+    watch: bool = False
+    """Print the state as a line of JSON at each change, until the recording ends."""
 
 
 @dataclass
@@ -195,6 +202,7 @@ LOG = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
 # An abstract socket: it goes when the recorder does, however it ends, so it is also what says one runs.
 ADDRESS = "\0rec:" + RUNTIME
+STARTED = Path(RUNTIME) / "rec-started"
 # Shorter in the tests, which cannot wait a minute for a file.
 FILE_SECONDS = float(os.environ.get("REC_FILE_SECONDS", "60"))
 RATE = 48000
@@ -270,12 +278,26 @@ def silence(microphone: str, muted: bool) -> str:
 
 
 def status(cmd: Status) -> None:
+    if cmd.watch:
+        watch()
+        return
     reply = ask("status")
     if cmd.json and reply:
         print(json.dumps(reply))
     elif not cmd.quiet:
         print(describe(reply) if reply else "no recording runs")
     sys.exit(0 if reply else 1)
+
+
+def watch() -> None:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        try:
+            conn.connect(ADDRESS)
+            conn.sendall(b"watch\n")
+        except OSError:
+            fail("no recording runs; rec starts one")
+        for line in conn.makefile():
+            print(line, end="", flush=True)
 
 
 def describe(state: dict) -> str:
@@ -441,6 +463,10 @@ def record(terminal: str) -> None:
     write(folder, recording)
     recorder = Recorder(server, folder, recording, microphone, open_terminal(terminal))
     recorder.start_take(began)
+    try:
+        STARTED.write_text(rec_id + "\n")
+    except OSError as e:
+        log(f"{rec_id}: {STARTED} not written, so nothing that waits for a recording learns of this one: {e}")
     signal.signal(signal.SIGTERM, recorder.on_term)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     try:
@@ -474,6 +500,8 @@ class Recorder:
         self.selector = selectors.DefaultSelector()
         self.selector.register(server, selectors.EVENT_READ, "control")
         self.server = server
+        self.watchers: list[socket.socket] = []
+        self.published: dict | None = None
 
     def on_term(self, *_) -> None:
         raise Stopped
@@ -491,6 +519,16 @@ class Recorder:
                         return
                     break
                 self.hear() if key.data == "audio" else self.cut(key.fileobj)
+            self.publish()
+
+    def publish(self) -> None:
+        """Tells the watchers the state, where what they were told last no longer holds."""
+        reply = self.reply()
+        now = {**reply, "seconds": int(reply["seconds"] // 60)}
+        if now == self.published:
+            return
+        self.published = now
+        self.watchers = [w for w in self.watchers if send(w, reply)]
 
     def announce(self) -> None:
         """Answers the `rec` that started this recorder, once there is something to say about the sound."""
@@ -644,6 +682,12 @@ class Recorder:
                 request = conn.makefile().readline().strip()
             except OSError:
                 return True
+            if request == "watch":
+                watcher = conn.dup()
+                watcher.setblocking(False)
+                if send(watcher, self.reply()):
+                    self.watchers.append(watcher)
+                return True
             do = {"toggle": "pause" if self.state == "recording" else "resume"}.get(request, request)
             reply = None
             if do == "pause" and self.state == "recording":
@@ -660,12 +704,23 @@ class Recorder:
                 self.end_take()
                 withdraw()
                 self.state = "stopped"
+                self.publish()
             try:
                 conn.sendall((json.dumps(reply or self.reply()) + "\n").encode())
             except OSError as e:
                 # The client hung up; what it asked for is done all the same.
                 log(f"{self.recording['id']}: no reply to {request}: {e}")
             return do != "stop"
+
+
+def send(watcher: socket.socket, state: dict) -> bool:
+    """Whether the watcher took it; one that hung up, or reads so slowly that its buffer is full, is let go."""
+    try:
+        watcher.sendall((json.dumps(state) + "\n").encode())
+        return True
+    except OSError:
+        watcher.close()
+        return False
 
 
 def start_take(folder: Path, microphone: str, began: float) -> Take:
