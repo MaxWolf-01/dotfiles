@@ -141,19 +141,10 @@ for i in "${!windows[@]}"; do
     window_lines+=("window${d}${windows[i]//$u/$d}${d}${auto_rename[i]-:}")
 done
 
-state_line=$("$tmux" display-message -p "state${d}#{client_session}${d}#{client_last_session}")
+# A server that holds nothing but jobs has nothing to save.
+((${#pane_lines[@]})) || ! "$tmux" has-session 2>/dev/null || exit 0
 
-{
-    ((${#grouped_lines[@]})) && printf '%s\n' "${grouped_lines[@]}"
-    printf '%s\n' "${pane_lines[@]}" "${window_lines[@]}" "$state_line"
-} >"$state"
-# A save in the same second as the previous one writes the very file `last`
-# names, which cmp would find equal to itself and delete.
-if ! [[ $state -ef $dir/last ]] && cmp -s "$state" "$dir/last"; then
-    rm "$state"
-else
-    ln -fs "${state##*/}" "$dir/last"
-fi
+state_line=$("$tmux" display-message -p "state${d}#{client_session}${d}#{client_last_session}")
 
 # Pane contents. The fingerprints file holds the previous save's start time,
 # then one line per pane: key, fingerprint, and "empty" for a pane without
@@ -187,6 +178,24 @@ for key in "${pane_keys[@]}"; do
         "$target" "$file" >>"$cmds"
 done
 ((${#captured[@]})) && "$tmux" source-file "$cmds"
+
+# A server that dies during the save answers with nothing or with a part, so nothing it said is written before this.
+if ! "$tmux" has-session 2>/dev/null; then
+    echo "tmux-save: the tmux server ended during the save; the save before it stays the last. An out-of-memory kill would show in journalctl -k." >&2
+    exit 1
+fi
+
+{
+    ((${#grouped_lines[@]})) && printf '%s\n' "${grouped_lines[@]}"
+    printf '%s\n' "${pane_lines[@]}" "${window_lines[@]}" "$state_line"
+} >"$state"
+# A save in the same second as the previous one writes the very file `last`
+# names, which cmp would find equal to itself and delete.
+if ! [[ $state -ef $dir/last ]] && cmp -s "$state" "$dir/last"; then
+    rm "$state"
+else
+    ln -fs "${state##*/}" "$dir/last"
+fi
 
 # Trim trailing empty lines as save.sh does, and drop the file of a pane with
 # no content: save.sh keeps a pane only if it has history, its cursor is below

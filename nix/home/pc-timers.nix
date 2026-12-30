@@ -21,6 +21,13 @@ let
     bash coreutils jq uv sops curl
   ]);
 
+  # deal-scout: runs yoink fetch (ssh to xmg19, with-secrets olostep via sops/age),
+  # model-runs via claude (profile bin ahead of ~/.local/bin so claude-token.sh runs),
+  # alert-send (curl/sops), and run-log (jq).
+  dealScoutPath = "${config.home.profileDirectory}/bin:${home}/.local/bin:${agents}/mx/bin:${dotfiles}/bin:${lib.makeBinPath (with pkgs; [
+    bash coreutils gnugrep gnused jq uv sops age openssh curl
+  ])}";
+
   # github-traffic: gh reads the traffic with max's gh login; jq builds
   # bin/run-log's line.
   githubTrafficPath = lib.makeBinPath (with pkgs; [ bash coreutils jq uv gh ]);
@@ -96,7 +103,6 @@ in
   systemd.user.services.youtube-rsyncnet = {
     Unit = {
       Description = "Restic backup to rsync.net (YouTube archive)";
-      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" "ssh-agent.service" ];
       Wants = [ "network-online.target" "ssh-agent.service" ];
     };
@@ -125,7 +131,6 @@ in
   systemd.user.services.phone-sync = {
     Unit = {
       Description = "Sync phone data via rsync over Tailscale";
-      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" ];
       Wants = [ "network-online.target" ];
     };
@@ -154,7 +159,6 @@ in
   systemd.user.services.phone-rsyncnet = {
     Unit = {
       Description = "Restic backup to rsync.net (phone data)";
-      X-SwitchMethod = "keep-old";
       # Ordered after the sync so we never snapshot a half-copied tree. Wants,
       # not Requires: a failed or skipped sync should still leave us backing up
       # whatever already landed on disk.
@@ -187,7 +191,6 @@ in
   systemd.user.services.phone-xmg19 = {
     Unit = {
       Description = "Restic backup to xmg19 (phone data)";
-      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" "ssh-agent.service" "phone-sync.service" ];
       Wants = [ "network-online.target" "ssh-agent.service" "phone-sync.service" ];
     };
@@ -220,7 +223,6 @@ in
   systemd.user.services.phone-pc = {
     Unit = {
       Description = "Restic backup local (phone data)";
-      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" "phone-sync.service" ];
       Wants = [ "network-online.target" "phone-sync.service" ];
     };
@@ -248,7 +250,6 @@ in
   systemd.user.services.encrypted-rsyncnet = {
     Unit = {
       Description = "Restic backup to rsync.net (encrypted data)";
-      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" "ssh-agent.service" ];
       Wants = [ "network-online.target" "ssh-agent.service" ];
     };
@@ -291,7 +292,6 @@ in
   systemd.user.services.pcstate-rsyncnet = {
     Unit = {
       Description = "Restic backup to rsync.net (pc service state)";
-      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" "ssh-agent.service" ];
       Wants = [ "network-online.target" "ssh-agent.service" ];
     };
@@ -324,7 +324,6 @@ in
   systemd.user.services.pcstate-xmg19 = {
     Unit = {
       Description = "Restic backup to xmg19 (pc service state)";
-      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" "ssh-agent.service" ];
       Wants = [ "network-online.target" "ssh-agent.service" ];
     };
@@ -358,7 +357,6 @@ in
   systemd.user.services.pcstate-pc = {
     Unit = {
       Description = "Restic backup local (pc service state)";
-      X-SwitchMethod = "keep-old";
     };
     Service = {
       Type = "oneshot";
@@ -400,8 +398,9 @@ in
   # That is the price of the caller not having to know, and it is only paid on
   # a login or an unlock.
   #
-  # StopWhenUnneeded here and X-SwitchMethod=keep-old on each backup it lists:
-  # for the reason timers.nix gives above its catch-up target.
+  # StopWhenUnneeded here and keep-old on each backup it lists (from
+  # ./timer-keep-old.nix): for the reason timers.nix gives above its catch-up
+  # target.
 
   systemd.user.targets.backup-catchup = {
     Unit = {
@@ -452,6 +451,40 @@ in
       RandomizedDelaySec = "1h";
     };
     Install.WantedBy = [ "timers.target" ];
+  };
+
+  # --- Hardware deal scout ---
+  # Fetches Willhaben and Amazon searches via yoink fetch, judges unseen listings
+  # against Geizhals prices and max's notes, and mails deals once: `deal-scout --help`.
+
+  systemd.user.services.deal-scout = {
+    Unit = {
+      Description = "Scout Willhaben and Amazon for hardware deals";
+      After = [ "network-online.target" "ssh-agent.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" ];
+    };
+    Service = {
+      Type = "oneshot";
+      # Home requests are paced at 1/min per site; multi-page searches take tens of minutes.
+      TimeoutStartSec = "2h";
+      Environment = [
+        "PATH=${dealScoutPath}"
+        "CLAUDE_ACCOUNT_SWITCH=ignore"
+        "SSH_AUTH_SOCK=${sshAuthSock}"
+      ];
+      ExecStart = "${dotfiles}/bin/deal-scout --config ${secrets}/deal-scout.toml";
+    };
+  };
+
+  systemd.user.timers.deal-scout = {
+    Unit.Description = "Hardware deal scout (4x daily)";
+    Timer = {
+      OnCalendar = "*-*-* 08,13,18,22:00:00";
+      Persistent = true;
+      RandomizedDelaySec = "15m";
+    };
+    # Off until its judge can run (ticket willhaben-deal-scout, Q1): the judge is on a spent Claude week.
+    # Install.WantedBy = [ "timers.target" ];
   };
 
   # --- GitHub traffic history ---
@@ -515,6 +548,38 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
+  # --- mx's whole slow check, on xmg19 ---
+  # Runs only when something landed since the last run; a failure becomes an open ticket of the
+  # agents repo: `tools/nightly_check.ts --help`. Here because pc is up all night, reaches xmg19
+  # and holds the tracker, which xmg19 does not. uv runs the tracker, mx/bin is where the agent
+  # repo's hooks find it to push the ticket, jq builds bin/run-log's line.
+
+  systemd.user.services.nightly-check = {
+    Unit = {
+      Description = "mx's whole slow check, on xmg19";
+      After = [ "network-online.target" "ssh-agent.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" ];
+    };
+    Service = {
+      Type = "oneshot";
+      TimeoutStartSec = "4h"; # past the 3 h the check may take there
+      Environment = [
+        "PATH=${agents}/mx/bin:${lib.makeBinPath (with pkgs; [ bash bun coreutils git jq openssh uv ])}"
+        "SSH_AUTH_SOCK=${sshAuthSock}"
+      ];
+      ExecStart = "${agents}/tools/nightly_check.ts --host agent-hl@xmg19 --run-log ${dotfiles}/bin/run-log";
+    };
+  };
+
+  systemd.user.timers.nightly-check = {
+    Unit.Description = "mx's whole slow check, on nights after something landed";
+    Timer = {
+      OnCalendar = "*-*-* 01:30:00";
+      Persistent = true;
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
   # --- Jarvis's backup repository, rsync.net → PC ---
   # He pushes it there himself, some hours earlier (nix/nixos/jarvis/backup.nix). The copy is on
   # tank/max/restic, which the cold disks carry.
@@ -522,7 +587,6 @@ in
   systemd.user.services.jarvis-repo-copy = {
     Unit = {
       Description = "Copy Jarvis's backup repository from rsync.net";
-      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" ];
       Wants = [ "network-online.target" ];
     };

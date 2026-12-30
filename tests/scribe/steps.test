@@ -8,7 +8,7 @@
 and that the transcript keeps the clock. Run it directly; no framework.
 
 Nothing pays, calls a model or needs the network. The transcription service is a server on
-localhost that answers each request with one word a second of the audio it was sent, each
+localhost, ElevenLabs and Azure by the path asked, that answers each request with one word a second of the audio it was sent, each
 word named after the request and the second (b3 is the second request's fourth word), and
 two voices taking turns every five words. Claude, `rec` and the fingerprint model are stubs first on PATH:
 the model hears the voices $SCRIBE_TEST_VOICES says, or none, and `rec path ID` prints the
@@ -26,6 +26,7 @@ import datetime as dt
 import email.parser
 import hashlib
 import http.server
+import itertools
 import json
 import math
 import os
@@ -104,23 +105,26 @@ class Service(http.server.ThreadingHTTPServer):
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(handler) -> None:
                 body = handler.rfile.read(int(handler.headers["Content-Length"]))
-                if not handler.path.startswith("/v1/"):
+                mai = handler.path == "/speechtotext/transcriptions:transcribe?api-version=2025-10-15"
+                if not mai and not handler.path.startswith("/v1/"):
                     return handler.send_error(404)
                 message = email.parser.BytesParser().parsebytes(f"Content-Type: {handler.headers['Content-Type']}\r\n\r\n".encode() + body)
-                audio = next(p.get_payload(decode=True) for p in message.get_payload() if p.get_filename())
+                form = {p.get_param("name", header="content-disposition"): p.get_payload(decode=True) for p in message.get_payload()}
+                audio = form["audio" if mai else "file"]
                 with tempfile.NamedTemporaryFile(suffix=".flac") as f:
                     f.write(audio)
                     f.flush()
                     seconds = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f.name],
                                                    capture_output=True, text=True).stdout)
-                tag = chr(ord("a") + len(self.requests))
-                self.requests.append({"seconds": seconds})
+                tag = chr(ord("a") + len(self.requests) % 26)
+                self.requests.append({"seconds": seconds, **({"key": handler.headers["Ocp-Apim-Subscription-Key"],
+                                                              "definition": json.loads(form["definition"])} if mai else {})})
                 words = []
                 for k in range(int(seconds)):
                     voice = f"speaker_{k // 5 % 2}"
                     words += [{"text": f"{tag}{k}", "start": k + 0.1, "end": k + 0.6, "type": "word", "speaker_id": voice},
                               {"text": " ", "start": k + 0.6, "end": k + 1.1, "type": "spacing", "speaker_id": voice}]
-                out = json.dumps({"language_code": "eng", "words": words, "transcription_id": tag}).encode()
+                out = json.dumps(as_mai(words) if mai else {"language_code": "eng", "words": words, "transcription_id": tag}).encode()
                 handler.send_response(200)
                 handler.send_header("Content-Length", str(len(out)))
                 handler.end_headers()
@@ -131,7 +135,19 @@ class Service(http.server.ThreadingHTTPServer):
 
         super().__init__(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.serve_forever, daemon=True).start()
-        self.url = f"http://127.0.0.1:{self.server_address[1]}/v1/speech-to-text"
+        self.host = f"http://127.0.0.1:{self.server_address[1]}"
+        self.url = f"{self.host}/v1/speech-to-text"
+
+
+def as_mai(words: list[dict]) -> dict:
+    """The words as MAI-Transcribe answers: a phrase for each run of one speaker, with a capital and a full stop its words lack."""
+    phrases = []
+    for voice, run in itertools.groupby((x for x in words if x["type"] == "word"), key=lambda x: x["speaker_id"]):
+        run = list(run)
+        span = lambda a, b: {"offsetMilliseconds": round(a["start"] * 1000), "durationMilliseconds": round((b["end"] - a["start"]) * 1000)}  # noqa: E731
+        phrases.append({"speaker": int(voice[-1]), "locale": "en-us", "confidence": 0, **span(run[0], run[-1]),
+                        "text": " ".join(x["text"] for x in run).capitalize() + ".", "words": [{"text": x["text"], **span(x, x)} for x in run]})
+    return {"durationMilliseconds": 0, "combinedPhrases": [{"text": " ".join(p["text"] for p in phrases)}], "phrases": phrases}
 
 
 class Work:
@@ -154,11 +170,15 @@ class Work:
     def env(self, **extra: str) -> dict[str, str]:
         return {**os.environ, **UV, "PATH": f"{self.stubs}:{os.environ['PATH']}", "XDG_DATA_HOME": str(self.root / "data"),
                 "XDG_STATE_HOME": str(self.root / "state"), "ELEVENLABS_API_KEY": "test", "SCRIBE_API_URL": self.service.url,
+                "SCRIBE_AZURE_URL": self.service.host,
                 "SCRIBE_EMBED": str(FIXTURE / "embed-by-label.py"), "SCRIBE_TEST_VOICES": str(self.root / "no-voices.json"),
                 "SCRIBE_TEST_CALLS": str(self.calls), "SCRIBE_TEST_FIXTURE": str(FIXTURE), "SCRIBE_TEST_RECORDINGS": str(self.recordings),
                 "UV_OFFLINE": "1", **extra}
 
-    def scribe(self, *args: str, stdin: str | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
+    def scribe(self, *args: str, stdin: str | None = None, env: dict | None = None, service: str = "elevenlabs") -> subprocess.CompletedProcess:
+        """`words` by ElevenLabs, as `project` has it; an empty `service` leaves the option out."""
+        if args[0] == "words" and "--service" not in args and service:
+            args += ("--service", service)
         r = subprocess.run([str(SCRIBE), *args], env=self.env(**(env or {})), input=stdin, capture_output=True, text=True, timeout=600)
         expect(r.returncode == 0, f"scribe {' '.join(args)} exited {r.returncode}: {(r.stderr or r.stdout)[-1500:]}")
         return r
@@ -176,17 +196,21 @@ class Work:
         return p.wait(), sent.decode()
 
     def recording(self, rid: str, start: dt.datetime, lengths: list[float], running: bool = False, gaps: list[float] = (),
-                  tone: int = 0, phone: bool = False) -> Path:
+                  tone: int = 0, phone: bool = False, quiet: tuple[float, float] | None = None) -> Path:
         """A recording of tone in files of these lengths, the nth file starting gaps[n] seconds after the one before ends:
         48 kHz mono FLAC as rec writes it, or with phone a 44.1 kHz stereo m4a as `rec add` takes one in.
-        The tone is `tone` Hz, else 300 Hz and 40 Hz higher in each file."""
+        The tone is `tone` Hz, else 300 Hz and 40 Hz higher in each file. With quiet it is silent
+        between those seconds of a file, and 8 kHz, which an hour of it is quicker made at."""
         folder = self.recordings / rid
         folder.mkdir(exist_ok=True)
         files, at = [], start
         for n, seconds in enumerate(lengths):
             name = f"{n + 1:04}.{'m4a' if phone else 'flac'}"
             form = ["-ac", "2", "-ar", "44100", "-c:a", "aac"] if phone else ["-ac", "1", "-ar", "48000", "-c:a", "flac"]
-            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"sine=frequency={tone or 300 + 40 * n}:duration={seconds}",
+            if quiet:
+                form = ["-af", f"volume=0:enable='between(t,{quiet[0]},{quiet[1]})'", "-c:a", "flac"]
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                            f"sine=frequency={tone or 300 + 40 * n}:duration={seconds}{':sample_rate=8000' if quiet else ''}",
                             *form, "-metadata", f"title={rid}", str(folder / name)], check=True)
             files.append({"file": name, "start": at.isoformat(timespec="milliseconds"), "seconds": seconds})
             at += dt.timedelta(seconds=seconds + (gaps[n] if n < len(gaps) else 0))
@@ -195,10 +219,12 @@ class Work:
             "end": None if running else at.isoformat(timespec="milliseconds"), "files": files}))
         return folder
 
-    def project(self, name: str, toml: str) -> Path:
+    def project(self, name: str, toml: str, service: str = "elevenlabs") -> Path:
+        """By ElevenLabs, whose stand-in gives each word as the checks compare it, where Microsoft's phrases add capitals and stops.
+        An empty `service` leaves the line out."""
         out = self.root / name
         out.mkdir(exist_ok=True)
-        (out / "project.toml").write_text(toml)
+        (out / "project.toml").write_text(toml + (f'service = "{service}"\n' if service else ""))
         return out
 
     def mark(self) -> tuple[int, int]:
@@ -245,6 +271,78 @@ def unreachable(w: Work) -> None:
     expect(r.returncode != 0 and not r.stdout, f"it exited {r.returncode} and printed {r.stdout[:200]}")
     for said in ("the model run (cleaning turns", "model-runs: claude is not on PATH", "running again costs only"):
         expect(said in r.stderr, f"it does not say '{said}': {r.stderr[-800:]}")
+
+
+@prop("make --notify says on the desktop that a project is done, by its title, or why it failed")
+def notified(w: Work) -> None:
+    said = w.root / "notified.log"
+    stub = w.stubs / "notify-send"
+    stub.write_text(f'#!/bin/sh\necho "$2: $3" >> "{said}"\n')
+    stub.chmod(0o755)
+    w.recording("notified", DAY.replace(hour=5), [6.0], tone=500)
+    w.scribe("make", "--notify", str(w.project("notified", 'recordings = ["notified"]\nwant = ["transcript"]\ntitle = "Tea & <cake>"\n')))
+    lost = w.project("lost", 'recordings = ["nowhere"]\n')
+    r = subprocess.run([str(SCRIBE), "make", "--notify", str(lost)], env=w.env(), capture_output=True, text=True, timeout=600)
+    expect(r.returncode == 1, f"a make of a recording that is nowhere exited {r.returncode}")
+    done, failed = said.read_text().splitlines()
+    expect(done == "Transcribed: Tea &amp; &lt;cake&gt;", f"it said {done!r}")
+    expect(failed.startswith("Transcription failed: lost: ") and "no recording nowhere" in failed, f"it said {failed!r}")
+
+
+@prop("a project that names no service is Microsoft's and goes through every step as one of elevenlabs does, on a key from with-secrets, and each service's "
+      "transcription of one recording is kept and used for that service alone")
+def either_service(w: Work) -> None:
+    w.recording("either", DAY.replace(hour=7), [12.0], tone=700)
+    lent = w.stubs / "with-secrets"
+    lent.write_text('#!/bin/sh\n[ "$1" = azure-speech ] || exit 1\nshift\nAZURE_SPEECH_KEY=lent exec "$@"\n')
+    lent.chmod(0o755)
+    conv = {}
+    named = {"elevenlabs": "elevenlabs", "mai": ""}
+    for by in named:
+        out = w.project(f"either-{by}", 'recordings = ["either"]\nkeyterms = ["SEMF"]\nlanguage = "en"\nwant = ["transcript", "notes", "clean", "page"]\n',
+                        service=named[by])
+        mark = w.mark()
+        w.scribe("make", str(out))
+        _, requests = w.since(mark)
+        expect(len(requests) == 1, f"{by} was sent {len(requests)} requests, not one")
+        conv[by] = json.loads((out / "conversation.json").read_text())
+        for name in ("clean.md", "analysis.md", "report.html"):
+            expect((out / name).exists(), f"with {by} there is no {name}")
+    expect(requests[0]["key"] == "lent" and requests[0]["definition"] == {
+        "enhancedMode": {"enabled": True, "model": "MAI-Transcribe-2.5", "modelOptions": {"timestamps": "word", "transcribeStyle": "verbatim"}},
+        "profanityFilterMode": "None", "diarization": {"enabled": True}, "locales": ["en"], "phraseList": {"phrases": ["SEMF"]}}, f"Azure was asked {requests[0]}")
+    expect(conv["mai"]["meta"]["transcription"] == "MAI-Transcribe-2.5", f"the transcript says it is by {conv['mai']['meta']['transcription']}")
+    shape = {by: [(x["w"].strip(" .").lower()[1:], x["s"], x["e"], x["voice"], x["w"][:1] == " ") for x in c["words"]] for by, c in conv.items()}
+    expect(shape["mai"] == shape["elevenlabs"], f"one speech heard by both is {shape}")
+
+    mark = w.mark()
+    folder = str(w.recordings / "either")
+    first = {by: json.loads(w.scribe("words", folder, service=named[by]).stdout)["words"][0]["text"] for by in ("elevenlabs", "mai")}
+    for by in ("elevenlabs", "mai"):
+        w.scribe("make", str(w.root / f"either-{by}"))
+    expect(w.since(mark) == ([], []), f"what each service was paid for was asked for again: {w.since(mark)}")
+    expect(first["elevenlabs"] != first["mai"], f"both services' words are {first}")
+
+
+@prop("a recording longer than MAI-Transcribe takes is sent in pieces cut at a quiet moment, no word lost or doubled, each piece's speakers its own")
+def long_recording(w: Work) -> None:
+    quiet = (1993.0, 1993.6)
+    folder = w.recording("long", DAY.replace(hour=2), [4000.0], quiet=quiet)
+    mark = w.mark()
+    env = {"AZURE_SPEECH_KEY": "test"}
+    r = w.scribe("words", str(folder), "--service", "mai", env=env)
+    expect(len(re.findall(r"^paid: +\$0\.06 to Microsoft", r.stderr, re.M)) == 2, f"at $0.10 an hour, two pieces of 33 minutes cost {r.stderr[-400:]}")
+    got = json.loads(r.stdout)
+    _, requests = w.since(mark)
+    sent = [r["seconds"] for r in requests]
+    expect(len(sent) == 2 and abs(sum(sent) - 4000) < 0.1 and quiet[0] <= sent[0] <= quiet[1], f"4000 s, quiet at {quiet}, were sent as {sent}")
+    starts = [x["start"] for x in got["words"] if x["type"] == "word"]
+    gaps = [b - a for a, b in zip(starts, starts[1:])]
+    expect(min(gaps) > 0 and max(gaps) < 2 and starts[-1] > 3998, f"words come {min(gaps)} to {max(gaps)} s apart, the last at {starts[-1]} s")
+    voices = [{x["speaker_id"] for x in got["words"] if (x["start"] < sent[0]) == first} for first in (True, False)]
+    expect([len(v) for v in voices] == [2, 2] and not voices[0] & voices[1], f"the pieces' speakers are {voices}")
+    again = json.loads(w.scribe("words", str(folder), "--service", "mai", env=env).stdout)
+    expect(again == got and len(w.since(mark)[1]) == 2, "a second run sent something or gave other words")
 
 
 @prop("two recordings and a stretch of a third make one transcript in the clock's order, each turn at its clock time")
@@ -317,7 +415,7 @@ def reruns(w: Work) -> None:
     expect(w.since(mark) == ([], []) and mtimes(out) == before, f"the second make called {w.since(mark)} or wrote a file")
     expect("nothing to make" in r.stderr, "the second make did not say it had nothing to make")
 
-    (out / "project.toml").write_text('recordings = ["r1", "r2"]\nwant = ["transcript", "notes", "page"]\n')
+    (out / "project.toml").write_text('service = "elevenlabs"\nrecordings = ["r1", "r2"]\nwant = ["transcript", "notes", "page"]\n')
     words_r1 = (out / "cache" / "words" / "r1.json").stat().st_mtime_ns
     mark = w.mark()
     w.scribe("make", str(out))
@@ -482,7 +580,7 @@ def voices_carry_over(w: Work) -> None:
     expect(names == ["Alex", "Jason"], f"the second project's speakers are {names}")
 
     w.scribe("people", "jason", "--name", "Alex")
-    (two / "project.toml").write_text('recordings = ["second"]\nwant = ["transcript", "clean", "notes"]\n')
+    (two / "project.toml").write_text('service = "elevenlabs"\nrecordings = ["second"]\nwant = ["transcript", "clean", "notes"]\n')
     w.scribe("make", str(two))
     conv = json.loads((two / "conversation.json").read_text())
     expect([sp["name"] for sp in conv["speakers"]] == ["Alex", "Alex"] and len({sp["id"] for sp in conv["speakers"]}) == 2,
@@ -598,11 +696,11 @@ def talk(w: Work) -> None:
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "smptebars=size=1280x720:rate=10:duration=6", "-f", "lavfi",
                     "-i", "pal100bars=size=1280x720:rate=10:duration=6", "-filter_complex", "[0][1]concat=n=2:v=1",
                     "-c:v", "libx264", "-pix_fmt", "yuv420p", str(video)], check=True)
-    out = w.project("talk", 'url = "https://example.org/talk"\ntitle = "A talk"\n')
+    out = w.project("talk", 'url = "https://example.org/talk"\ntitle = "A talk"\n', service="")
     heard = w.root / "voices-talk.json"
     heard.write_text(json.dumps([[0, 41, "jeff"]]))
     made = w.scribe("make", str(out), "--audio", str(audio), "--video", str(video),
-                    env={"SCRIBE_TEST_VOICES": str(heard), "SCRIBE_TEST_NAMES": json.dumps({"speaker_0": "Jeff", "speaker_1": "Jeff"})}).stderr
+                    env={"AZURE_SPEECH_KEY": "test", "SCRIBE_TEST_VOICES": str(heard), "SCRIBE_TEST_NAMES": json.dumps({"speaker_0": "Jeff", "speaker_1": "Jeff"})}).stderr
     expect("named: Jeff\n" in made and "waiting" not in made, f"make asks to confirm a talk's speaker: {made[-400:]}")
     figures = json.loads((out / "figures.json").read_text())
     expect(figures and all((out / f["file"]).exists() for f in figures), f"the talk's slides are {figures}")

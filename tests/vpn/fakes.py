@@ -265,7 +265,16 @@ class BusGap:
     secs: float
 
 
-Happening = Ask | Outside | AutoMoves | Dies | Loses | LineLoses | Revives | Online | Disconnect | Vesktop | Quiet | BusGap
+@dataclass(frozen=True)
+class Suspend:
+    """The machine sleeps: the wall clock jumps, and everything due, the watcher's own wait included, is as far off
+    after it as it was before."""
+
+    secs: float
+
+
+Happening = (Ask | Outside | AutoMoves | Dies | Loses | LineLoses | Revives | Online | Disconnect | Vesktop | Quiet
+             | BusGap | Suspend)
 
 
 @dataclass(frozen=True)
@@ -352,6 +361,8 @@ class World:
         self.schedule: list[tuple[float, int, Callable[[], None]]] = []
         self.seq = itertools.count()
         self.bus_down_until = 0.0
+        self.slept = 0.0
+        """How long the machine has been suspended, in all."""
         self.quiet_until = 0.0
         self.last_at = 0.0
         self.end = float("inf")
@@ -579,6 +590,10 @@ class World:
             case BusGap(secs):
                 self.bus_down_until = self.now + secs
                 self.at(self.bus_down_until, lambda: self.arrive(notify(Prefs=self.prefs())))
+            case Suspend(secs):
+                self.now += secs
+                self.slept += secs
+                self.schedule = [(t + secs, n, fn) for t, n, fn in self.schedule]
 
     def when(self, trigger: AfterStep | At, happening: Happening) -> None:
         match trigger:
@@ -712,8 +727,9 @@ class World:
         """The Clock port's wait: the next arrival within `secs`, or None."""
         if self.idle and self.now >= self.end and not self.ready:
             raise Over
-        deadline = self.now + max(secs, 0.0)
+        awake_until = self.now - self.slept + max(secs, 0.0)
         while not self.ready:
+            deadline = awake_until + self.slept
             if not self.schedule or self.schedule[0][0] > deadline:
                 self.advance(deadline)
                 return None

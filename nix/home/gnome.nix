@@ -24,6 +24,8 @@
   xdg.dataFile."gnome-shell/extensions/spender-dot@maxwolf-01".source = ../../desktop/spender-dot;
   # The laptop mode switch (bin/mode).
   xdg.dataFile."gnome-shell/extensions/mode-switch@maxwolf-01".source = ../../desktop/mode-switch;
+  # Recording from the bar (bin/rec), and the latest recordings' way to a shared report (bin/scribe).
+  xdg.dataFile."gnome-shell/extensions/record-bar@maxwolf-01".source = ../../desktop/record-bar;
 
   dconf.settings = {
     "org/gnome/shell/keybindings" = {
@@ -53,8 +55,9 @@
         "vpn-dot@maxwolf-01"
         "update-dot@maxwolf-01"
         "spender-dot@maxwolf-01"
-        # Last: each of these goes to the left end of the bar's right side, so the switch stays apart from the dots.
+        # Last: each of these goes to the left end of the bar's right side, so the two strips stay apart from the dots.
         "mode-switch@maxwolf-01"
+        "record-bar@maxwolf-01"
       ];
       # The order is what switch-to-application-N counts; Ghostty stays first.
       favorite-apps = [

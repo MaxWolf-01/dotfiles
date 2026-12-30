@@ -57,7 +57,7 @@ let
   state = "${config.home.homeDirectory}/.local/state/container-hub";
   socket = "${state}/hub.sock";
   peerSocket = name: "${state}/peers/${name}.sock";
-  scriptPath = lib.makeBinPath ((with pkgs; [ bash coreutils gnused perl uv git curl ]) ++ [ config.programs.tmux.package ] ++ cfg.tools);
+  scriptPath = lib.makeBinPath ((with pkgs; [ bash coreutils gnused perl uv git curl bun ]) ++ [ config.programs.tmux.package ] ++ cfg.tools);
   dotfiles = "${config.home.homeDirectory}/.dotfiles";
   peers = cfg.peers;
 in
@@ -81,6 +81,11 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = "The file the queue of what waits on max is ranked by (the hub's --judgments).";
+    };
+    rank = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "The command that has what waits on max ranked now (the hub's --rank).";
     };
     url = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
@@ -204,8 +209,10 @@ in
           ++ lib.optionals (cfg.tailnet != null) [ "--tailnet" cfg.tailnet ]
           ++ lib.optionals (cfg.lifelog != null) [ "--lifelog" cfg.lifelog ]
           ++ lib.optionals (cfg.judgments != null) [ "--judgments" cfg.judgments ]
+          ++ lib.optionals (cfg.rank != null) [ "--rank" cfg.rank ]
           ++ lib.optionals (peers != { }) ([ "--peer" ] ++ lib.mapAttrsToList (name: _: "${name}=${peerSocket name}") peers)
-          ++ lib.optionals (peers != { }) [ "--pull" "${config.systemd.user.systemctlPath} --user start session-copies.service" ]);
+          ++ lib.optionals (peers != { }) [ "--pull" "${config.systemd.user.systemctlPath} --user start session-copies.service" ]
+          ++ lib.optionals config.sessionCopies.workerHosts [ "--sort-purposes" "${config.systemd.user.systemctlPath} --user start --no-block sort-purposes.service" ]);
         # "-": the hub never waits on tailscale, so a laptop offline or with
         # tailscaled stopped keeps its hub. tailscale is the Ubuntu system
         # package in /usr/bin. max is its operator, which lets him proxy a port

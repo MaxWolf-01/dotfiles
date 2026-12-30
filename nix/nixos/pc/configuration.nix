@@ -15,8 +15,14 @@
       memoryMax = "10G";
       sessionsReserve = "2G";
       slots = 6;
+      closedPorts = [
+        2022 8080 8081 # SFTPGo (sftpgo.nix), which never bans an address on loopback
+        1883 # the air monitors' broker (qingping.nix)
+        4416 # yt-dlp's PO token server
+      ];
       dispatcherKeys = [
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPyy5xWC5my4ZPkc7mUEPKi/SfqdUEeq12pMKo5D/D4p" # zephyrus
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHZifXbOmWESRCVMJmThjlFD3gdBrVH5ydol1Eo7EU9/" # pc
       ];
     })
     ./container-hub.nix
@@ -31,6 +37,7 @@
     ../uv-python.nix
     ../gpu-queue.nix
     ../sudo-touch.nix
+    ../yapit-workers.nix
   ];
 
   # Boot
@@ -161,7 +168,8 @@
   nixpkgs.config.allowUnfree = true;
   nix.settings = {
     experimental-features = [ "nix-command" "flakes" ];
-    trusted-users = [ "max" ];
+    # No trusted-users: the daemon runs what a trusted user tells it to as root,
+    # without the touch sudo asks for.
     auto-optimise-store = true;
   };
 

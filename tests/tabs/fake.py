@@ -19,6 +19,7 @@ class FakeBrowser:
     def __init__(self, path: Path, tabs: list[dict]):
         self.tabs, self.asked = tabs, []
         self.refused_groups: set[str] = set()
+        self.refuses_close = False
         path.parent.mkdir(parents=True, mode=0o700)
         self.sock = socket.socket(socket.AF_UNIX)
         self.sock.bind(str(path))
@@ -53,6 +54,8 @@ class FakeBrowser:
         named = [by_id[i] for i in ask["ids"]]
         if cmd == "group" and ask["name"] in self.refused_groups:
             return {"ok": False, "error": f"cannot make the group {ask['name']}"}
+        if cmd == "close" and self.refuses_close:
+            return {"ok": False, "error": "cannot close them"}
         if cmd == "close":
             self.tabs = [t for t in self.tabs if t not in named]
         elif cmd == "move":

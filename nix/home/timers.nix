@@ -11,7 +11,7 @@ let
   ]);
 
   ytCookiePath = lib.makeBinPath (with pkgs; [
-    bash coreutils yt-dlp openssh
+    bash coreutils yt-dlp openssh jq # jq: bin/run-log builds its line with it
   ]);
 
   mirrorPath = lib.makeBinPath (with pkgs; [
@@ -34,6 +34,11 @@ let
     bash coreutils uv jq
   ]);
 
+  # nodejs for npm, which clears its own index; jq for bin/run-log.
+  staleCachesPath = lib.makeBinPath (with pkgs; [
+    bash coreutils findutils gawk gnugrep gnused jq nodejs
+  ]);
+
   # In a unit that runs claude: its profile's own login, whichever account `clawd use`
   # switched the personal profile's sessions to (nix/home/claude-token.sh).
   ownLogin = "CLAUDE_ACCOUNT_SWITCH=ignore";
@@ -45,7 +50,9 @@ let
   # agent's key, instead of on this laptop (`retro --help`, --place).
   placeRetros = false;
   retroEnv = [ "PATH=${retroPath}${lib.optionalString placeRetros ":${agents}/mx/bin"}" ownLogin ] # `hosts`
-    ++ lib.optional placeRetros "SSH_AUTH_SOCK=${sshAuthSock}";
+    ++ lib.optional placeRetros "SSH_AUTH_SOCK=${sshAuthSock}"
+    # Work sessions stay out of the part on how max prompts, which commits his messages (`retro --help`, --unprompted).
+    ++ [ "RETRO_UNPROMPTED=${home}/work:${home}/.claude-helferline" ];
   placed = lib.optionalString placeRetros " --place personal";
 
   # The repos ./repo-retros lists, read when this module is built, so a change to the list reaches
@@ -73,11 +80,11 @@ let
     bash coreutils uv jq git fd
   ]);
 
-  # The instagram-saves unit: ssh and rsync carry its store to and from pc, uv
-  # runs the script, jq builds bin/run-log's line, sops, curl and sed are what
-  # bin/alert-send needs.
+  # The instagram-saves unit: ssh and rsync carry its store to and from pc, grep
+  # picks the ledger lines pc lacks, uv runs the script, jq builds bin/run-log's
+  # line, sops, curl and sed are what bin/alert-send needs.
   instagramPath = lib.makeBinPath (with pkgs; [
-    bash coreutils openssh rsync uv jq sops curl gnused
+    bash coreutils gnugrep openssh rsync uv jq sops curl gnused
   ]);
 
   # hv fetch is node running the hypervisor's own TypeScript, and ssh with the
@@ -107,7 +114,6 @@ in
   systemd.user.services.working-rsyncnet = {
     Unit = {
       Description = "Restic backup to rsync.net (working data)";
-      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
       Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
@@ -132,7 +138,6 @@ in
   systemd.user.services.working-pc = {
     Unit = {
       Description = "Restic backup to PC (working data)";
-      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
       Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
@@ -157,7 +162,6 @@ in
   systemd.user.services.working-xmg19 = {
     Unit = {
       Description = "Restic backup to xmg19 (working data)";
-      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
       Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
@@ -195,7 +199,8 @@ in
   # 63 hours of the one before, inside the shortest bound, yapit's three days.
   # TimeoutStartSec is the backstop on a wait that never returns, past the
   # hold's 36 hours, which counts suspended time and so outlasts any awake
-  # stretch inside it. keep-old as on the backups, so a switch never waits on it.
+  # stretch inside it. It sets keep-old itself, because timer-keep-old.nix
+  # covers only units a timer starts directly.
   systemd.user.services.backup-wait-idle = {
     Unit = {
       Description = "Wait until the laptop is idle, for the backups";
@@ -214,7 +219,6 @@ in
   systemd.user.services.yapit-rsyncnet = {
     Unit = {
       Description = "Restic backup to rsync.net (yapit prod via SSHFS)";
-      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
       Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
@@ -250,9 +254,9 @@ in
   # This target becomes active only once every backup it pulled in has ended,
   # as a target waits on what it wants, and StopWhenUnneeded stops it then (no
   # unit wants it), so a switch never finds it active. Each backup it lists
-  # carries X-SwitchMethod=keep-old, so a switch lets a running one finish
-  # rather than stop it, start it again and wait on it; a changed backup applies
-  # from its next run.
+  # gets X-SwitchMethod=keep-old from ./timer-keep-old.nix, so a switch lets a
+  # running one finish rather than stop it, start it again and wait on it; a
+  # changed backup applies from its next run.
 
   systemd.user.targets.backup-catchup = {
     Unit = {
@@ -265,6 +269,29 @@ in
         "yapit-rsyncnet.service"
       ];
     };
+  };
+
+  # --- uv's and npm's caches ---
+
+  systemd.user.services.stale-caches = {
+    Unit.Description = "Clear what nothing used lately from uv's and npm's caches";
+    Service = {
+      Type = "oneshot";
+      # oneshot has no start timeout of its own, and a hung run would make every later firing a silent no-op.
+      TimeoutStartSec = "2h";
+      Environment = [ "PATH=${staleCachesPath}" ];
+      ExecStart = "${dotfiles}/bin/stale-caches --record";
+      # Nice ranks a process only inside its own unit; CPUWeight ranks the unit among the others.
+      Nice = 19;
+      CPUWeight = "idle";
+      IOSchedulingClass = "idle";
+    };
+  };
+
+  systemd.user.timers.stale-caches = {
+    Unit.Description = "Clear uv's and npm's caches, weekly";
+    Timer = { OnCalendar = "weekly"; Persistent = true; };
+    Install.WantedBy = [ "timers.target" ];
   };
 
   # --- YouTube cookie export → PC ---
@@ -285,6 +312,7 @@ in
         set -uo pipefail
         tmp=$(mktemp)
         trap "rm -f $tmp" EXIT
+        log() { ${dotfiles}/bin/run-log youtube-cookies-export "$@"; }
 
         # Seed with Netscape header (yt-dlp reads before writing)
         echo "# Netscape HTTP Cookie File" > "$tmp"
@@ -295,12 +323,16 @@ in
           --skip-download "https://www.youtube.com/watch?v=jNQXAC9IVRw" >/dev/null 2>&1 || true
 
         # Verify cookies were written, then push to PC
-        if [ "$(wc -l < "$tmp")" -gt 10 ]; then
-          scp -q "$tmp" pc:/home/max/.local/secrets/youtube-cookies.txt
-        else
+        if [ "$(wc -l < "$tmp")" -le 10 ]; then
           echo "Cookie export produced no data" >&2
+          log fail --reason "yt-dlp exported no cookies from Firefox"
           exit 1
         fi
+        if ! scp -q "$tmp" pc:/home/max/.local/secrets/youtube-cookies.txt; then
+          log fail --reason "copying the cookies to pc failed"
+          exit 1
+        fi
+        log ok
       '';
     };
   };
@@ -521,6 +553,36 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
+  # What the agents' hours were for: Sonnet sorts a sample (`sort-purposes --help`), here because this host holds every
+  # machine's transcripts (sessionCopies.workerHosts). The hub's homepage starts the same unit at a press, and systemd
+  # starts no unit twice at once.
+  systemd.user.services.sort-purposes = {
+    Unit = {
+      Description = "Sort a sample of the agents' hours by purpose";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      TimeoutStartSec = "30min"; # a oneshot has none of its own, and a hung one would hold the button
+      Nice = 10;
+      Environment = [
+        "PATH=${home}/.nix-profile/bin:${home}/repos/github/MaxWolf-01/agents/mx/bin:${home}/.local/bin:/run/current-system/sw/bin:/usr/bin:/bin"
+        ownLogin
+      ];
+      ExecStart = "${dotfiles}/bin/sort-purposes --record";
+    };
+  };
+
+  systemd.user.timers.sort-purposes = {
+    Unit.Description = "Sort a sample of the agents' hours by purpose (Mondays 06:00)";
+    Timer = {
+      OnCalendar = "Mon *-*-* 06:00:00";
+      Persistent = true;
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
   systemd.user.services.repo-retros = {
     Unit = {
       Description = "Repo retros, each when it is due";
@@ -714,6 +776,8 @@ in
   systemd.user.services.slack-archive-push = {
     Unit = {
       Description = "Copy the Slack archive to pc";
+      # timer-keep-old.nix covers only units a timer starts directly.
+      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" ];
       Wants = [ "network-online.target" ];
     };
@@ -761,6 +825,40 @@ in
   systemd.user.timers.hv-fetch = {
     Unit.Description = "Jarvis's messages to the hypervisor (every 5 min)";
     Timer.OnCalendar = "*:0/5";
+    Install.WantedBy = [ "timers.target" ];
+  };
+
+  # --- Idle session prompt caches ---
+  # Keeps the prompt cache of idle sessions alive (`idle-caches --help`). Each
+  # renewal runs in its session's own environment (which already holds the
+  # claude wrapper, claude and what model-runs needs) with
+  # CLAUDE_ACCOUNT_SWITCH=keep, so it stays on the login its session started on
+  # whatever `clawd use` switched new sessions to (nix/home/claude-token.sh).
+  # No run-log: `idle-caches show` reports when passes stop running.
+
+  systemd.user.services.idle-caches = {
+    Unit = {
+      Description = "Keep the prompt cache of idle sessions alive";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      # Renewals run one after another, and a oneshot has no start timeout by
+      # default, so a wedged pass would otherwise leave every later firing a
+      # silent no-op.
+      TimeoutStartSec = "30min";
+      Environment = [ "PATH=${uvScriptPath}" ];
+      ExecStart = "${agents}/mx/bin/idle-caches renew --env CLAUDE_ACCOUNT_SWITCH=keep";
+    };
+  };
+
+  systemd.user.timers.idle-caches = {
+    Unit.Description = "Renew idle session prompt caches (every 5 min)";
+    Timer = {
+      OnCalendar = "*:0/5";
+      AccuracySec = "10s";
+    };
     Install.WantedBy = [ "timers.target" ];
   };
 
@@ -910,6 +1008,18 @@ in
     Install.WantedBy = [ "default.target" ];
   };
 
+  # The sessions the hub lists as closed unexpectedly. It looks for this unit by its name.
+  systemd.user.services.killed-sessions = {
+    Unit.Description = "Write down each session that closed unexpectedly";
+    Service = {
+      ExecStart = "${agents}/mx/services/killed-sessions";
+      Environment = [ "PATH=${lib.makeBinPath [ pkgs.python3 pkgs.coreutils ]}:/usr/bin:/bin" ]; # journalctl is Ubuntu's
+      Restart = "always";
+      RestartSec = 5;
+    };
+    Install.WantedBy = [ "default.target" ];
+  };
+
   # A dGPU whose firmware dies on a wake makes every suspend and hibernate hang
   # (docs/zephyrus.md, Traps). The kernel logs it; this tells max to reboot.
   systemd.user.services.dgpu-wedge-watch = {
@@ -939,10 +1049,19 @@ Don't hibernate or suspend until then. The kernel logged: $line"
     Install.WantedBy = [ "default.target" ];
   };
 
+  systemd.user.services.close-on-battery = {
+    Unit.Description = "Close the laptop for agents' work as it goes on battery";
+    Service.Environment = "PATH=${pkgs.glib.bin}/bin:${home}/.nix-profile/bin:/usr/bin:/bin"; # room, and the uv it runs by
+    Service.ExecStart = "${dotfiles}/bin/close-on-battery";
+    Service.Restart = "always";
+    Service.RestartSec = 5;
+    Install.WantedBy = [ "default.target" ];
+  };
+
   # --- Tailnet Lock: keep Mullvad exit nodes signed ---
   # A user timer suffices here: zephylux grants max the tailscale operator role,
-  # which carries the write access `lock sign` needs. pc has no operator, so its
-  # equivalent is a root service in nix/nixos/pc/tailnet-lock.nix.
+  # which carries the write access `lock sign` needs. pc's equivalent is a system
+  # service running as max, in nix/nixos/pc/tailnet-lock.nix.
 
   systemd.user.services.tailnet-lock-sign = {
     Unit = {

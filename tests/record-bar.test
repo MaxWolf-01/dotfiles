@@ -1,0 +1,382 @@
+#!/usr/bin/env bash
+# tier: full-path (a headless GNOME Shell)
+# Drive the record bar inside a headless GNOME Shell. Run it directly; no framework.
+#
+# Set up as tests/mode-switch.test is, whose header has the command where the system has no shell; python3 beside it.
+# `rec` and `scribe` are stubs that log their calls. The recorder is a socket the test speaks through, on the address
+# and with the lines of `rec --help`: what the bar shows is checked against what the recorder last said.
+# With RECORD_BAR_SHOTS=DIR, a picture of each state is written there.
+
+set -uo pipefail
+
+. "$(dirname "${BASH_SOURCE[0]}")/check.sh"
+
+if [ -z "${RECORD_BAR_TEST_DIR:-}" ]; then
+    shell=/usr/bin/gnome-shell
+    [ -x "$shell" ] || shell=$(command -v gnome-shell) || skip "no GNOME Shell in /usr/bin or on PATH"
+    path="$(dirname "$shell"):/usr/bin:/bin"
+    for tool in bash base64 dbus-run-session gdbus jq python3 sleep; do
+        found=$(PATH="$path:$PATH" command -v "$tool") || skip "$tool is not on PATH"
+        path="$path:$(dirname "$found")"
+    done
+    data_dirs=/usr/local/share:/usr/share
+    [ "$shell" = /usr/bin/gnome-shell ] || data_dirs=${XDG_DATA_DIRS:-$data_dirs}
+    t=$(mktemp -d)
+    trap 'rm -rf "$t"' EXIT
+    mkdir -p "$t/home/bin" "$t/home/repos/github/MaxWolf-01/agents/mx/bin" "$t/run" "$t/config/glib-2.0/settings" "$t/cache" "$t/data"
+    chmod 700 "$t/run"
+    env -i RECORD_BAR_TEST_DIR="$t" RECORD_BAR_SHELL="$shell" RECORD_BAR_SHOTS="${RECORD_BAR_SHOTS:-}" LANG=C.UTF-8 PATH="$path" \
+        HOME="$t/home" XDG_RUNTIME_DIR="$t/run" XDG_CONFIG_HOME="$t/config" TZ=UTC \
+        XDG_CACHE_HOME="$t/cache" XDG_DATA_HOME="$t/data" XDG_DATA_DIRS="$data_dirs" GSETTINGS_BACKEND=keyfile \
+        dbus-run-session -- "${BASH_SOURCE[0]}" 2> "$t/session.log"
+    exit $?
+fi
+
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+uuid="record-bar@maxwolf-01"
+t="$RECORD_BAR_TEST_DIR"
+trap 'kill "${shell_pid:-}" "${recorder:-}" 2>/dev/null' EXIT
+
+mkdir -p "$t/data/gnome-shell/extensions/unsafe@test"
+cp -r "$repo/desktop/record-bar" "$t/data/gnome-shell/extensions/$uuid"
+cat > "$t/data/gnome-shell/extensions/unsafe@test/metadata.json" <<JSON
+{"uuid": "unsafe@test", "name": "unsafe", "description": "test helper", "shell-version": ["50"]}
+JSON
+cat > "$t/data/gnome-shell/extensions/unsafe@test/extension.js" <<'JS'
+import GLib from 'gi://GLib';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+export default class Unsafe extends Extension {
+    enable() {
+        global.context.unsafe_mode = true;
+        // The bar's timers that still run.
+        global._timers = new Set();
+        const {timeout_add, source_remove} = GLib;
+        GLib.timeout_add = (priority, ms, done) => {
+            const id = timeout_add(priority, ms, () => done() || (global._timers.delete(id), false));
+            if (new Error().stack.includes('/record-bar@'))
+                global._timers.add(id);
+            return id;
+        };
+        GLib.source_remove = id => {
+            global._timers.delete(id);
+            return source_remove(id);
+        };
+    }
+    disable() {}
+}
+JS
+
+# What a run says and how it ends: $t/<program>-<verb>, a script; without one it succeeds in silence.
+for program in rec scribe; do
+    cat > "$t/home/bin/$program" <<SH
+#!/bin/sh
+echo "$program \$*" >> "$t/calls"
+[ ! -e "$t/$program-\$1" ] || . "$t/$program-\$1"
+SH
+    chmod +x "$t/home/bin/$program"
+done
+printf '#!/bin/sh\n' > "$t/home/repos/github/MaxWolf-01/agents/mx/bin/notify"
+chmod +x "$t/home/repos/github/MaxWolf-01/agents/mx/bin/notify"
+echo "cat '$t/list'" > "$t/scribe-recordings"
+# What opens a report.
+mkdir -p "$t/data/applications"
+printf '[Desktop Entry]\nType=Application\nName=Opener\nExec=sh -c "echo \\\\$1 > %s/opened" sh %%f\nMimeType=text/html;\n' "$t" > "$t/data/applications/opener.desktop"
+printf '[Default Applications]\ntext/html=opener.desktop\nx-scheme-handler/file=opener.desktop\ntext/plain=opener.desktop\napplication/x-zerosize=opener.desktop\napplication/octet-stream=opener.desktop\n' > "$t/config/mimeapps.list"
+: > "$t/calls"
+
+# The recorder: takes its watcher, then passes on each line written to $t/say, and ends with its writer or a kill.
+cat > "$t/recorder.py" <<'PY'
+import os, socket, sys
+t = os.environ["RECORD_BAR_TEST_DIR"]
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind("\0rec:" + os.environ["XDG_RUNTIME_DIR"])
+server.listen()
+with open(os.environ["XDG_RUNTIME_DIR"] + "/rec-started", "w") as f:
+    f.write("one\n")
+watcher = server.accept()[0]
+if watcher.makefile().readline() != "watch\n":
+    sys.exit("not asked to watch")
+for line in open(t + "/say"):
+    watcher.sendall(line.encode())
+PY
+mkfifo "$t/say"
+record() { python3 "$t/recorder.py" & recorder=$!; exec 3> "$t/say"; }
+say() { jq -nc --arg state "$1" --argjson seconds "$2" --argjson more "${3:-{\}}" \
+    '{id: "one", state: $state, microphone: "RØDE", start: "2026-12-30T09:00:00+00:00", seconds: $seconds, silent: false, muted: false, heard: true} + $more' >&3; }
+
+cat > "$t/config/glib-2.0/settings/keyfile" <<INI
+[org/gnome/shell]
+disable-user-extensions=false
+disable-extension-version-validation=true
+enabled-extensions=['unsafe@test', '$uuid']
+[org/gnome/desktop/interface]
+enable-animations=false
+INI
+"$RECORD_BAR_SHELL" --headless --no-x11 --virtual-monitor 1280x720 > "$t/shell.log" 2>&1 &
+shell_pid=$!
+
+js() {
+    gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell -m org.gnome.Shell.Eval "$1" 2>/dev/null |
+        sed -E "s/^\(true, '\"?//; s/\"?'\)$//"
+}
+# As tests/mode-switch.test's.
+eventually() { # what expected command...
+    local what="$1" expected="$2" actual
+    shift 2
+    for _ in $(seq 100); do
+        actual=$("$@")
+        [ "$actual" = "$expected" ] && break
+        sleep 0.1
+    done
+    check "$what" "$expected" "$actual"
+}
+bar="Main.panel.statusArea['$uuid']"
+shows() { js "[$bar._record.style_class.split('-').pop(), $bar._recordText.text, $bar._pause.accessible_name].filter(s => s).join(', ')"; }
+colour() { js "$bar._record.get_theme_node().get_background_color().to_string()"; }
+colours=()
+last_call() { tail -n 1 "$t/calls"; }
+calls() { grep -v ' recordings ' "$t/calls"; }
+# A click of a pointer device on the button a JS expression gives, once the shell shows the pointer on it.
+tap() {
+    local on="const all = a => [a, ...a.get_children().flatMap(all)]; const b = $1;"
+    for _ in $(seq 50); do
+        [ "$(js "{ $on const [x, y] = b.get_transformed_position(), [w, h] = b.get_transformed_size();
+            global._pointer.notify_absolute_motion(GLib.get_monotonic_time(), x + w / 2, y + h / 2); b.hover }")" = true ] && break
+        sleep 0.05
+    done
+    press_again
+}
+press_again() {
+    js "{ const t = GLib.get_monotonic_time(); global._pointer.notify_button(t, 1, 1); global._pointer.notify_button(t, 1, 0); }" > /dev/null
+}
+click() { tap "$bar.$1"; }
+panel_is() { # true, for open, or false
+    click _open
+    eventually "a click on the list leaves the panel open: $1" "$1" js "$bar.menu.isOpen"
+}
+notified() { js "global._recordNotified ?? ''"; }
+# The panel's rows as text, one a line: a word button in brackets, a pickable row's box as [ ] or [x].
+words='(a => { const of = a => !a.visible || a.opacity === 0 ? [] : a.accessible_name?.startsWith("Pick ") ? [a.child.icon_name.includes("checked") ? "[x]" : "[ ]"] : a.constructor.name.includes("Button") ? [`[${a.accessible_name}]`] : a.text !== undefined ? [a.text] : a.get_children().flatMap(of); return of(a).join(" "); })'
+panel() { js "GLib.base64_encode(new TextEncoder().encode($bar._panel.get_children().map($words).join(String.fromCharCode(10))))" | base64 -d; }
+of_panel="const down = a => [a, ...a.get_children().flatMap(down)]; const all = down($bar._panel);"
+# The first button of the panel with these words.
+press() { tap "all($bar._panel).filter(a => a.accessible_name === '$1' && a.constructor.name.includes('Button'))[0]"; }
+shot() {
+    [ -n "$RECORD_BAR_SHOTS" ] || return 0
+    sleep 0.6
+    gdbus call --session -d org.gnome.Shell.Screenshot -o /org/gnome/Shell/Screenshot \
+        -m org.gnome.Shell.Screenshot.Screenshot false false "$RECORD_BAR_SHOTS/$1.png" > /dev/null
+}
+
+for _ in $(seq 100); do
+    [ "$(js "typeof $bar")" = object ] && break
+    sleep 0.2
+done
+[ "$(js "typeof $bar")" = object ] || { echo "the shell never showed the bar; its log:"; tail -n 20 "$t/shell.log"; exit 1; }
+js "Main.overview.hide()" > /dev/null
+js "global._pointer = global.stage.context.get_backend().get_default_seat().create_virtual_device(imports.gi.Clutter.InputDeviceType.POINTER_DEVICE); 1" > /dev/null
+# Until it has started up, the shell takes no click.
+for _ in $(seq 100); do [ "$(js "Main.layoutManager._startingUp || Main.overview.visible")" = false ] && break; sleep 0.1; done
+js "const watch = s => s.connect('notification-added', (_s, n) => { global._recordNotified = n.title + ': ' + n.body; });
+    Main.messageTray.getSources().forEach(watch);
+    Main.messageTray.connect('source-added', (_tray, s) => watch(s));" > /dev/null
+
+# --- the bar
+
+eventually "with no recorder it is idle" "idle, Pause" shows
+check "and has run nothing" "" "$(cat "$t/calls")"
+colours+=("$(colour)")
+shot idle
+
+echo "command -v notify >> '$t/calls'" > "$t/rec-start"
+click _record
+eventually "a click records, with mx's notify where rec finds it" "rec start
+$HOME/repos/github/MaxWolf-01/agents/mx/bin/notify" cat "$t/calls"
+record
+say recording 5
+eventually "a recording shows, whoever started it" "recording, 0 min, Pause" shows
+say recording 7740
+eventually "with the time the recorder says" "recording, 2 h 9 min, Pause" shows
+colours+=("$(colour)")
+shot recording
+click _pause
+eventually "a click on pause pauses" "rec pause" last_call
+say paused 7740
+eventually "a pause shows" "paused, 2 h 9 min, Resume" shows
+colours+=("$(colour)")
+shot paused
+click _pause
+eventually "and a click resumes" "rec resume" last_call
+say recording 7800 '{"silent": true}'
+eventually "no sound shows" "trouble, no sound, Pause" shows
+say recording 7800 '{"silent": true, "muted": true}'
+eventually "and a muted microphone" "trouble, muted, Pause" shows
+say microphone-gone 7800
+eventually "and one that went away" "trouble, no microphone, Resume" shows
+colours+=("$(colour)")
+shot trouble
+say ffmpeg-failed 7800
+eventually "and ffmpeg having stopped" "trouble, not saving, Resume" shows
+echo "echo 'rec: NOTHING WAS RECORDED: the microphone sent no sound at all' >&2" > "$t/rec-stop"
+click _record
+eventually "a click on the pill stops" "rec stop" last_call
+eventually "and what rec warns of is said" "Recording: rec: NOTHING WAS RECORDED: the microphone sent no sound at all" notified
+echo "while [ -e '$t/hold' ]; do sleep 0.1; done" >> "$t/rec-stop"
+touch "$t/hold"
+click _record
+eventually "while a stop is on its way" stop js "$bar._running"
+say stopped 7800
+eventually "a stopped recording is gone from the bar" "idle, Pause" shows
+js "$bar._record.connect('clicked', () => { global._clicked = true; })" > /dev/null
+click _record
+eventually "a click then" true js "global._clicked ?? false"
+rm "$t/hold"
+eventually "is still the stop's" null js "$bar._running"
+check "and starts no new recording" "rec stop" "$(last_call)"
+exec 3>&-
+wait "$recorder"
+
+record
+say recording 60
+eventually "the next one shows" "recording, 1 min, Pause" shows
+kill -9 "$recorder"
+eventually "and is gone once its recorder is killed" "idle, Pause" shows
+eventually "idle, the bar keeps no timer" 0 js "global._timers.size"
+check "and has run nothing since the last click" "rec stop" "$(last_call)"
+check "idle, recording, paused and in trouble each have a colour of their own" 4 "$(printf '%s\n' "${colours[@]}" | sort -u | wc -l)"
+exec 3>&-
+echo "echo 'rec: no microphone is plugged in' >&2; exit 1" > "$t/rec-start"
+click _record
+eventually "a start that fails says why" "Recording: rec: no microphone is plugged in" notified
+
+# A shell that starts while a recording runs: the extension anew.
+js "Main.extensionManager.disableExtension('$uuid')" > /dev/null
+eventually "disabled, it leaves the bar" undefined js "typeof $bar"
+python3 "$t/recorder.py" & recorder=$!
+for _ in $(seq 100); do grep -q "@rec:$XDG_RUNTIME_DIR" /proc/net/unix && break; sleep 0.1; done
+js "Main.extensionManager.enableExtension('$uuid')" > /dev/null
+exec 3> "$t/say"
+say recording 180
+eventually "enabled while a recording runs, it shows it" "recording, 3 min, Pause" shows
+say stopped 180
+exec 3>&-
+
+# --- the panel
+
+day() { date -u -d "$1" +%Y-%m-%dT"$2":00+00:00; }
+row() { jq -nc --arg id "$1" --arg start "$2" --argjson seconds "$3" --argjson project "${4:-null}" '{$id, $start, end: $start, $seconds, $project}'; }
+project() { jq -nc --arg folder "$1" --argjson recordings "$2" --argjson more "$3" '{$folder, $recordings, making: false, title: null, report: null, link: null} + $more'; }
+list() { printf '%s\n' "$@" | jq -sc . > "$t/list"; }
+lab=$(project /p/lab '["d", "e"]' '{"title": "Lab day", "report": "/p/lab/report.html"}')
+old=$(row d "$(day yesterday 14:00)" 600 "$lab")$'\n'$(row e "$(day yesterday 13:00)" 1200 "$lab")
+new=$(row c "$(day today 00:03)" 60)$'\n'$(row b "$(day today 00:02)" 7680)$'\n'$(row a "$(day today 00:01)" 240)
+runs=$(row g "$(day today 00:04)" 60 | jq -c '.end = null')
+list "$runs" "$new" "$old" "$(row f 2026-12-18T12:06:00+00:00 21360 "$(project /p/f '["f"]' '{"title": "Hackathon", "report": "/p/f/report.html", "link": "https://share/f/"}')")"
+: > "$t/calls"
+panel_is true
+eventually "the panel lists the latest recordings but the one that runs, a project's as one, each with its next step" "[ ] Today 00:03 1 min [Transcribe]
+[ ] Today 00:02 2 h 8 min [Transcribe]
+[ ] Today 00:01 4 min [Transcribe]
+Yesterday 13:00 2 recordings, 30 min Lab day [Open] [Share]
+Fri 18 Dec 12:06 5 h 56 min Hackathon [Open] [Copy link]" panel
+shot panel
+focused() { js "global.stage.key_focus?.accessible_name ?? 'nothing'"; }
+js "{ $of_panel all.filter(b => b.accessible_name === 'Share')[0].grab_key_focus(); }" > /dev/null
+key() { js "{ global._keys ??= global.stage.context.get_backend().get_default_seat().create_virtual_device(imports.gi.Clutter.InputDeviceType.KEYBOARD_DEVICE);
+    const t = GLib.get_monotonic_time(); global._keys.notify_keyval(t, $1, 1); global._keys.notify_keyval(t, $1, 0); }" > /dev/null; }
+key 0xff0d
+eventually "a share asked for by keyboard leaves it on Cancel" Cancel focused
+key 0xff0d
+eventually "so a second Enter puts nothing online" "Yesterday 13:00 2 recordings, 30 min Lab day [Open] [Share]" eval 'panel | tail -n 2 | head -n 1'
+press "Pick Today 00:03"
+eventually "one picked shows, and still goes alone" "[x] Today 00:03 1 min [Transcribe]" eval 'panel | head -n 1'
+press "Pick Today 00:01"
+eventually "two picked can be transcribed as one" "[x] Today 00:03 1 min
+[ ] Today 00:02 2 h 8 min [Transcribe]
+[x] Today 00:01 4 min
+Yesterday 13:00 2 recordings, 30 min Lab day [Open] [Share]
+Fri 18 Dec 12:06 5 h 56 min Hackathon [Open] [Copy link]
+[Transcribe 2 as one]" panel
+shot picked
+echo "echo /p/new" > "$t/scribe-new"
+joined=$(project /p/new '["a", "c"]' '{"making": true}')
+list "$(row c "$(day today 00:03)" 60 "$joined")" "$(row b "$(day today 00:02)" 7680)" "$(row a "$(day today 00:01)" 240 "$joined")" "$old"
+press "Transcribe 2 as one"
+eventually "they become one project, made in the background" "scribe new c a --in $HOME/Documents/scribe --me Max
+scribe make /p/new --background" calls
+eventually "which shows as being made" "Today 00:01 2 recordings, 5 min Transcribing…
+Today 00:02 2 h 8 min [Transcribe]
+Yesterday 13:00 2 recordings, 30 min Lab day [Open] [Share]" panel
+
+press Share
+eventually "a share asks first" "Yesterday 13:00 2 recordings, 30 min Lab day [Put online with audio?] [Cancel]" eval 'panel | tail -n 1'
+shot asking
+check "and has put nothing online" "" "$(grep share "$t/calls")"
+# Where Share stood, as the second click of a double click.
+press_again
+eventually "a second click on the same spot takes the question back" "Yesterday 13:00 2 recordings, 30 min Lab day [Open] [Share]" eval 'panel | tail -n 1'
+press Share
+eventually "a share asks each time" "[Put online with audio?] [Cancel]" eval 'panel | tail -n 1 | grep -o "\[.*"'
+panel_is false
+panel_is true
+eventually "and so does closing the panel" "Yesterday 13:00 2 recordings, 30 min Lab day [Open] [Share]" eval 'panel | tail -n 1'
+check "with nothing put online still" "" "$(grep share "$t/calls")"
+echo "echo 'scribe: no way online' >&2; exit 1" > "$t/scribe-share"
+press Share
+eventually "a share asks again" "[Put online with audio?] [Cancel]" eval 'panel | tail -n 1 | grep -o "\[.*"'
+press "Put online with audio?"
+eventually "a share that fails says why" "Report not put online: scribe: no way online" notified
+eventually "and can be tried again" "[Open] [Share]" eval 'panel | tail -n 1 | grep -o "\[.*"'
+: > "$t/calls"
+echo "echo https://share/lab/" > "$t/scribe-share"
+press Share
+eventually "a share asks again" "[Put online with audio?] [Cancel]" eval 'panel | tail -n 1 | grep -o "\[.*"'
+press "Put online with audio?"
+eventually "the second click puts the report online" "scribe share /p/lab" eval 'grep share "$t/calls"'
+eventually "and says so" "Report online, link copied: https://share/lab/" notified
+clipboard() {
+    js "imports.gi.St.Clipboard.get_default().get_text(imports.gi.St.ClipboardType.CLIPBOARD, (_c, text) => { global._clip = text; })" > /dev/null
+    js "global._clip ?? ''"
+}
+eventually "with the link in the clipboard" "https://share/lab/" clipboard
+
+failed=$(project /p/failed '["b"]' '{}')
+list "$(row b "$(day today 00:02)" 7680 "$failed")" "$(row f 2026-12-18T12:06:00+00:00 21360 "$(project /p/f '["f"]' '{"title": "Hackathon", "report": "/p/f/report.html", "link": "https://share/f/"}')")"
+echo "echo 'scribe: another scribe make is working on /p/failed' >&2; exit 1" > "$t/scribe-make"
+panel_is false
+panel_is true
+eventually "a project whose make failed can be transcribed again" "Today 00:02 2 h 8 min [Transcribe]" eval 'panel | head -n 1'
+: > "$t/calls"
+press Transcribe
+eventually "as the project it is" "scribe make /p/failed --background" calls
+eventually "and a make that does not start says why" "Transcription not started: scribe: another scribe make is working on /p/failed" notified
+press "Copy link"
+eventually "a report online gives its link" "https://share/f/" clipboard
+check "without another upload" "" "$(grep share "$t/calls")"
+
+rm "$t/scribe-make"
+list "$(row b "$(day today 00:02)" 7680)" "$(row a "$(day today 00:01)" 240)" "$(row h "$(day today 00:00)" 18000 "$(project /p/h '["h#00:01-00:11"]' '{"title": "Lunch", "report": "'"$t"'/report.html"}')")"
+panel_is true
+eventually "a project of a stretch shows no length, which is not the recording's" "Today 00:00 Lunch [Open] [Share]" eval 'panel | tail -n 1 | sed "s/  */ /g"'
+: > "$t/calls"
+touch "$t/hold"
+echo "while [ -e '$t/hold' ]; do sleep 0.1; done; echo /p/a" > "$t/scribe-new"
+js "{ $of_panel all.filter(b => b.accessible_name === 'Transcribe')[1].grab_key_focus(); }" > /dev/null
+key 0xff0d
+eventually "one recording is transcribed alone" "scribe new a --in $HOME/Documents/scribe --me Max" calls
+key 0xff0d
+eventually "a second Enter reaches no other recording" "Today 00:02 2 h 8 min [Transcribe]" eval 'panel | head -n 1'
+rm "$t/hold"
+eventually "its project is made" "scribe new a --in $HOME/Documents/scribe --me Max
+scribe make /p/a --background" calls
+touch "$t/report.html"
+press Open
+eventually "Open opens the report" "$t/report.html" eval 'cat "$t/opened" 2>/dev/null'
+
+echo "echo 'scribe: rec is not on PATH' >&2; exit 1" > "$t/scribe-recordings"
+panel_is true
+eventually "a list that cannot be read says why" "scribe: rec is not on PATH" eval 'panel | head -n 1'
+
+check "the shell logged no error of the bar's" "" "$(grep -A 3 "JS ERROR" "$t/shell.log" | head -n 12)"
+[ "$failures" -eq 0 ] || { echo "--- shell log tail:"; tail -n 20 "$t/shell.log"; }
+finish

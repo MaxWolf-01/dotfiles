@@ -50,9 +50,9 @@ let
         description = "Capabilities placement must not offer by itself, though the machine has them.";
       };
       placement = mkOption {
-        type = types.nullOr (types.enum [ "last" ]);
+        type = types.nullOr (types.enum [ "first" "last" ]);
         default = null;
-        description = "`last`: chosen only when no other host can take the spawn.";
+        description = "`first`: chosen before the others that can take the spawn; `last`: only when no other can.";
       };
     };
   };
@@ -110,6 +110,11 @@ let
         default = null;
         description = "The file of its timers, from the repo's root, whose restic backups it runs (`hosts backups`).";
       };
+      queue = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "The path of `queue` there, on the one machine that keeps the order of the workers that wait (./queue.nix).";
+      };
       workers = mkOption {
         type = types.listOf worker;
         default = [ ];
@@ -117,6 +122,9 @@ let
       };
     };
   };
+
+  # What no worker host will ever offer. Said of one that is off too, or a check that needs it would wait for that host.
+  laptopOnly = [ "claude-shell" "agy-login" ];
 
   # A worker user's HOST.md frontmatter, every field it sets.
   frontmatter = host: w:
@@ -173,9 +181,10 @@ in
           { run = [ "host-unlock-receive" "jarvis" ]; secret = "jarvis-vm-luks"; }
         ];
         timers = "nix/home/pc-timers.nix";
+        queue = "/home/max/repos/github/MaxWolf-01/agents/mx/bin/queue";
         workers = [
-          { user = "agent"; account = "personal"; isolated = true; withholds = [ "gpu" ]; }
-          { user = "agent-hl"; account = "helferline"; isolated = true; withholds = [ "gpu" ]; }
+          { user = "agent"; account = "personal"; isolated = true; withholds = [ "gpu" ] ++ laptopOnly; }
+          { user = "agent-hl"; account = "helferline"; isolated = true; withholds = [ "gpu" ] ++ laptopOnly; }
         ];
       }
       {
@@ -185,7 +194,7 @@ in
         sessions = true;
         timers = "nix/home/timers.nix";
         # The laptop's GPU overheats under load.
-        workers = [ { user = "max"; isolated = false; placement = "last"; withholds = [ "gpu" ]; } ];
+        workers = [ { user = "max"; isolated = false; placement = "last"; has = [ "claude-shell" "agy-login" ]; withholds = [ "gpu" ]; } ];
       }
       {
         name = "xmg19";
@@ -194,8 +203,8 @@ in
         # Its /home (../nixos/xmg19/home-unlock.nix).
         unlock = [ { run = [ "sudo" "host-unlock-receive" ]; secret = "xmg19-home-luks"; } ];
         workers = [
-          { user = "agent"; account = "personal"; isolated = true; }
-          { user = "agent-hl"; account = "helferline"; isolated = true; }
+          { user = "agent"; account = "personal"; isolated = true; placement = "first"; withholds = laptopOnly; }
+          { user = "agent-hl"; account = "helferline"; isolated = true; placement = "first"; withholds = laptopOnly; }
         ];
       }
     ];

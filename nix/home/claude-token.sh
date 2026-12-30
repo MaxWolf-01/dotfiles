@@ -16,14 +16,19 @@
 #            profile mode, and on its own /login only where none is minted. A
 #            switched account with no token stops claude rather than start it on
 #            the profile's own login. A caller with CLAUDE_ACCOUNT_SWITCH=ignore
-#            (the scheduled units) is never switched.
+#            (the scheduled units) is never switched; one with
+#            CLAUDE_ACCOUNT_SWITCH=keep (a session renewal) keeps the login its
+#            environment carries: CLAUDE_CODE_OAUTH_TOKEN and CLAUDE_ACCOUNT
+#            where they are set, the profile's own login where they are not, in
+#            either mode.
 #
 # The token reaches claude in CLAUDE_CODE_OAUTH_TOKEN, with the account's name in
 # CLAUDE_ACCOUNT, which claude's hooks inherit: the mx plugin's session-page hook
 # names the session's account from it. Where claude gets no token, it runs on the
 # profile's own login and gets no CLAUDE_ACCOUNT either. Both are dropped from the
-# caller's environment first, so a session started from another account's shell
-# never runs on, or is named for, that account.
+# caller's environment first (except under CLAUDE_ACCOUNT_SWITCH=keep), so a
+# session started from another account's shell never runs on, or is named for,
+# that account.
 #
 # The real claude is the next one on PATH after this wrapper, and is exec'd,
 # so it keeps the pid the caller started: tmux-save finds a session's pane by
@@ -52,6 +57,10 @@ done
 if [ -z "$real" ]; then
     echo "claude: no claude on PATH behind this wrapper ($self); install Claude Code (claude.ai/install.sh)" >&2
     exit 127
+fi
+
+if [ "${CLAUDE_ACCOUNT_SWITCH:-}" = keep ]; then
+    exec "$real" "$@"
 fi
 
 unset CLAUDE_CODE_OAUTH_TOKEN CLAUDE_ACCOUNT

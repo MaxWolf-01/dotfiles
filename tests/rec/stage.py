@@ -83,10 +83,11 @@ class Stage:
             "REC_FILE_SECONDS": str(file_seconds),
             "TZ": "Europe/Berlin",
         }
+        self.env.pop("TMUX_PANE", None)  # the pane the tests themselves run in
         atexit.register(self.clear)
 
     def sends(self, what: str) -> None:
-        """What the microphone sends from now on: "nothing", "zeros", "hiss" (a quiet room), or "clock"."""
+        """What the microphone sends from now on: "nothing", "zeros", "hiss" (a quiet room), "rush" (audio faster than time), or "clock"."""
         (self.root / "mic-sends").write_text(what)
 
     def plug(self, nodes: list[dict]) -> None:

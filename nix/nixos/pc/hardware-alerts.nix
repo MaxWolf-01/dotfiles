@@ -72,6 +72,7 @@ in
   # the workers (../agent-user.nix), and the test would compete with them there.
   systemd.services.memory-test = {
     description = "Stress the RAM and mail if it fails";
+    restartIfChanged = false;
     serviceConfig = {
       Type = "oneshot";
       User = "max";
@@ -135,6 +136,7 @@ in
 
   systemd.services.zpool-fill-check = {
     description = "Mail when tank passes ${toString fillThreshold}% full";
+    restartIfChanged = false;
     serviceConfig = {
       Type = "oneshot";
       User = "max";

@@ -1,0 +1,321 @@
+/// Reads the recorded days back.
+namespace proc_load
+
+/// Where the window ends.
+@derive(Copy)
+pub enum End {
+    Now
+    /// Seconds into today.
+    Clock(i64)
+    /// A naive time.
+    At(i64)
+}
+
+/// The busiest `limit` rows of the `since` seconds before `until`, as text; `now` is in nanoseconds.
+pub fn top(dir: str, now_ns: i64, since: i64, until: End, limit: u64, by: By) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+    let now = std.time.Timestamp { ns: now_ns }
+    let today = naive_of(std.time.local(now)?)
+    let end = match until { .Now => today, .Clock(s) => today - today % 86400 + s, .At(n) => n }
+    let end_ns = if until is .Now { now_ns } else { at_second(moment_of(end)?).ns }
+    let begin = end - since
+    // Where the window ends now, it begins as far into its second as now is.
+    let into_second = if until is .Now { now_ns % 1_000_000_000 } else { 0 }
+    let start_ns = at_second(moment_of(begin)?).ns + into_second
+    let w = read_window(dir, start_ns, end_ns, days(begin), days(end))?
+    let seconds = std.num.max(w.minutes, 1).to_f64() * 60.0
+    let rows = if by is .name { by_name(w.rows) } else { std.mem.take(mut w.rows) }
+    rows.sort_by { a, b => b.cpu.cmp(a.cpu) }
+
+    let from = std.time.format_civil(civil_of(begin), "%H:%M")
+    let to = std.time.format_civil(civil_of(end), "%H:%M")
+    let out = "$from–$to, ${w.minutes} minutes recorded, newest ${ago(w.newest, now_ns)}, newest Firefox tab map ${ago(w.firefox_newest, now_ns)}\n"
+    out.push("   avg   peak     RSS     PID  what\n")
+    for i in 0..std.num.min(limit, rows.len()) {
+        let avg = cell(std.text.fmt_f64_fixed_ties_even(rows[i].cpu / seconds * 100.0, 1), 5)
+        let peak = cell(std.text.fmt_f64_fixed_ties_even(rows[i].peak / 60.0 * 100.0, 0), 5)
+        let rss = cell("${rows[i].rss}", 6)
+        let pid = cell(if by is .name { "" } else { "${rows[i].pid}" }, 7)
+        out.push("$avg% $peak% ${rss}M $pid  ${first_chars(rows[i].what, 140)}\n")
+    }
+    out
+}
+
+priv fn cell(text: str, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_start(mut out, text, width, std.text.Char(' '))
+    out
+}
+
+priv fn ago(t: Option<i64>, now_ns: i64) -> str {
+    let .Some(at) = t else { return "none" }
+    let seconds = (now_ns - at_second(at).ns) / 1_000_000_000
+    if seconds < 120 { "${seconds}s ago" } else { "${seconds / 60}m ago" }
+}
+
+priv fn by_name(rows: Vec<Row>) -> Vec<Row> {
+    let slots: Map<str, u64> = Map.new()
+    let merged: Vec<Row> = []
+    for row in rows {
+        let i = slots.lookup(row.name) ?? merged.len()
+        if i == merged.len() {
+            slots.insert(row.name.clone(), i)
+            merged.push(Row { pid: 0, what: row.name.clone(), name: row.name.clone(), inner: 0 })
+        }
+        merged[i].cpu += row.cpu
+        // An upper bound: the processes' busiest minutes need not coincide.
+        merged[i].peak += row.peak
+        merged[i].rss += row.rss
+    }
+    merged
+}
+
+priv struct Window {
+    rows: Vec<Row>
+    /// How many minutes it holds lines for.
+    minutes: u64
+    /// The times of the newest procs line and the newest Firefox line read.
+    newest: Option<i64>
+    firefox_newest: Option<i64>
+}
+
+priv struct Row {
+    pid: u64
+    what: str
+    /// The program: the file name of the command's executable, or the process's comm where it has none.
+    name: str
+    /// The pid inside the process's own pid namespace, the one Firefox's tab map uses.
+    inner: u64
+    /// CPU seconds in the window.
+    cpu: f64 = 0.0
+    /// The most CPU seconds in any one minute.
+    peak: f64 = 0.0
+    /// The largest resident memory seen, in MiB.
+    rss: u64 = 0
+}
+
+priv struct Command {
+    comm: str
+    cmd: str
+    /// The pid inside the process's own namespace; files from before it was recorded lack it.
+    inner: Option<u64>
+    /// Its row, once it has one.
+    row: Option<u64> = .None
+}
+
+/// What a Firefox process serves; `titles` are its tabs' titles, or their addresses where they have none.
+priv struct Tabs { kind: str, origin: str, titles: Set<str> }
+
+/// Rows for every process that shows up from `start_ns` until `end_ns`, on the local days `first` to `last`.
+priv fn read_window(dir: str, start_ns: i64, end_ns: i64, first: i64, last: i64) -> Window needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let commands: Map<u64, Command> = Map.new()
+    let rows = Rows {}
+    let w = Window { rows: [], minutes: 0, newest: .None, firefox_newest: .None }
+    // Command lines are written once a day, so the day's file is read from its start.
+    each_line(dir, "procs", first, last) { line =>
+        read_procs_line(line, start_ns, end_ns, mut w, mut commands, mut rows)?
+        true
+    }?
+
+    let tabs: Map<u64, Tabs> = Map.new()
+    each_line(dir, "firefox", first - 1, last) { line =>
+        let t = line.field("t")?.as_i64()?
+        let ns = at_second(t).ns
+        if ns < end_ns {
+            w.firefox_newest = .Some(t)
+            read_tabs(line, ns < start_ns, mut tabs)?
+        }
+        ns < end_ns
+    }?
+    w.rows = std.mem.take(mut rows.all)
+    for row in mut w.rows {
+        // A line written after the window's first can carry the namespace pid an older one lacks.
+        if commands.get_view(row.pid) is .Some(c) && c.inner is .Some(n) { row.inner = n }
+        if row.name == "firefox" && tabs.get_view(row.inner) is .Some(t) { row.what = tab_text(t) }
+    }
+    w
+}
+
+/// Hands `each` every line of the days `first` to `last` that is whole JSON, until it answers false.
+priv fn each_line(dir: str, kind: str, first: i64, last: i64, each: std.json.Cursor -> bool fails E) needs { std.sys.Fs } fails { std.sys.IoError, E } {
+    let text = std.bytes.Bytes.new()
+    for day in first..last + 1 {
+        let path = "$dir/$kind/${std.time.format_date(std.time.civil_from_days(day))}.jsonl"
+        if !std.sys.Fs.exists(path)? { continue }
+        text.clear()
+        std.sys.Fs.read_into(path, mut text)?
+        let at: u64 = 0
+        while at < text.len() {
+            let end = text.view_of().find_byte(at, text.len(), '\n')
+            let line = text.view_range(at, end)
+            at = end + 1
+            if is_whole(line) {
+                if !each(std.json.Cursor.new(line))? { return }
+                continue
+            }
+            // Bytes that are no UTF-8 are no JSON to Blood; what a crash cut short stays none.
+            let mended = std.bytes.of_str(std.text.from_utf8_lossy(line))
+            if is_whole(mended) { if !each(std.json.Cursor.new(mended))? { return } }
+        }
+    }
+}
+
+priv fn is_whole(line: [u8]) -> bool {
+    let c = std.json.Cursor.new(line)
+    (try c.skip_value()) is .Ok(_) && c.at_end()
+}
+
+/// What a procs line adds to the window from `start_ns` until `end_ns`.
+priv fn read_procs_line(line: std.json.Cursor, start_ns: i64, end_ns: i64, mut w: Window, mut commands: Map<u64, Command>, mut rows: Rows) fails { std.json.Bad } {
+    read_commands(line, mut commands)?
+    let t = line.field("t")?.as_i64()?
+    let ns = at_second(t).ns
+    if ns < start_ns || ns >= end_ns { return }
+    w.newest = .Some(t)
+    w.minutes += 1
+    read_minute(line, mut commands, mut rows)?
+}
+
+priv fn read_commands(line: std.json.Cursor, mut commands: Map<u64, Command>) fails { std.json.Bad } {
+    let .Some(new) = line.get_field("new")? else { return }
+    while new.next_field()? is .Some(f) {
+        let pid = pid_of(f.key_raw)?
+        let comm = f.value.index(0)?.as_str()?
+        let cmd = f.value.index(1)?.as_str()?
+        let rest = f.value
+        let _ = rest.next_elem()?
+        let _ = rest.next_elem()?
+        let inner: Option<u64> = .None
+        if rest.next_elem()? is .Some(n) { inner = .Some(n.as_u64()?) }
+        commands.insert(pid, Command { comm, cmd, inner })
+    }
+}
+
+priv fn read_minute(line: std.json.Cursor, mut commands: Map<u64, Command>, mut rows: Rows) fails { std.json.Bad } {
+    let procs = line.field("p")?
+    while procs.next_field()? is .Some(f) {
+        let values = f.value
+        let .Some(first) = values.next_elem()? else { continue }
+        let .Some(second) = values.next_elem()? else { continue }
+        let cpu = first.as_f64()?
+        let rss = second.as_u64()?
+        let i = row_of(pid_of(f.key_raw)?, mut commands, mut rows)
+        rows.all[i].cpu += cpu
+        if cpu > rows.all[i].peak { rows.all[i].peak = cpu }
+        if rss > rows.all[i].rss { rows.all[i].rss = rss }
+    }
+}
+
+priv struct Rows { all: Vec<Row> = [], by_process: Map<str, u64> = Map.new() }
+
+/// The row of the process that has `pid` now.
+priv fn row_of(pid: u64, mut commands: Map<u64, Command>, mut rows: Rows) -> u64 {
+    let slot = commands.ensure(pid, Command { comm: "?", cmd: "", inner: .None })
+    let c = commands.values_view()[slot]
+    if c.row is .Some(i) { return i }
+    let fresh = rows.all.len()
+    let i = rows.by_process.ensure("$pid ${c.comm}${c.cmd}", fresh)
+    let at = rows.by_process.values_view()[i]
+    if at == fresh { rows.all.push(Row { pid, what: label(c.comm, c.cmd), name: program(c.comm, c.cmd), inner: c.inner ?? pid }) }
+    commands.with_value_mut(slot) { mut k => k.row = .Some(at) }
+    at
+}
+
+priv fn read_tabs(line: std.json.Cursor, before: bool, mut tabs: Map<u64, Tabs>) fails { std.json.Bad } {
+    let .Some(procs) = line.get_field("procs")? else { return }
+    while procs.next_elem()? is .Some(p) {
+        let pid = p.field("pid")?.as_u64()?
+        // The map is written when it changes, so the last one before the window also counts.
+        if before || !tabs.contains(pid) {
+            tabs.insert(pid, Tabs { kind: text_field(p, "type")?, origin: text_field(p, "origin")?, titles: Set.new() })
+        }
+        let titles: Vec<str> = []
+        if p.get_field("tabs")? is .Some(found) {
+            let list = found
+            while list.next_elem()? is .Some(tab) {
+                let title = text_or_none(tab.index(0)?)?
+                titles.push(if title.is_empty() { text_or_none(tab.index(1)?)? } else { title })
+            }
+        }
+        let _ = tabs.modify(pid) { mut t => for s in titles { if !s.is_empty() { let _ = t.titles.insert(s.clone()) } } }
+    }
+}
+
+priv fn pid_of(key: [u8]) -> u64 fails { std.json.Bad } {
+    let pid = std.num.parse_i64_bytes(key) ?? -1
+    if pid < 0 { fail std.json.Bad { at: 0, expected: "a pid", found: .Str } }
+    pid.to_u64()
+}
+
+priv fn text_field(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    if c.get_field(key)? is .Some(v) { text_or_none(v)? } else { "" }
+}
+
+/// The text at `c`, empty for null.
+priv fn text_or_none(c: std.json.Cursor) -> str fails { std.json.Bad } { if c.kind()? is .Null { "" } else { c.as_str()? } }
+
+priv fn tab_text(t: Tabs) -> str {
+    let head = "firefox ${t.kind} ${if t.origin.is_empty() { t.kind } else { t.origin }}"
+    if t.titles.is_empty() { head } else { "$head: ${std.text.join(t.titles.items(), " | ")}" }
+}
+
+priv fn label(comm: str, cmd: str) -> str {
+    let kind = value_after(cmd, "--type=", { c => (c >= 'a' && c <= 'z') || c == '-' })
+    if kind.is_empty() { return if cmd.is_empty() { comm.clone() } else { cmd.clone() } }
+    let sub = value_after(cmd, "--utility-sub-type=", { c => c == '.' || c == '_' || std.text.is_alphanumeric(c) })
+    if sub.is_empty() { return "$comm $kind" }
+    let parts = sub.split(".")
+    "$comm $kind ${parts[parts.len() - 1]}"
+}
+
+/// The first run of `kept` characters that follows `flag` in `cmd`; empty where there is none.
+priv fn value_after(cmd: str, flag: str, kept: std.text.Char -> bool) -> str {
+    let at: u64 = 0
+    while (try cmd.find_from(flag, at)) is .Ok(hit) {
+        let from = hit + flag.len()
+        let to = from
+        while to < cmd.len() {
+            let c = std.text.decode_char(cmd, to)
+            if !kept(c.c) { break }
+            to += c.len
+        }
+        if to > from { return cmd[from..to].clone() }
+        at = from
+    }
+    ""
+}
+
+priv fn program(comm: str, cmd: str) -> str {
+    let path = cmd[0..cmd.find(" ") ?? cmd.len()].clone()
+    let slash: Option<u64> = (try path.rfind("/")).ok()
+    let name = if slash is .Some(at) { path[at + 1..].clone() } else { path }
+    if name.starts_with(".") { name = name[1..].clone() }
+    if name.ends_with("-wrapped") { name = name[0..name.len() - 8].clone() }
+    if name.is_empty() { comm.clone() } else { name }
+}
+
+// A naive time is wall time without a zone, in seconds since 1970-01-01 00:00.
+
+priv fn naive_of(d: std.time.DateTime) -> i64 {
+    let t = d.time
+    std.time.days_from_civil(d.date) * 86400 + t.hour.to_i64() * 3600 + t.minute.to_i64() * 60 + t.second.to_i64()
+}
+
+priv fn civil_of(naive: i64) -> std.time.DateTime { std.time.utc(at_second(naive)) }
+
+priv fn local_naive(t: i64) -> i64 needs { std.sys.Clock } fails { std.sys.IoError } { t + std.sys.Clock.zone_offset(at_second(t))? }
+
+/// The moment a local wall time names, in seconds: the first where the clocks were set back over it, and as if
+/// they had not been where they were set forward over it.
+priv fn moment_of(naive: i64) -> i64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let ahead = std.sys.Clock.zone_offset(at_second(naive))?
+    let one = naive - ahead
+    if local_naive(one)? == naive {
+        let before = one - 86400
+        let earlier = naive - std.sys.Clock.zone_offset(at_second(before))?
+        return if earlier < one && local_naive(earlier)? == naive { earlier } else { one }
+    }
+    let other = naive - std.sys.Clock.zone_offset(at_second(one))?
+    if local_naive(other)? == naive { other } else { std.num.max(one, other) }
+}
+
+priv fn days(naive: i64) -> i64 { (naive - (naive % 86400 + 86400) % 86400) / 86400 }
