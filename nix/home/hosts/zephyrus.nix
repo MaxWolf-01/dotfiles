@@ -49,8 +49,8 @@ in
 
   # What Claude Code sessions run, apart from the sessions themselves: their Bash
   # calls and jobs share this much, so the desktop stays usable whatever they
-  # start. bin/claude-shell/bash puts them here, and refuses suites and builds
-  # wherever this file exists.
+  # start. bin/claude-shell/bash puts them here, and lets a suite or a build
+  # start only where `room may` allows it, wherever this file exists.
   xdg.configFile."systemd/user/agentwork.slice".text = ''
     [Slice]
     MemoryMax=8G
@@ -88,7 +88,7 @@ in
     (pkgs.writeShellScriptBin "room" ''exec ${config.home.homeDirectory}/repos/github/MaxWolf-01/agents/mx/bin/room "$@"'')
   ];
   containerHub.tools = [ hostSlots ]; # the slots the hub tab shows for a move here
-  # The heavy runs here (`room --help`), all of them max's. Nothing limits what did not ask: these are his own shells.
+  # The heavy runs here (`room --help`). Nothing limits what did not ask in max's own shells.
   home.sessionVariables.ROOM_DIR = "/run/user/1000/room";
   systemd.user.sessionVariables.ROOM_DIR = config.home.sessionVariables.ROOM_DIR; # for the hub and what a timer runs
   systemd.user.tmpfiles.rules = [
@@ -96,6 +96,8 @@ in
     "f %t/host-slots/lock 0600 - - -"
     "d %t/room 0700 - - -"
     "f %t/room/lock 0600 - - -"
+    # It takes agents' work by word, and holds each heavy run in this slice.
+    "f+ %t/room/by-word 0600 - - - agentwork.slice"
   ];
 
   # Every process here is max's, so the hub keeps its loopback port beside the

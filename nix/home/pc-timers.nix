@@ -501,6 +501,38 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
+  # --- mx's whole slow check, on xmg19 ---
+  # Runs only when something landed since the last run; a failure becomes an open ticket of the
+  # agents repo: `tools/nightly_check.ts --help`. Here because pc is up all night, reaches xmg19
+  # and holds the tracker, which xmg19 does not. uv runs the tracker, mx/bin is where the agent
+  # repo's hooks find it to push the ticket, jq builds bin/run-log's line.
+
+  systemd.user.services.nightly-check = {
+    Unit = {
+      Description = "mx's whole slow check, on xmg19";
+      After = [ "network-online.target" "ssh-agent.service" ];
+      Wants = [ "network-online.target" "ssh-agent.service" ];
+    };
+    Service = {
+      Type = "oneshot";
+      TimeoutStartSec = "4h"; # past the 3 h the check may take there
+      Environment = [
+        "PATH=${agents}/mx/bin:${lib.makeBinPath (with pkgs; [ bash bun coreutils git jq openssh uv ])}"
+        "SSH_AUTH_SOCK=${sshAuthSock}"
+      ];
+      ExecStart = "${agents}/tools/nightly_check.ts --host agent-hl@xmg19 --run-log ${dotfiles}/bin/run-log";
+    };
+  };
+
+  systemd.user.timers.nightly-check = {
+    Unit.Description = "mx's whole slow check, on nights after something landed";
+    Timer = {
+      OnCalendar = "*-*-* 01:30:00";
+      Persistent = true;
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
   # --- Jarvis's backup repository, rsync.net → PC ---
   # He pushes it there himself, some hours earlier (nix/nixos/jarvis/backup.nix). The copy is on
   # tank/max/restic, which the cold disks carry.
