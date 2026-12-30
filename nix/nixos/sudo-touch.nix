@@ -33,7 +33,7 @@ in
     })
     (lib.range 1 (asks - 1)));
   # pam_rssh takes one address for every sudo, and each login has an agent socket
-  # of its own. systemd holds this socket and starts the relay per connection.
+  # of its own.
   systemd.sockets.sudo-touch-relay = {
     description = "Where sudo asks for a YubiKey touch";
     wantedBy = [ "sockets.target" ];

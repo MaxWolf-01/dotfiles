@@ -1,7 +1,6 @@
 """Relay one connection to the YubiKey agent of the login the connecting process runs in.
 
-sudo's pam_rssh connects to one socket for every sudo (sudo-touch.nix), and systemd starts this once per connection,
-with the connection as stdin. The process is known by the pid the kernel gives for its end of the connection.
+The connection is stdin, and the process is known by the pid the kernel gives for its other end.
 
 A login is recognised by the process of its sshd, whose pid is in the name of the agent socket it opened
 (~/.ssh/agent/s.<host>.sshd.<pid>.<random>), or by $SUDO_TOUCH_AGENT, which sudo-touch-login.zsh sets to that socket
@@ -20,7 +19,7 @@ def main() -> None:
     asking = socket.socket(fileno=0)
     pid, _, _ = struct.unpack("3i", asking.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
     sockets = (Path.home() / ".ssh/agent").glob("s.*.sshd.*")
-    newest_first = [str(path) for path in sorted(sockets, key=mtime, reverse=True)]
+    newest_first = [str(path) for path in sorted(sockets, key=lambda path: path.stat().st_mtime, reverse=True)]
     for path in in_order(newest_first, ancestry(pid)):
         agent = socket.socket(socket.AF_UNIX)
         try:
@@ -59,13 +58,6 @@ def started_with(pid: int, name: str) -> str:
     except OSError:  # sudo itself and sshd are closed to the user
         return ""
     return next((v.partition(b"=")[2].decode(errors="replace") for v in variables if v.startswith(f"{name}=".encode())), "")
-
-
-def mtime(path: Path) -> float:
-    try:
-        return path.stat().st_mtime
-    except OSError:  # its login ended just now
-        return 0
 
 
 def relay(one: socket.socket, other: socket.socket) -> None:

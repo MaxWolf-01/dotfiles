@@ -44,6 +44,9 @@ pkgs.testers.runNixOSTest {
     services.openssh.enable = true;
     programs.zsh.enable = true;
     environment.systemPackages = [ pkgs.tmux ];
+    # What a tmux of max's on pc hands on to a new pane.
+    environment.etc."tmux.conf".text = lib.concatLines (lib.filter (lib.hasInfix "update-environment")
+      (lib.splitString "\n" flake.nixosConfigurations.pc.config.home-manager.users.max.programs.tmux.extraConfig));
     users.users.max = {
       isNormalUser = true;
       uid = 1000;
@@ -201,8 +204,12 @@ pkgs.testers.runNixOSTest {
         login("latest")
         asks_only("kept", "starter", "early", "late", "latest")
 
-    with subtest("once that login has ended, it asks the newest one still open"):
-        ends("starter", "latest", still_open=2)
+    with subtest("a sudo in a new session of that tmux asks the login that opened the session"):
+        login("visitor", f"tmux new-session -s visit {shlex.quote(sudo_once('visit') + '; sleep infinity')}")
+        asks_only("visit", "visitor", "starter", "early", "late", "latest")
+
+    with subtest("once the login that started a tmux has ended, a sudo in it asks the newest one still open"):
+        ends("starter", "latest", "visitor", still_open=2)
         asks_only("left", "late", "early")
 
     with subtest("with no login open, sudo goes on to the password at once"):

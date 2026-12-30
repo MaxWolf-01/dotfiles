@@ -63,9 +63,10 @@ The password still works, so sudo is not locked; the touch is just not taken.
   where a relay (`nix/nixos/sudo-touch-relay.py`) passes it to the agent of the
   login sudo runs in, or of the newest login still open, while `SSH_AUTH_SOCK`
   stays on the host's own agent for git. `SSH_AUTH_SOCK=/run/sudo-touch/max
-  ssh-add -L` on the host asks the same agent a sudo in that shell would: an
-  error means that no login from the laptop is open, so open a new `ssh pc`; no
-  sk keys means that the laptop's agent holds none. The relay's errors are in
+  ssh-add -L` on the host asks the same agent a sudo in that shell would. An
+  error means that no login that forwards the agent is open, or that the agent
+  is stopped: `systemctl --user status ssh-sk-agent` on zephylux, then a new
+  `ssh pc`. No sk keys means that the agent holds none. The relay's errors are in
   `journalctl -b -u 'sudo-touch-relay@*'`.
 - **A blink, a touch, and still the password prompt.** pam_rssh refused the
   signature. `journalctl -b _COMM=sudo` on that host says why; for more, set
