@@ -2,14 +2,15 @@
 # tier: fast
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["boto3>=1.36", "moto[server]>=5"]
+# dependencies = ["boto3>=1.36", "markdown-it-py", "moto[server]>=5", "tyro"]
 # ///
 """Check where bin/vault-sync puts a published note's media. Run it directly; no framework.
 
 Media a published note references lands in the bucket under its file name,
 none of it lands in the quartz content dir, and each object is byte-identical
 to the vault's file. Two media files under one name are refused before the
-upload.
+upload. What a sync prints names what
+changed and what is missing or refused, never a note that is as it was.
 
 vault-sync runs as the hook runs it, as a subprocess against a fixture vault,
 with an in-process S3 server (moto) standing in for R2. HOME points at a
@@ -21,6 +22,7 @@ Example:
 """
 
 import hashlib
+import json
 import logging
 import os
 import random
@@ -33,9 +35,10 @@ import boto3
 from moto.server import ThreadedMotoServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check import check, finish, free_port  # noqa: E402
+from check import bin_module, check, finish, free_port  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
+vault_sync = bin_module("vault-sync")
 BUCKET = "mwolf-dev-media"
 NO_CREDENTIALS = "R2 credentials missing"
 MEDIA_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".mp4", ".webm", ".mov", ".mp3", ".pdf"}
@@ -88,11 +91,15 @@ def make_vault(root: Path) -> Path:
                 "Obsidian/attachments/after-code-html-marker.png",
                 "Obsidian/attachments/in-code-opened-comment.png"]:
         (vault / rel).write_bytes(rng.randbytes(rng.randrange(1000, 5000)))
+    subprocess.run(["git", "-C", str(vault), "init", "-q"], check=True)
+    commit(vault)
+    return vault
+
+
+def commit(vault: Path) -> None:
     git = ["git", "-C", str(vault), "-c", "user.name=t", "-c", "user.email=t@t"]
-    subprocess.run([*git, "init", "-q"], check=True)
     subprocess.run([*git, "add", "."], check=True)
     subprocess.run([*git, "commit", "-qm", "fixture"], check=True)
-    return vault
 
 
 def make_library_vault(root: Path, chapters: dict[str, str]) -> Path:
@@ -130,7 +137,17 @@ def run_sync(root: Path, vault: Path, endpoint: str | None) -> subprocess.Comple
             "CLOUDFLARE_ACCESS_KEY_ID": "test",
             "CLOUDFLARE_SECRET_ACCESS_KEY": "test",
         }
+    subprocess.run(["git", "init", "-q", root / "quartz"], check=True)
     return subprocess.run([REPO / "bin/vault-sync"], env=env, capture_output=True, text=True)
+
+
+def whitelist(vault: Path, *notes: str) -> None:
+    (vault / "whitelist.json").write_text(json.dumps({"files": notes, "patterns": []}))
+
+
+def naming(r: subprocess.CompletedProcess, name: str) -> list[str]:
+    """The lines that name a file, without their time."""
+    return [line.split("] ", 1)[1] for line in r.stdout.splitlines() if name in line]
 
 
 def sha256(data: bytes) -> str:
@@ -191,9 +208,36 @@ def main() -> None:
             check("no media file is written under content", [],
                   [str(p) for p in content.rglob("*") if p.suffix.lower() in MEDIA_SUFFIXES])
 
+            r = run_sync(root, vault, None)
+            check("after a sync that was not published, the next one names its notes again", ["INFO: Added: notes/a.md"], naming(r, "a.md"))
+            commit(root / "quartz")
+
             r = run_sync(root, vault, endpoint)
             check("a second sync with nothing changed uploads nothing",
                   True, "13 published, 0 uploaded" in r.stdout)
+            check("and names no note", [], [w for w in ("Added:", "Changed:", "Removed:", "a.md") if naming(r, w)])
+
+            (vault / "notes/b.md").write_text("# B\n\n![[gone.png]] and [[talk.mp4 notes]]\n")
+            whitelist(vault, "notes/a.md", "notes/b.md", "notes/big.md", "notes/nowhere.md")
+            commit(vault)
+            with (vault / "notes/big.md").open("wb") as big:  # never committed: git would compress it all
+                big.truncate(100 * 1024 * 1024 + 1)
+            r = run_sync(root, vault, endpoint)
+            check("a new note is named, and still not the one that is as it was", (["INFO: Added: notes/b.md"], []),
+                  (naming(r, "b.md"), naming(r, "a.md")))
+            check("a missing note is named", ["WARNING:   - notes/nowhere.md"], naming(r, "nowhere.md"))
+            check("a media file a note references and nothing holds is named", ["WARNING: Referenced media not found: gone.png"],
+                  naming(r, "gone.png"))
+            check("a link to a note whose title holds a media extension is no missing media", [], naming(r, "talk.mp4"))
+            check("a note too large to publish is named", True, "WARNING: Skipping (>100MB): notes/big.md" in naming(r, "big.md"))
+            (vault / "notes/big.md").unlink()
+            with (vault / "notes/a.md").open("a") as a:
+                a.write("One line more.\n")
+            commit(root / "quartz")
+            whitelist(vault, "notes/a.md")
+            r = run_sync(root, vault, endpoint)
+            check("a changed note and one no longer published are named", (["INFO: Changed: notes/a.md"], ["INFO: Removed: notes/b.md"]),
+                  (naming(r, "a.md"), naming(r, "b.md")))
 
             # same size, different bytes: only a content comparison notices
             webp = vault / "Obsidian/attachments/strip “1”.webp"
@@ -203,6 +247,18 @@ def main() -> None:
                   True, "13 published, 1 uploaded" in r.stdout)
             check("the re-uploaded object matches the changed file",
                   sha256(webp.read_bytes()), sha256(objects()["strip “1”.webp"]))
+
+            umlaut = vault / "notes/Übung.md"
+            git = ["git", "-C", str(vault), "-c", "user.name=t", "-c", "user.email=t@t"]
+            (vault / "whitelist.json").write_text('{"files": ["notes/a.md", "notes/Übung.md"], "patterns": []}')
+            for text in ("one\n", "zero\none\ntwo\n"):
+                umlaut.write_text(text)
+                subprocess.run([*git, "add", "."], check=True)
+                subprocess.run([*git, "commit", "-qm", "note"], check=True)
+                run_sync(root, vault, endpoint)
+            blame = json.loads((content / "blame.json").read_text())
+            check("a note with an umlaut in its name is blamed again after it changed, a date per line",
+                  1 + 3, len(blame["notes/Übung.md"]))
 
             r = run_sync(root, vault, None)
             check("a sync without R2 credentials fails", True, r.returncode != 0)
@@ -228,6 +284,43 @@ def main() -> None:
         r = run_sync(root, vault, None)
         check("one file found under two paths is no collision: the sync reaches the upload",
               True, NO_CREDENTIALS in r.stdout)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        vault = root / "vault"
+        (vault / "private").mkdir(parents=True)
+        (vault / "whitelist.json").write_text('{"files": ["a.md"], "patterns": []}')
+        (vault / "a.md").write_text("See [[talk.mp4.md|my notes on it]].\n")
+        (vault / "private/talk.mp4.md").write_text("private\n")
+        run_sync(root, vault, None)
+        check("a note a published one links to is not published, though its name holds a media extension", ["a.md"],
+              sorted(str(p.relative_to(root / "quartz/content")) for p in (root / "quartz/content").rglob("*") if p.is_file()))
+
+    refs = lambda markdown: sorted(vault_sync.extract_media_refs(markdown, "notes/a.md"))
+    check("an embed in a nested list item is a reference, whether spaces or a tab indent it",
+          ["in-spaces.png", "in-tab.png", "third-level.png"],
+          refs("- a\n    - ![[in-spaces.png]]\n- b\n\n\t![[in-tab.png]]\n\t\t1. ![[third-level.png]]\n"))
+    check("nor does a paragraph of an item end its list", ["nested.png"],
+          refs("- a\n\n  more of a\n\n    - ![[nested.png]]\n"))
+    check("an embed in an indented code block, or a fenced one in a list, is not", ["after.png"],
+          refs("- a list\n    ```\n    ![[in-fence.png]]\n    ```\n\nThen code:\n\n    ![[in-code.png]]\n\n\t![[in-code-too.png]]\n\nand ![[after.png]]\n"))
+
+    check("nor is one after a heading, or deeper in an item than its text", [],
+          refs("# Setup\n    ![[a.png]]\n\n- item\n\n      ![[b.png]]\n# H\n\n    ![[c.png]]\n"))
+    check("a fence deeper than the one around it closes nothing", ["later.png"],
+          refs("```md\n- item\n    ```sh\n    ![[x.png]]\n    ```\n```\n\n![[later.png]]\n\n```bash\nls\n```\n"))
+    check("a code span over a line break is code, and an escaped backtick opens none", ["seen.png"],
+          refs("a `b\n![[in-span.png]]` and \\` ![[seen.png]] `\n"))
+    check("a callout, a footnote and an html block hold references", ["div.png", "foot.png", "note.png"],
+          refs("> [!note]\n> ![[note.png]]\n\n[^1]: ![[foot.png]]\n\n<div>\n![[div.png]]\n</div>\n"))
+
+    check("the pipe of an embed in a table is escaped, and the backslash no part of the name", ["pic.png"],
+          refs("| a |\n| --- |\n| ![[pic.png\\|300]] |\n"))
+
+    check("a markdown link's file is found behind a picture as its text, with a title, parentheses or angle brackets",
+          ["a (1).png", "b(2).png", "c.png", "d e.png", "full.png", "thumb.png"],
+          refs("![x](a%20(1).png) ![x](b(2).png) ![x](c.png \"A title (long)\") ![x](<d e.png>)\n\n"
+               "[![small](thumb.png)](full.png)\n"))
 
     finish()
 

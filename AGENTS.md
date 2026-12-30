@@ -31,7 +31,7 @@ A new script, timer or service adds no line here; it gets a good name and a good
 - `zsh/zshrc` is baked in and needs a switch; what it sources (`zsh/aliases`, `zsh/functions`) and all of `bin/` are live.
 - A tmux keybinding changes in `nix/home/tmux.nix` and in `docs/tmux-cheatsheet.md`.
 - A NixOS service finds only the programs its `path` names: `agent/knowledge/nixos-systemd-gotchas.md`.
-- A unit that runs `claude` puts the profile's `bin` ahead of `~/.local/bin` and sets `CLAUDE_ACCOUNT_SWITCH=ignore`: `ownLogin` in `nix/home/timers.nix`, `nix/home/claude-token.sh`.
+- A unit that runs `claude` puts the profile's `bin` ahead of `~/.local/bin` and sets `CLAUDE_ACCOUNT_SWITCH=ignore` (`keep` where it renews a session): `ownLogin` in `nix/home/timers.nix`, `nix/home/claude-token.sh`.
 - After pc or xmg19 rebooted, run `hosts unlock <host>` on zephylux; Jarvis, a VM on pc, is down until then.
 - The hub, `job`, and whatever prompts or runs agents live in the agents repo (`~/repos/github/MaxWolf-01/agents`); here are only their units, timers and keybindings. So does the global Claude config; `.claude/` here is this repo's own.
 

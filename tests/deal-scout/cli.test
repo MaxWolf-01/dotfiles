@@ -1,0 +1,146 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: full-path (deal-scout CLI joined with stubbed yoink, model-runs, alert-send, and real run-log)
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Verify bin/deal-scout's joined-up command wiring end-to-end without touching the network or a model."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+FIXTURES = REPO / "tests" / "fixtures"
+BIN = REPO / "bin" / "deal-scout"
+sys.path.insert(0, str(REPO / "tests"))
+
+from check import check, finish, uv_homes  # noqa: E402
+
+one_ad = json.dumps({
+    "props": {
+        "pageProps": {
+            "searchResult": {
+                "rowsFound": 1,
+                "rowsRequested": 30,
+                "advertSummaryList": {
+                    "advertSummary": [{
+                        "id": "501",
+                        "description": "Samsung 990 EVO Plus 2TB",
+                        "attributes": {
+                            "attribute": [
+                                {"name": "HEADING", "values": ["Samsung 990 EVO Plus 2TB"]},
+                                {"name": "PRICE", "values": ["140"]},
+                                {"name": "SEO_URL", "values": ["kaufen-und-verkaufen/d/item-501/"]},
+                                {"name": "BODY_DYN", "values": ["Neu OVP"]},
+                                {"name": "LOCATION", "values": ["Wien"]},
+                                {"name": "POSTCODE", "values": ["1010"]},
+                                {"name": "STATE", "values": ["Wien"]},
+                                {"name": "ISPRIVATE", "values": ["1"]},
+                            ]
+                        },
+                    }]
+                },
+            }
+        }
+    }
+})
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    stubs = root / "stubs"
+    stubs.mkdir()
+    state = root / "state"
+    run_log_dir = root / "runs"
+    mail_log = root / "mails.jsonl"
+    config = root / "searches.toml"
+    config.write_text(
+        '[[search]]\nsite = "willhaben"\nquery = "ssd 2tb"\ncategory = "ssd"\nnote = "Under 180 EUR."\n',
+        encoding="utf-8",
+    )
+
+    wh_file = root / "wh1.html"
+    wh_file.write_text(f'<html><body><script id="__NEXT_DATA__">{one_ad}</script></body></html>', encoding="utf-8")
+
+    # T5: stub refuses ?phist= unless --render is passed
+    (stubs / "yoink").write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "assert sys.argv[1] == 'fetch', sys.argv\n"
+        "url = sys.argv[2]\n"
+        "if '?phist=' in url:\n"
+        "    if '--render' not in sys.argv:\n"
+        "        sys.stderr.write('missing --render for phist\\n')\n"
+        "        sys.exit(1)\n"
+        f"    sys.stdout.write(open({str(FIXTURES / 'deal-scout/geizhals-phist.html')!r}).read())\n"
+        f"elif 'willhaben.at' in url: sys.stdout.write(open({str(wh_file)!r}).read())\n"
+        f"elif '?fs=' in url: sys.stdout.write(open({str(FIXTURES / 'deal-scout/geizhals-search.html')!r}).read())\n"
+        f"elif 'geizhals.at/' in url: sys.stdout.write(open({str(FIXTURES / 'price-watch/geizhals-a3316843.html')!r}).read())\n"
+        "else: sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    (stubs / "yoink").chmod(0o755)
+
+    (stubs / "model-runs").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "schema = json.loads(sys.argv[sys.argv.index('--schema') + 1])\n"
+        "payload = json.loads(sys.stdin.read())\n"
+        "if 'triage' in schema.get('title', '').lower():\n"
+        "    out = {'items': [{'id': x['id'], 'skip': False, 'skip_reason': '', "
+        "'part_name': 'Samsung 990 EVO Plus 2TB', 'geizhals_query': 'Samsung 990 EVO Plus 2TB', 'msrp_eur': 169.0} "
+        "for x in payload['listings']]}\n"
+        "else:\n"
+        "    out = {'verdicts': [{'id': x['id'], 'deal': True, "
+        "'reason': 'Well below Geizhals new price and 1-year low.', 'msrp_eur': 169.0} for x in payload['listings']]}\n"
+        "print(json.dumps({'is_error': False, 'structured_output': out, 'total_cost_usd': 0.003}))\n",
+        encoding="utf-8",
+    )
+    (stubs / "model-runs").chmod(0o755)
+
+    (stubs / "alert-send").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"with open({str(mail_log)!r}, 'a') as f:\n"
+        "    f.write(json.dumps({'subject': sys.argv[1], 'body': sys.stdin.read()}) + '\\n')\n",
+        encoding="utf-8",
+    )
+    (stubs / "alert-send").chmod(0o755)
+
+    base_env = {k: v for k, v in os.environ.items() if k != "SOPS_AGE_KEY_FILE"}
+    base_env |= uv_homes() | {
+        "HOME": str(root),
+        "PATH": f"{stubs}:{os.environ['PATH']}",
+        "RUN_LOG_DIR": str(run_log_dir),
+    }
+
+    r_ok = subprocess.run([str(BIN), "--config", str(config), "--state", str(state), "--json"],
+                          env=base_env, capture_output=True, text=True)
+    check("CLI exits 0 on ok run", 0, r_ok.returncode)
+    report = json.loads(r_ok.stdout)
+    check("CLI --json reports 1 delivered deal and cost_usd=0.006",
+          (1, 1, True, 0.006),
+          (report["new"], len(report["deals"]), report["deals"][0]["delivered"], round(report["cost_usd"], 4)))
+
+    mails = [json.loads(line) for line in mail_log.read_text().splitlines()]
+    check("mailed deal body carries Geizhals rendered 1-year low (€199.90)",
+          (1, True),
+          (len(mails), "€199.90" in mails[0]["body"]))
+
+    r_skip = subprocess.run([str(BIN), "--config", str(config), "--state", str(state)],
+                            env=base_env | {"SOPS_AGE_KEY_FILE": str(root / "missing.txt")},
+                            capture_output=True, text=True)
+    r_bad = subprocess.run([str(BIN), "--config", str(root / "nope.toml"), "--state", str(state)],
+                           env=base_env, capture_output=True, text=True)
+
+    run_log_lines = [json.loads(line) for line in (run_log_dir / "deal-scout.jsonl").read_text().splitlines()]
+    check("every run writes exactly one line to bin/run-log with the expected outcomes",
+          (0, 2, ["ok", "skip", "fail"]),
+          (r_skip.returncode, r_bad.returncode, [x["outcome"] for x in run_log_lines]))
+
+finish()

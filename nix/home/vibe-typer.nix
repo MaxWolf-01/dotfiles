@@ -35,6 +35,12 @@
 # while the unit runs, that copy only brings the running app's window forward
 # and quits.
 #
+# The app holds its last 1,000 recordings and deletes the oldest with each new
+# one. The vibe-typer-keep path unit runs at each change of the app's list and
+# keeps every recording and transcript in ~/Documents/dictation/vibe-typer. A
+# kept recording is a hard link, so it takes no space of its own while the app
+# still has it.
+#
 # X-SwitchMethod: a switch leaves the running app alone rather than restart it
 # mid-dictation. A changed unit applies at the next start.
 { config, lib, pkgs, ... }:
@@ -53,6 +59,24 @@ let
     [ -d "$2" ] || exit 0
     ${pkgs.findutils}/bin/find "$2" -mindepth 1 -maxdepth 1 -type d -name 'appimage_extracted_*' \
       ! -name "$current" -exec ${pkgs.coreutils}/bin/rm -rf {} +
+  '';
+  appData = "${config.xdg.configHome}/vibe-typer";
+  # $1 the app's directory, $2 the archive.
+  # What the archive has is skipped without a look at the app's copy, which the app may be deleting right then.
+  keep = pkgs.writeShellScript "vibe-typer-keep" ''
+    set -euo pipefail
+    shopt -s nullglob
+    ${pkgs.coreutils}/bin/mkdir -p "$2/recordings"
+    ${pkgs.coreutils}/bin/touch "$2/history.jsonl"
+    for wav in "$1"/recordings/*.wav; do
+      [ -e "$2/recordings/''${wav##*/}" ] ||
+        ${pkgs.coreutils}/bin/ln "$wav" "$2/recordings/" 2>/dev/null ||
+        ${pkgs.coreutils}/bin/cp "$wav" "$2/recordings/"
+    done
+    # Of two entries with one ts, unique_by keeps the first it read: the app's.
+    ${pkgs.jq}/bin/jq -sc '.[0] + .[1:] | unique_by(.ts)[]' \
+      "$1/history.json" "$2/history.jsonl" >"$2/.history.part"
+    ${pkgs.coreutils}/bin/mv "$2/.history.part" "$2/history.jsonl"
   '';
   entry = "${config.home.homeDirectory}/.local/share/applications/com.vibetyper.app.desktop";
   exec = "Exec=env ${lib.concatStringsSep " " environment} ${appImage}";
@@ -92,6 +116,25 @@ in
     Service = {
       Type = "oneshot";
       ExecStart = "${patchEntry}";
+    };
+  };
+
+  systemd.user.paths.vibe-typer-keep = {
+    Unit.Description = "Keep every VibeTyper recording and transcript";
+    Path.PathChanged = "${appData}/history.json";
+    Install.WantedBy = [ "paths.target" ];
+  };
+
+  systemd.user.services.vibe-typer-keep = {
+    Unit = {
+      Description = "Keep every VibeTyper recording and transcript";
+      # Past the default limit, 5 starts in 10 s, the path unit fails too and
+      # nothing is kept until the next login.
+      StartLimitIntervalSec = 0;
+    };
+    Service = {
+      Type = "oneshot";
+      ExecStart = "${keep} ${appData} ${config.home.homeDirectory}/Documents/dictation/vibe-typer";
     };
   };
 }

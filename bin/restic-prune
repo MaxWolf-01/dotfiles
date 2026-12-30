@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# Drop the snapshots on rsync.net that a repository's retention no longer keeps, and the data only they held.
+#
+# Usage: restic-prune [--dry-run] [--allow-backdated] <unit>...|rsyncnet
+#
+#   restic-prune rsyncnet                              every rsync.net repository
+#   restic-prune working-rsyncnet                      one repository
+#   restic-prune --dry-run rsyncnet                    list what would go, delete nothing
+#
+# A unit is <dataset>-rsyncnet, after secrets/backup/restic/<dataset>/rsyncnet.conf.
+# The copies on pc and xmg19 are not its business: each backup there prunes its
+# own after the run.
+#
+# rsync.net lets only a login held on a YubiKey delete, so a run needs one touch,
+# on zephylux, for all its repositories: when the key blinks. It asks for no
+# PIN: the repositories' passwords come from the age key file, never a YubiKey.
+#
+# Retention is the keep_within* durations in the dataset's _common, the same for
+# its copies on pc and xmg19.
+#
+# Whoever holds a machine that backs up can add a snapshot with any date, and
+# one planted late on a day takes that day's place. So a repository is refused,
+# and nothing in it pruned, while it holds a snapshot whose own time is more
+# than 24 hours from when rsync.net received its file. The refusal names the
+# snapshots.
+#
+# restic dates a snapshot when the run starts and uploads it when the run ends,
+# so an honest gap is as long as the run: minutes, whatever the hour, retried
+# uploads included. 24 hours leaves room for a run that uploads some hundred GB,
+# and lets a planted snapshot reach back one day at most.
+#
+#   --allow-backdated   prune all the same, once each named snapshot is explained:
+#                       an upload that took days, `restic copy` or `restic
+#                       rewrite`, which keep the old time on a new file
+#
+# Each repository's run is recorded as <unit>-prune in the run log (bin/run-log),
+# which overdue-check reads against its bound; a dry run records nothing.
+# Exits 1 when a repository could not be pruned, 2 on a bad argument.
+
+set -uo pipefail
+
+usage() { awk 'NR>1 && !/^#/{exit} NR>1{sub(/^# ?/,""); print}' "$0"; }
+
+bin_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+conf_dir="$HOME/.dotfiles/secrets/backup/restic"
+
+MAX_UPLOAD_GAP_S=$((24 * 3600))
+
+dry_run=false
+allow_backdated=false
+confs=()
+for arg in "$@"; do
+    case $arg in
+        -h|--help) usage; exit 0 ;;
+        --dry-run) dry_run=true; continue ;;
+        --allow-backdated) allow_backdated=true; continue ;;
+        -*) echo "restic-prune: unknown option: $arg" >&2; exit 2 ;;
+    esac
+    found=false
+    for conf in "$conf_dir"/*/rsyncnet.conf; do
+        if [ "$arg" = rsyncnet ] || [ "$("$bin_dir/restic-config-name" "$conf")" = "$arg" ]; then
+            confs+=("$conf")
+            found=true
+        fi
+    done
+    [ "$found" = true ] || { echo "restic-prune: no rsync.net unit '$arg' under $conf_dir" >&2; exit 2; }
+done
+[ ${#confs[@]} -gt 0 ] || { usage >&2; exit 2; }
+
+if grep -qs '^AGE-PLUGIN-' "${SOPS_AGE_KEY_FILE:-}"; then
+    echo "restic-prune: SOPS_AGE_KEY_FILE names $SOPS_AGE_KEY_FILE, which would ask for a YubiKey's PIV PIN. Unset it or name the age key file." >&2
+    exit 1
+fi
+
+work=$(mktemp -d)
+socket="$work/ssh"
+cleanup() {
+    [ ! -S "$socket" ] || ssh -o ControlPath="$socket" -O exit rsyncnet 2>/dev/null
+    rm -rf "$work"
+}
+trap cleanup EXIT
+
+# One connection for every rsync.net repository, so one touch covers them all.
+echo "Touch the YubiKey when it blinks."
+if ! ssh -M -N -f -o ControlPath="$socket" -o ControlPersist=no rsyncnet; then
+    echo "restic-prune: no login to rsync.net that may delete, so nothing was pruned. It takes max's touch on a YubiKey plugged into this machine." >&2
+    exit 1
+fi
+
+# Runs in a subshell, so one config's values cannot leak into the next.
+prune() (  # <conf>
+    unit="$("$bin_dir/restic-config-name" "$1")"
+    source "$1"
+    log="$work/$unit.log"
+
+    restic_repo() {
+        restic "$@" --repo "$repo_path" --password-command "$password_command" \
+            --option "rclone.program=ssh -o ControlPath=$socket rsyncnet rclone"
+    }
+    fail_out() {  # <reason>
+        echo "$unit: $1" >&2
+        [ "$dry_run" = true ] || "$bin_dir/run-log" "$unit-prune" fail --reason "$1"
+        exit 1
+    }
+    # A line for each snapshot whose own time is far from its upload, or whose
+    # upload rsync.net does not list.
+    backdated() {
+        local listing snapshots when id own host
+        local -A uploaded=()
+        listing=$(ssh -o ControlPath="$socket" rsyncnet \
+            rclone lsf --format tp --time-format RFC3339 "${repo_path#rclone:}/snapshots" 2>"$log") || return 1
+        snapshots=$(restic_repo snapshots --json --no-lock 2>"$log") || return 1
+        while IFS=';' read -r when id; do
+            [ -z "$id" ] || uploaded[$id]=$when
+        done <<<"$listing"
+        while read -r id own host; do
+            [ -n "$id" ] || continue
+            when=${uploaded[$id]:-}
+            if [ -n "$when" ]; then
+                local gap=$(( $(date -d "$when" +%s) - $(date -d "$own" +%s) ))
+                [ "${gap#-}" -gt "$MAX_UPLOAD_GAP_S" ] || continue
+            fi
+            echo "  ${id:0:8} of $host says $(date -d "$own" '+%F %T'), uploaded ${when:-at no known time}"
+        done < <(jq -r '.[] | "\(.id) \(.time) \(.hostname)"' <<<"$snapshots")
+    }
+    for var in keep_within keep_within_daily keep_within_weekly keep_within_monthly; do
+        [ -n "${!var:-}" ] || fail_out "missing config variable $var"
+    done
+    source "$bin_dir/../backup/restic_retention.sh"
+
+    echo "== $unit ($repo_path)"
+    if [ "$allow_backdated" = false ]; then
+        suspects=$(backdated) || fail_out "could not compare snapshot times with upload times: $(tail -1 "$log")"
+        if [ -n "$suspects" ]; then
+            echo "$suspects" >&2
+            fail_out "refused: $(wc -l <<<"$suspects") snapshot(s) dated more than $((MAX_UPLOAD_GAP_S / 3600)) h from their upload. Explain each, then: restic-prune --allow-backdated $unit"
+        fi
+    fi
+    if [ "$dry_run" = true ]; then
+        restic_repo forget --dry-run --no-lock "${retention[@]}" || fail_out "restic forget --dry-run exited $?"
+        exit 0
+    fi
+    started=$(date +%s)
+    restic_repo unlock 2>/dev/null
+    # A backup may hold the lock when this starts.
+    restic_repo forget --prune --retry-lock 30m "${retention[@]}" 2>&1 | tee "$log"
+    status=${PIPESTATUS[0]}
+    [ "$status" -eq 0 ] || fail_out "restic forget --prune exited $status: $(grep -m1 -E 'Fatal|failed|error' "$log" || tail -1 "$log")"
+    "$bin_dir/run-log" "$unit-prune" ok --stats "{\"duration_s\": $(( $(date +%s) - started ))}"
+)
+
+failed=0
+for conf in "${confs[@]}"; do
+    prune "$conf" || failed=1
+done
+exit "$failed"

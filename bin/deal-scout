@@ -1,0 +1,188 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["tyro"]
+# ///
+"""Scout Willhaben and Amazon for hardware deals and mail each deal once.
+
+Reads searches from a TOML config, fetches every search's result pages through bin/yoink fetch
+(paging through all of Willhaben's results via its embedded total, and up to max_pages pages on
+Amazon, default 3), skips listings already seen unless their price dropped clearly (at least €5
+and 5% below the last judged price), looks up each new working part's current cheapest in-stock
+price and 1-year price history on Geizhals (via Olostep through 2027-01-16 and via home from
+2027-01-17 automatically, with price history rendered via Olostep, cached 24 h), and asks a model
+(via model-runs) to judge each listing against the market prices, launch price where known, and the
+search's note. Each deal is mailed once per judged price through bin/alert-send; a listing whose
+lookup, judgment, or mail failed is not marked seen so the next run retries it.
+
+The config is TOML, one [[search]] table per search:
+
+    [[search]]
+    site = "willhaben"          # willhaben or amazon
+    query = "nvme ssd 2tb"
+    category = "ssd"            # gpu, ssd, hdd, or ram (validated for willhaben)
+    note = "Budget around €150; working parts only; resale bargains count too."
+    max_pages = 2               # optional positive integer (default: all pages on willhaben, 3 on amazon)
+
+Every run except --dry-run appends one line to ~/logs/runs/deal-scout.jsonl (bin/run-log),
+including runs stopped by a time budget, SIGTERM, or an unexpected error.
+Exits 0 on ok or skip (locked age key), 1 on fail, 2 on an unreadable or invalid config.
+
+JSON schema (--json):
+
+    {"searches": int, "fetched": int, "new": int, "judged": int, "cost_usd": float,
+     "stopped_at_budget": bool,
+     "deals": [{"id": "str", "site": "str", "search": "str", "title": "str",
+                "price_eur": float|null, "url": "str", "part_name": "str",
+                "msrp_eur": float|null, "geizhals": object|null,
+                "reason": "str", "delivered": bool|null}],
+     "errors": ["str"]}
+
+Examples:
+
+    deal-scout --config ~/.dotfiles/secrets/deal-scout.toml
+    deal-scout --config searches.toml --dry-run --json | jq '.deals'
+    deal-scout --config searches.toml --model sonnet --plain
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TextIO
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import tyro  # noqa: E402
+
+from deal_scout import scout  # noqa: E402
+
+UNIT = "deal-scout"
+BIN = Path(__file__).resolve().parent
+
+
+@dataclass
+class Args:
+    config: Path = Path.home() / ".dotfiles/secrets/deal-scout.toml"
+    """Search config file (TOML)."""
+    state: Path = Path.home() / ".local/state/deal-scout"
+    """Directory holding seen.jsonl and geizhals-cache.json."""
+    model: str = scout.DEFAULT_MODEL
+    """Model alias or ID passed to model-runs."""
+    dry_run: bool = False
+    """Fetch, look up Geizhals, and judge without writing state, mailing, or logging a run."""
+    json: bool = False
+    """Print the run report as JSON (schema above)."""
+    plain: bool = False
+    """Print undecorated text (automatic when stdout is not a terminal or NO_COLOR is set)."""
+
+
+def _use_color(plain: bool, stdout: TextIO, env: Mapping[str, str]) -> bool:
+    return not plain and not env.get("NO_COLOR") and hasattr(stdout, "isatty") and stdout.isatty()
+
+
+def _paint(code: str, text: str, color: bool) -> str:
+    return f"\033[{code}m{text}\033[0m" if color else text
+
+
+def _format_human(report: scout.RunReport, *, color: bool) -> str:
+    lines = [
+        f"searches={report.searches}  fetched={report.fetched}  new={report.new}  "
+        f"judged={report.judged}  deals={len(report.deals)}  cost=${report.cost_usd:.4f}"
+    ]
+    if report.stopped_at_budget:
+        lines.append("stopped early at time budget; remaining listings will be checked on the next run")
+    for ev in report.deals:
+        price = scout.format_eur(ev.listing.price)
+        tag = _paint("32", "DEAL", color)
+        dim_url = _paint("2", ev.listing.url, color)
+        lines.append(f"{tag}  {price:>8}  [{ev.listing.site}]  {ev.listing.title}")
+        lines.append(f"      {ev.reason}")
+        lines.append(f"      {dim_url}")
+    for err in report.errors:
+        lines.append(f"{_paint('31', 'ERR', color)}   {err}")
+    return "\n".join(lines)
+
+
+def _log_run(status: str, reason: str | None, stats: dict) -> None:
+    argv = [str(BIN / "run-log"), UNIT, status, "--stats", json.dumps(stats, ensure_ascii=False)]
+    if reason:
+        argv.extend(["--reason", reason])
+    subprocess.run(argv, check=False)
+
+
+def execute(
+    args: Args,
+    *,
+    env: Mapping[str, str] = os.environ,
+    fetch: scout.Fetch | None = None,
+    judge: scout.Judge | None = None,
+    send: scout.Send | None = None,
+    log_run: Callable[[str, str | None, dict], None] = _log_run,
+    now: Callable[[], float] = time.time,
+    stdout: TextIO = sys.stdout,
+    stderr: TextIO = sys.stderr,
+) -> int:
+    """Run one deal-scout invocation; returns exit code and calls log_run unless --dry-run."""
+    if not args.dry_run:
+        key_file = env.get("SOPS_AGE_KEY_FILE")
+        if key_file and not Path(key_file).is_file():
+            reason = f"age key not decrypted at {key_file}"
+            print(f"{UNIT}: skipping ({reason})", file=stderr)
+            log_run("skip", reason, {})
+            return 0
+
+    try:
+        searches = scout.read_config(args.config)
+    except scout.BadConfig as e:
+        print(f"{UNIT}: {e}", file=stderr)
+        if not args.dry_run:
+            log_run("fail", str(e), {})
+        return 2
+
+    actual_fetch = fetch or scout.make_yoink_fetch(BIN)
+    actual_judge = judge or scout.make_model_runs_judge(args.model)
+    actual_send = None if args.dry_run else (send or scout.make_alert_send(BIN))
+
+    try:
+        report = scout.run_scout(
+            searches, args.state, fetch=actual_fetch, judge=actual_judge,
+            send=actual_send, now=now, dry_run=args.dry_run,
+        )
+    except Exception as e:
+        why = f"{type(e).__name__}: {e}"
+        print(f"{UNIT}: {why}", file=stderr)
+        if not args.dry_run:
+            log_run("fail", why[:400], {})
+        return 1
+
+    if args.json:
+        print(json.dumps(scout.report_to_dict(report), ensure_ascii=False), file=stdout)
+    else:
+        print(_format_human(report, color=_use_color(args.plain, stdout, env)), file=stdout)
+
+    status, reason, stats = scout.outcome(report)
+    if not args.dry_run:
+        log_run(status, reason, stats)
+    return 1 if status == "fail" else 0
+
+
+def _stopped(*_) -> None:
+    raise RuntimeError("stopped by SIGTERM, such as the unit's time limit")
+
+
+def main(args: Args) -> int:
+    signal.signal(signal.SIGTERM, _stopped)
+    return execute(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(tyro.cli(Args, description=__doc__)))

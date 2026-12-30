@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# Clears what nothing has used lately from the caches of uv and npm, which never clear themselves.
+
+set -uo pipefail
+# comm needs its lists in the order sort wrote them, which a locale's collation breaks.
+export LC_ALL=C
+shopt -s nullglob dotglob
+
+usage() {
+    cat <<'USAGE'
+Usage: stale-caches [--dry-run] [--record] [--uv-days N] [uv] [npm]
+
+Clears the caches named, or both, and prints what that freed.
+
+  uv    a script's environment that no program has opened for 7 days (--uv-days)
+        and no running process has open
+  npm   a download nothing has read for 7 days, with its entry in npm's index
+
+  --dry-run  remove nothing and say what would go
+  --uv-days N  the days an environment stays unopened before it goes (default 7)
+  --record   append the run to ~/logs/runs/stale-caches.jsonl (bin/run-log)
+
+Exits 1 when a cache could not be read or cleared (named on stderr; the other
+one is still cleared), 2 on an argument it does not know.
+
+Examples:
+  stale-caches --dry-run
+  stale-caches uv
+
+Environment:
+  UV_CACHE_DIR      uv's cache (default ~/.cache/uv)
+  npm_config_cache  npm's cache (default ~/.npm)
+USAGE
+}
+
+dry='' record='' caches=() uv_days=7
+while [ $# -gt 0 ]; do
+    case $1 in
+        -h|--help) usage; exit 0 ;;
+        --dry-run) dry=1 ;;
+        --record) record=1 ;;
+        --uv-days)
+            [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || { echo "stale-caches: --uv-days takes a number of days from 1" >&2; exit 2; }
+            uv_days=$2; shift ;;
+        uv | npm) caches+=("$1") ;;
+        *) echo "stale-caches: unknown argument $1 (--help lists what it takes)" >&2; exit 2 ;;
+    esac
+    shift
+done
+[ ${#caches[@]} -gt 0 ] || caches=(uv npm)
+if [ -n "$dry" ] && [ -n "$record" ]; then
+    echo "stale-caches: --record logs a run that cleared something, so it does not go with --dry-run" >&2
+    exit 2
+fi
+
+scratch='' logged='' problems='' environments=0 environments_bytes=0 downloads=0 downloads_bytes=0
+
+log_run() { # <outcome> [<reason>]
+    [ -n "$record" ] || return 0
+    logged=1
+    # Reached relative to this script: the unit pins its own PATH without ~/bin.
+    "$(dirname "$(readlink -f "$0")")/run-log" stale-caches "$1" ${2:+--reason "$2"} --stats "$(jq -nc \
+        --argjson environments "$environments" --argjson environments_bytes "$environments_bytes" \
+        --argjson downloads "$downloads" --argjson downloads_bytes "$downloads_bytes" '$ARGS.named')"
+}
+
+ended() { # <exit code>
+    [ -n "$logged" ] || log_run fail "aborted with exit $1${problems:+; $problems}"
+    [ -z "$scratch" ] || rm -rf "$scratch"
+}
+trap 'ended $?' EXIT
+scratch=$(mktemp -d) || exit 1
+
+problem() {
+    echo "stale-caches: $1" >&2
+    problems+="${problems:+; }$1"
+}
+
+removed() { # <what> <bytes>
+    local verb=removed
+    [ -z "$dry" ] || verb="would remove"
+    echo "$verb $1, $(numfmt --to=iec-i --suffix=B "$2")"
+}
+
+# Whether the directory is there. One that cannot be looked at is a problem, not an empty cache.
+present() {
+    [ ! -d "$1" ] || return 0
+    [[ $(stat -- "$1" 2>&1) == *"No such file"* ]] || problem "$1 could not be read"
+    return 1
+}
+
+# The bytes that deleting the paths on stdin (NUL-separated) frees. uv hard-links an environment's files from its
+# archive, and such a file takes its space until its last link goes.
+freed_by() {
+    find -files0-from - -printf '%y %D:%i %n %b\n' 2>/dev/null | awk '
+        $1 == "d" { sum += $4; next }
+        { links[$2] = $3; blocks[$2] = $4; seen[$2]++ }
+        END { for (i in seen) if (seen[i] >= links[i]) sum += blocks[i]; printf "%.0f\n", sum * 512 }'
+}
+
+# The names of the environments some process runs from. The kernel names a mapped file by where it was moved to.
+open_environments() {
+    cat /proc/[0-9]*/{cmdline,environ,maps} 2>/dev/null |
+        grep -aoE '(environments-v2|stale-caches-trash\.[^/[:space:][:cntrl:]]+)/[^/[:space:][:cntrl:]]+' |
+        sed 's|.*/||' | sort -u
+}
+
+clear_uv() {
+    local cache=${UV_CACHE_DIR:-$HOME/.cache/uv} old=$scratch/environments going=$scratch/going trash path name
+    local envs=$cache/environments-v2 moved
+    local -A open=()
+    present "$envs" || return 0
+    # Python reads pyvenv.cfg at every start, and relatime records a read at most 24 hours late.
+    if ! find -H "$envs" -ignore_readdir_race -mindepth 2 -maxdepth 2 -name pyvenv.cfg -atime +"$((uv_days - 1))" -printf '%h\n' >"$old.found"; then
+        problem "$envs could not be read whole, so its environments stay"
+        return
+    fi
+    sed 's|.*/||' "$old.found" | sort | comm -23 - <(open_environments) >"$old"
+    if [ -n "$dry" ]; then
+        while IFS= read -r name; do printf '%s\0' "$envs/$name"; done <"$old" >"$going"
+    else
+        # Renamed first: deleting takes minutes, in which uv would find an environment half gone.
+        if [ -s "$old" ] && ! { trash=$(mktemp -d "$cache/stale-caches-trash.XXXXXX") &&
+            (cd "$envs" && xargs -d '\n' mv -t "$trash" -- <"$old"); }; then
+            problem "not every old uv environment could be moved out of $envs"
+        fi
+        # An earlier run's too, where it was cut off. No program can start in one of these now, but one can have
+        # since the look above, so this look comes after the listing.
+        moved=("$cache"/stale-caches-trash.*/*)
+        while IFS= read -r name; do open[$name]=1; done < <(open_environments)
+        for path in "${moved[@]}"; do
+            name=${path##*/}
+            if [ -z "${open[$name]:-}" ]; then
+                printf '%s\0' "$path"
+            # Where uv has made it anew, the program keeps the one it has until a run after its end.
+            elif [ ! -e "$envs/$name" ]; then
+                mv -T -- "$path" "$envs/$name" || problem "$path is in use and could not be moved back to $envs"
+            fi
+        done >"$going"
+    fi
+    if [ -s "$going" ]; then
+        environments=$(tr -dc '\0' <"$going" | wc -c)
+        environments_bytes=$(freed_by <"$going")
+        if [ -z "$dry" ] && ! xargs -0 rm -rf -- <"$going"; then
+            environments=0 environments_bytes=0
+            problem "not every old uv environment could be deleted from $cache"
+            return
+        fi
+        removed "$environments uv environments" "$environments_bytes"
+    fi
+    for trash in "$cache"/stale-caches-trash.*/; do rmdir --ignore-fail-on-non-empty "$trash"; done
+}
+
+clear_npm() {
+    local npm=${npm_config_cache:-$HOME/.npm} old=$scratch/downloads read_times=$scratch/read-times time file
+    local content=$npm/_cacache/content-v2
+    present "$content" || return 0
+    if ! find -H "$content" -ignore_readdir_race -type f -atime +6 -print0 >"$old"; then
+        problem "$content could not be read whole, so npm's downloads stay"
+        return
+    fi
+    [ -s "$old" ] || return 0
+    downloads=$(tr -dc '\0' <"$old" | wc -c)
+    downloads_bytes=$(freed_by <"$old")
+    if [ -z "$dry" ]; then
+        if ! xargs -0 rm -f -- <"$old"; then
+            downloads=0 downloads_bytes=0
+            problem "not every old npm download could be deleted"
+            return
+        fi
+        # npm drops the index entries of what is gone, and reads every download left to check it. That would renew
+        # every read time, so that no download ever got old: they are put back.
+        find -H "$content" -ignore_readdir_race -type f -printf '%A@ %p\0' >"$read_times" ||
+            problem "the read times under $content could not be noted, so some downloads there stay longer"
+        npm cache verify --cache "$npm" --no-update-notifier >/dev/null ||
+            problem "npm cache verify failed, so npm's index may name downloads that are gone"
+        while IFS=' ' read -r -d '' time file; do
+            touch -c -a -d "@$time" -- "$file"
+        done <"$read_times"
+    fi
+    removed "$downloads npm downloads" "$downloads_bytes"
+}
+
+for cache in "${caches[@]}"; do "clear_$cache"; done
+
+if [ -n "$problems" ]; then
+    log_run fail "$problems"
+    exit 1
+fi
+log_run ok
