@@ -123,6 +123,9 @@ let
     };
   };
 
+  # What no worker host will ever offer. Said of one that is off too, or a check that needs it would wait for that host.
+  laptopOnly = [ "claude-shell" "agy-login" ];
+
   # A worker user's HOST.md frontmatter, every field it sets.
   frontmatter = host: w:
     lib.concatLines ([ "---" "host: ${host}" "user: ${w.user}" "isolated: ${lib.boolToString w.isolated}" ]
@@ -180,8 +183,8 @@ in
         timers = "nix/home/pc-timers.nix";
         queue = "/home/max/repos/github/MaxWolf-01/agents/mx/bin/queue";
         workers = [
-          { user = "agent"; account = "personal"; isolated = true; withholds = [ "gpu" ]; }
-          { user = "agent-hl"; account = "helferline"; isolated = true; withholds = [ "gpu" ]; }
+          { user = "agent"; account = "personal"; isolated = true; withholds = [ "gpu" ] ++ laptopOnly; }
+          { user = "agent-hl"; account = "helferline"; isolated = true; withholds = [ "gpu" ] ++ laptopOnly; }
         ];
       }
       {
@@ -200,8 +203,8 @@ in
         # Its /home (../nixos/xmg19/home-unlock.nix).
         unlock = [ { run = [ "sudo" "host-unlock-receive" ]; secret = "xmg19-home-luks"; } ];
         workers = [
-          { user = "agent"; account = "personal"; isolated = true; placement = "first"; }
-          { user = "agent-hl"; account = "helferline"; isolated = true; placement = "first"; }
+          { user = "agent"; account = "personal"; isolated = true; placement = "first"; withholds = laptopOnly; }
+          { user = "agent-hl"; account = "helferline"; isolated = true; placement = "first"; withholds = laptopOnly; }
         ];
       }
     ];
