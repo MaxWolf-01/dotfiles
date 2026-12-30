@@ -221,9 +221,12 @@ History: the host recorder's `dgpu_port` column (D3cold or D0 every 5 s).
   later the laptop powered off hard, the journal stopping mid-line; likely
   the dGPU's 98 °C cutoff, unmeasured. Reported on open-gpu-kernel-modules
   issue #1284. `dgpu-wedge-watch` (`nix/home/timers.nix`) tells max to
-  reboot when the kernel logs it; only a reboot recovers the card. The closed
-  kernel module without GSP firmware would avoid the crash, but the open
-  module is where NVIDIA is heading, so it is not used.
+  reboot when the kernel logs it; only a reboot recovers the card. It happened
+  again on 2026-12-26, as the dock was plugged in. The crash is accepted (max,
+  2026-12-30): keeping the card off costs a command before each use of its
+  ports, and the closed kernel module without GSP firmware, which would
+  probably avoid the crash, ends with driver 595 in March 2027 and leaves the
+  older 580. Driver 620 still has the crash (open-gpu-kernel-modules #1294).
 - **The dock's monitors black after a resume.** On 2026-10-06 the
   thunderbolt driver tore down both DisplayPort tunnels right after a resume
   (`(DP): not active, tearing down` in `journalctl -k`), and the dock's
