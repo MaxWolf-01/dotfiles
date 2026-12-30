@@ -70,8 +70,3 @@ def online(folders: set[Path]) -> dict[Path, str]:
 
 def every() -> list[dict]:
     return json.loads(run_cmd(["rec", "ls", "--json"], "listing the recordings"))
-
-
-def spoken_length(seconds: float) -> str:
-    m = round(seconds / 60)
-    return f"{m // 60} h {m % 60} min" if m >= 60 else f"{m} min"

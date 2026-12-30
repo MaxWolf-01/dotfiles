@@ -1,6 +1,6 @@
 // The record bar: record, pause and stop `rec` from the top bar, and a panel
 // that takes the latest recordings on through `scribe`. What the recorder
-// does is streamed over its socket (`rec status --help`).
+// does is streamed over its socket (`rec --help`).
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -32,6 +32,7 @@ const PATH = [
 // The house style's tooltip delays.
 const HOVER_MS = 750;
 const FOCUS_MS = 500;
+const COSTS = 'Makes the transcript, notes and a report. The transcription is paid by the hour, and once.';
 
 const RecordBar = GObject.registerClass(
 class RecordBar extends PanelMenu.Button {
@@ -58,20 +59,16 @@ class RecordBar extends PanelMenu.Button {
         this._open = iconButton('view-list-symbolic');
         this._open.accessible_name = 'Latest recordings';
         this._open.connect('clicked', () => this.menu.toggle());
-        this._hints = new Map([
+        for (const [button, says] of [
             [this._record, () => this._state ? `Stop\n${describe(this._state)}` : 'Record from the best microphone plugged in'],
             [this._pause, () => this._pause.accessible_name],
             [this._open, () => 'Latest recordings, to transcribe and share'],
-        ]);
-        for (const button of this._hints.keys()) {
-            strip.add_child(button);
-            button.connect('notify::hover', () => this._hint(button, button.hover, HOVER_MS));
-            button.connect('key-focus-in', () => this._hint(button, true, FOCUS_MS));
-            button.connect('key-focus-out', () => this._hint(button, false));
-        }
+        ])
+            strip.add_child(this._explained(button, says));
         this._label = new St.Label({style_class: 'dash-label record-bar-label'});
         this._label.hide();
         Main.layoutManager.addChrome(this._label);
+        // The button explained, or about to be, and what says how.
         this._hinted = null;
         this._hintTimer = 0;
 
@@ -79,6 +76,7 @@ class RecordBar extends PanelMenu.Button {
         this.menu.box.add_child(this._panel);
         this.menu.connect('open-state-changed', (_menu, open) => {
             this._open.checked = open;
+            this._unhint();
             this._asking = null;
             this._picked.clear();
             this._fill();
@@ -165,7 +163,8 @@ class RecordBar extends PanelMenu.Button {
     }
 
     _rec(verb) {
-        if (this._running === verb)
+        // The recorder says it stopped a moment before the stop returns: a click then is still that stop's.
+        if (this._running === verb || (this._running === 'stop' && verb === 'start'))
             return;
         this._running = verb;
         pulse(this._record, true);
@@ -202,14 +201,18 @@ class RecordBar extends PanelMenu.Button {
         });
     }
 
-    // Drawn anew at each change; the keyboard stays on the button it was on.
+    // Drawn anew at each change. The keyboard stays in the row it was in: on the same button, else on the last,
+    // which is Cancel where a share asks; never on another row's, whose Enter would act on another recording.
     _fill() {
         const focus = global.stage.key_focus;
-        const name = focus && this._panel.contains(focus) ? focus.accessible_name : null;
+        const at = focus && this._panel.contains(focus) ? {name: focus.accessible_name, key: rowKey(focus)} : null;
         this._panel.destroy_all_children();
         this._drawRows();
-        if (name)
-            buttonsIn(this._panel).find(button => button.accessible_name === name)?.grab_key_focus();
+        if (at) {
+            const row = this._panel.get_children().find(line => line.rowKey === at.key);
+            const buttons = row ? buttonsIn(row).filter(button => button.can_focus) : [];
+            (buttons.find(button => button.accessible_name === at.name) ?? buttons.at(-1) ?? this.menu.actor).grab_key_focus();
+        }
     }
 
     _drawRows() {
@@ -230,7 +233,8 @@ class RecordBar extends PanelMenu.Button {
         for (const row of rows)
             this._panel.add_child(this._draw(row, loose.length > 1));
         if (this._picked.size > 1) {
-            const join = wordButton('document-edit-symbolic', `Transcribe ${this._picked.size} as one`, () => this._transcribe([...this._picked]));
+            const join = this._wordButton('document-edit-symbolic', `Transcribe ${this._picked.size} as one`,
+                `One transcript of all, in the order they were made.\n${COSTS}`, () => this._transcribe([...this._picked]));
             join.add_style_class_name('record-bar-join');
             this._panel.add_child(join);
         }
@@ -239,6 +243,7 @@ class RecordBar extends PanelMenu.Button {
     _draw(row, picking) {
         const {project, key} = row;
         const line = new St.BoxLayout({style_class: 'record-bar-row'});
+        line.rowKey = key;
         if (picking) {
             const picked = this._picked.has(key);
             const pick = iconButton(picked ? 'checkbox-checked-symbolic' : 'checkbox-symbolic');
@@ -279,21 +284,22 @@ class RecordBar extends PanelMenu.Button {
             // A picked row goes with the others, through the button below them.
             if (this._picked.size > 1 && this._picked.has(key))
                 return [];
-            return [wordButton('document-edit-symbolic', 'Transcribe', () => this._transcribe(ids, project))];
+            return [this._wordButton('document-edit-symbolic', 'Transcribe', COSTS, () => this._transcribe(ids, project))];
         }
         if (this._asking === key) {
             // Cancel stands where Share stood, so a double click puts nothing online.
-            const yes = wordButton('document-send-symbolic', 'Put online with audio?', () => this._share(key, project));
+            const yes = this._wordButton('document-send-symbolic', 'Put online with audio?',
+                'Whoever has the link can read the report and hear the recording.', () => this._share(key, project));
             yes.add_style_class_name('record-bar-hot');
-            return [yes, wordButton(null, 'Cancel', () => this._ask(null))];
+            return [yes, this._wordButton('window-close-symbolic', 'Cancel', 'Nothing goes online.', () => this._ask(null))];
         }
-        const open = wordButton('document-open-symbolic', 'Open', () => {
+        const open = this._wordButton('document-open-symbolic', 'Open', 'The report, in the browser.', () => {
             this.menu.close();
             Gio.AppInfo.launch_default_for_uri(GLib.filename_to_uri(project.report, null), global.create_app_launch_context(0, -1));
         });
         if (!project.link)
-            return [open, wordButton('document-send-symbolic', 'Share', () => this._ask(key))];
-        return [open, wordButton('edit-copy-symbolic', 'Copy link', () => {
+            return [open, this._wordButton('document-send-symbolic', 'Share', 'Asks once more, then puts the report online and copies its link.', () => this._ask(key))];
+        return [open, this._wordButton('edit-copy-symbolic', 'Copy link', 'The report is online already.', () => {
             copy(project.link);
             this.menu.close();
             Main.notify('Link copied', project.link);
@@ -349,35 +355,50 @@ class RecordBar extends PanelMenu.Button {
         this._list(keys);
     }
 
-    _hint(button, on, delay) {
-        if (this._hintTimer) {
-            GLib.source_remove(this._hintTimer);
-            this._hintTimer = 0;
-        }
-        if (!on) {
-            if (this._hinted === button) {
-                this._hinted = null;
+    _wordButton(icon, text, hint, clicked) {
+        const button = wordButton(icon, text);
+        button.connect('clicked', clicked);
+        return this._explained(button, () => hint);
+    }
+
+    // The button, with a tooltip of what says() gives.
+    _explained(button, says) {
+        const on = delay => {
+            this._unhint();
+            this._hintTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
+                this._hintTimer = 0;
                 this._showHint();
-            }
-            return;
-        }
-        this._hintTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
-            this._hintTimer = 0;
-            this._hinted = button;
-            this._showHint();
-            return GLib.SOURCE_REMOVE;
-        });
+                return GLib.SOURCE_REMOVE;
+            });
+            this._hinted = {button, says};
+        };
+        const off = () => {
+            if (this._hinted?.button === button)
+                this._unhint();
+        };
+        button.connect('notify::hover', () => button.hover ? on(HOVER_MS) : off());
+        button.connect('key-focus-in', () => on(FOCUS_MS));
+        button.connect('key-focus-out', off);
+        button.connect('destroy', off);
+        return button;
+    }
+
+    _unhint() {
+        if (this._hintTimer)
+            GLib.source_remove(this._hintTimer);
+        this._hintTimer = 0;
+        this._hinted = null;
+        this._label.hide();
     }
 
     _showHint() {
-        if (!this._hinted || this.menu.isOpen) {
-            this._label.hide();
+        if (!this._hinted || this._hintTimer)
             return;
-        }
-        this._label.text = this._hints.get(this._hinted)();
+        const {button, says} = this._hinted;
+        this._label.text = says();
         this._label.show();
-        const [x, y] = this._hinted.get_transformed_position();
-        const [width, height] = this._hinted.get_transformed_size();
+        const [x, y] = button.get_transformed_position();
+        const [width, height] = button.get_transformed_size();
         this._label.set_position(
             Math.clamp(Math.floor(x + (width - this._label.width) / 2), 0, global.stage.width - this._label.width),
             Math.floor(y + height + 6));
@@ -387,9 +408,10 @@ class RecordBar extends PanelMenu.Button {
         this._cancellable.cancel();
         this._link.cancel();
         this._started.cancel();
-        // Buttons going away lose hover and focus, which hints again.
-        for (const button of this._hints.keys())
-            this._hint(button, false);
+        // The buttons go first: each takes its tooltip down.
+        this._panel.destroy();
+        this.destroy_all_children();
+        this._unhint();
         this._label.destroy();
         super._onDestroy();
     }
@@ -437,13 +459,15 @@ function rowsOf(recordings) {
     }
     return [...rows].map(([key, of]) => {
         const {project} = of[0];
-        const count = project?.recordings.length ?? 1;
-        const total = length(of.reduce((sum, r) => sum + r.seconds, 0));
+        const count = new Set(project?.recordings.map(line => line.split('#')[0])).size || 1;
+        // Known where the list holds all of them, and the project takes each whole.
+        const whole = count === of.length && !project?.recordings.some(line => line.includes('#'));
+        const size = [count > 1 && `${count} recordings`, whole && length(of.reduce((sum, r) => sum + r.seconds, 0))];
         return {
             key, project,
             ids: of.map(r => r.id),
             when: day(new Date(of.at(-1).start)),
-            size: count === 1 ? total : count === of.length ? `${count} recordings, ${total}` : `${count} recordings`,
+            size: size.filter(Boolean).join(', '),
         };
     });
 }
@@ -465,17 +489,18 @@ function iconButton(icon) {
     });
 }
 
-function wordButton(icon, text, clicked) {
+function wordButton(icon, text) {
     const box = new St.BoxLayout({style_class: 'record-bar-pill'});
-    if (icon)
-        box.add_child(new St.Icon({icon_name: icon, style_class: 'record-bar-icon'}));
+    box.add_child(new St.Icon({icon_name: icon, style_class: 'record-bar-icon'}));
     box.add_child(new St.Label({text, y_align: Clutter.ActorAlign.CENTER}));
-    const button = new St.Button({
+    return new St.Button({
         style_class: 'record-bar-word', child: box, can_focus: true, accessible_name: text,
         y_align: Clutter.ActorAlign.CENTER,
     });
-    button.connect('clicked', clicked);
-    return button;
+}
+
+function rowKey(actor) {
+    return actor.rowKey ?? (actor.get_parent() ? rowKey(actor.get_parent()) : null);
 }
 
 function buttonsIn(actor) {

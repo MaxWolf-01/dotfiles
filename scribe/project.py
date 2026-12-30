@@ -130,7 +130,7 @@ def in_background(folder: Path, command: list[str]) -> str:
     unit = f"scribe-make-{slug(folder.name, 80)}"
     # The user manager's own environment lacks what the shell adds; what the notes' `claude` logs in with is in nix/home/claude-token.sh.
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "XDG_DATA_HOME")} | {"CLAUDE_ACCOUNT_SWITCH": "ignore"}
-    run_cmd(["systemd-run", "--user", "--collect", "--quiet", "--same-dir", f"--unit={unit}", f"--description=scribe make {folder.name}",
+    run_cmd(["systemd-run", "--user", "--collect", "--quiet", "--same-dir", "--expand-environment=no", f"--unit={unit}", f"--description=scribe make {folder.name}",
              "--service-type=notify", "--property=NotifyAccess=all", "--property=TimeoutStartSec=infinity",
              *(f"--setenv={k}={v}" for k, v in env.items()), "--", *command],
             f"starting the make (journalctl --user -u {unit} has its output)")
