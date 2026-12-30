@@ -11,7 +11,6 @@ import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
-import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 const HOME = GLib.get_home_dir();
 const RUNTIME = GLib.get_user_runtime_dir();
@@ -37,7 +36,7 @@ const FOCUS_MS = 500;
 const RecordBar = GObject.registerClass(
 class RecordBar extends PanelMenu.Button {
     _init() {
-        super._init(0.5, 'Recording', true);
+        super._init(0.5, 'Recording');
         // The buttons inside answer the pointer; the panel button around them
         // would light up as one piece.
         this.reactive = false;
@@ -58,7 +57,7 @@ class RecordBar extends PanelMenu.Button {
         this._pause.connect('clicked', () => this._rec(this._state?.state === 'recording' ? 'pause' : 'resume'));
         this._open = iconButton('view-list-symbolic');
         this._open.accessible_name = 'Latest recordings';
-        this._open.connect('clicked', () => this._menu.toggle());
+        this._open.connect('clicked', () => this.menu.toggle());
         this._hints = new Map([
             [this._record, () => this._state ? `Stop\n${describe(this._state)}` : 'Record from the best microphone plugged in'],
             [this._pause, () => this._pause.accessible_name],
@@ -77,14 +76,8 @@ class RecordBar extends PanelMenu.Button {
         this._hintTimer = 0;
 
         this._panel = new St.BoxLayout({style_class: 'record-bar-panel', orientation: Clutter.Orientation.VERTICAL});
-        // Not the panel button's own menu, which a press on any of the buttons would open.
-        this._menu = new PopupMenu.PopupMenu(this._open, 0.5, St.Side.TOP);
-        this._menu.actor.add_style_class_name('panel-menu');
-        this._menu.actor.hide();
-        Main.uiGroup.add_child(this._menu.actor);
-        Main.panel.menuManager.addMenu(this._menu);
-        this._menu.box.add_child(this._panel);
-        this._menu.connect('open-state-changed', (_menu, open) => {
+        this.menu.box.add_child(this._panel);
+        this.menu.connect('open-state-changed', (_menu, open) => {
             this._open.checked = open;
             this._asking = null;
             this._picked.clear();
@@ -295,14 +288,14 @@ class RecordBar extends PanelMenu.Button {
             return [yes, wordButton(null, 'Cancel', () => this._ask(null))];
         }
         const open = wordButton('document-open-symbolic', 'Open', () => {
-            this._menu.close();
+            this.menu.close();
             Gio.AppInfo.launch_default_for_uri(GLib.filename_to_uri(project.report, null), global.create_app_launch_context(0, -1));
         });
         if (!project.link)
             return [open, wordButton('document-send-symbolic', 'Share', () => this._ask(key))];
         return [open, wordButton('edit-copy-symbolic', 'Copy link', () => {
             copy(project.link);
-            this._menu.close();
+            this.menu.close();
             Main.notify('Link copied', project.link);
         })];
     }
@@ -377,7 +370,7 @@ class RecordBar extends PanelMenu.Button {
     }
 
     _showHint() {
-        if (!this._hinted || this._menu.isOpen) {
+        if (!this._hinted || this.menu.isOpen) {
             this._label.hide();
             return;
         }
@@ -398,7 +391,6 @@ class RecordBar extends PanelMenu.Button {
         for (const button of this._hints.keys())
             this._hint(button, false);
         this._label.destroy();
-        this._menu.destroy();
         super._onDestroy();
     }
 });
