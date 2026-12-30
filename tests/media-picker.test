@@ -1,0 +1,206 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: fast
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["tyro", "pillow"]
+# ///
+"""Drive bin/media-picker on made-up archives in a scratch home, with a stand-in for rsync. Run it directly; no framework.
+
+The promises here: a photo is dated by when it was taken; one odd file name costs no other file; a source given by a
+relative path is found from anywhere later; a stopped index leaves no broken thumbnail; the page can open originals
+indexed while it was up; a scan reports what it could read, however much it found; one original gone since the index
+costs a fetch no other.
+"""
+
+import contextlib
+import io
+import json
+import multiprocessing
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+home = Path(tempfile.mkdtemp())
+os.environ["HOME"] = str(home)
+os.environ.pop("XDG_DATA_HOME", None)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from check import BIN, bin_module, check, fail, finish, skipped, until  # noqa: E402
+
+from PIL import Image  # noqa: E402
+
+multiprocessing.set_start_method("fork")  # the default starts this file over in each worker
+mp = bin_module("media-picker")
+
+
+def photo(path: Path, taken: str = "", edited: str = "") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    exif = Image.Exif()
+    if edited:
+        exif[306] = edited
+    if taken:
+        exif.get_ifd(0x8769)[36867] = taken
+    Image.effect_noise((200, 200), 90).convert("RGB").save(path, "JPEG", exif=exif)
+    return path
+
+
+def run(command, args) -> str:
+    """What the command printed on both streams, then its exit message where it gave one."""
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+        try:
+            command(args)
+        except SystemExit as e:
+            said.write(str(e.code))
+    return said.getvalue()
+
+
+def index(out: Path, *sources: str) -> list[dict]:
+    run(mp.index_cmd, mp.IndexArgs(sources=list(sources), dir=str(out), jobs=1))
+    return json.loads((out / "manifest.json").read_text())
+
+
+# --- what an index says of a photo
+
+photo(home / "edited/a.jpg", taken="2019:05:04 12:00:00", edited="2024:01:01 12:00:00")
+[entry] = index(home / "dates", f"e={home}/edited")
+check("a photo edited later is dated by when it was taken", "2019-05-04", mp.stamp(entry["ts"]))
+(home / "dates/manifest.json").write_text(json.dumps([{k: v for k, v in entry.items() if k != "described"} | {"ts": 1704110400}]))
+[entry] = index(home / "dates", f"e={home}/edited")
+check("so is one an older media-picker indexed by its edit", "2019-05-04", mp.stamp(entry["ts"]))
+
+if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+    (home / "clips").mkdir()
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=duration=0.4:size=1280x720:rate=25",
+                    str(home / "clips/short.mp4")], check=True)
+    check("a clip of less than half a second is on the page", ["short.mp4"], [e["name"] for e in index(home / "clip", f"c={home}/clips")])
+else:
+    skipped("a short clip", "ffmpeg or ffprobe is not on PATH")
+
+photo(home / "old/fine.jpg")
+os.rename(photo(home / "old/x.jpg"), os.fsencode(home / "old") + b"/gr\xfc\xdfe.jpg")
+try:
+    check("a file name that is no UTF-8 is indexed with the rest", 2, len(index(home / "names", f"o={home}/old")))
+except UnicodeError as e:
+    fail("a file name that is no UTF-8 is indexed with the rest", repr(e))
+
+# --- a source given by a relative path
+
+photo(home / "Pictures/trip/b.jpg")
+os.chdir(home)
+[entry] = index(home / "relative", "trip=Pictures/trip")
+os.chdir("/")
+check("the page and fetch are told where an original is, not where it was from here", str(home / "Pictures/trip/b.jpg"), entry["path"])
+said = run(mp.index_cmd, mp.IndexArgs(dir=str(home / "relative"), jobs=1))
+check("and a later index finds the source from another directory", (True, False), ("1 files" in said, "could not be reached" in said))
+
+(home / "list.txt").write_text("edited/a.jpg\n")
+os.chdir(home)
+index(home / "listed", "l=@list.txt")
+os.chdir("/")
+said = run(mp.index_cmd, mp.IndexArgs(dir=str(home / "listed"), jobs=1))
+check("nor do relative paths in a list get lost", True, "1 files" in said)
+
+# --- an index stopped while it writes a thumbnail
+
+(home / "bin").mkdir()
+for name, script in {
+    "ffprobe": """echo '{"format": {"duration": "9"}, "streams": [{"width": 4, "height": 4}]}'""",
+    "ffmpeg": f"""out="${{@: -1}}"; [ -e {home}/whole ] && exec cp {home}/edited/a.jpg "$out"
+head -c 99 {home}/edited/a.jpg > "$out"; touch {home}/writing; exec sleep 30""",
+}.items():
+    (home / "bin" / name).write_text(f"#!/usr/bin/env bash\n{script}\n")
+    (home / "bin" / name).chmod(0o755)
+os.environ["PATH"] = f"{home}/bin:{os.environ['PATH']}"
+(home / "videos").mkdir()
+(home / "videos/v.mp4").write_bytes(bytes(9000))
+worker = os.fork()
+if not worker:
+    os.setsid()
+    index(home / "stopped", f"v={home}/videos")
+    os._exit(0)
+until((home / "writing").exists, "the thumbnail to be half written")
+os.killpg(worker, 9)
+os.waitpid(worker, 0)
+(home / "whole").touch()
+[entry] = index(home / "stopped", f"v={home}/videos")
+check("a thumbnail half written when an index was stopped is made again", (home / "edited/a.jpg").stat().st_size,
+      (home / f"stopped/thumbs/{entry['id']}.jpg").stat().st_size)
+
+# --- the page's server
+
+out = home / "served"
+index(out, f"e={home}/edited")
+server = mp.bind_server(out)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+url = f"http://127.0.0.1:{server.server_address[1]}"
+photo(home / "later/c.jpg")
+[later] = [e for e in index(out, f"l={home}/later") if e["label"] == "l"]
+try:
+    got = len(urllib.request.urlopen(f"{url}/orig/{later['id']}").read())
+except urllib.error.HTTPError as e:
+    got = e.code
+check("an original indexed while the page is up opens in it", (home / "later/c.jpg").stat().st_size, got)
+
+# --- scan
+
+for n in range(60):
+    folder = home / f"many/folder-{n:02}"
+    folder.mkdir(parents=True)
+    (folder / "x.jpg").touch()
+job = mp.Job()
+job.start("scan", [sys.executable, str(BIN / "media-picker"), "scan", f"{home}/many", "--min-files", "1", "--json"], parse=mp.parse_scan)
+until(lambda: not job.state()["running"], "the scan to end", within=300)
+check("the page gets every folder a scan found, however many", 60, len(job.state()["result"]))
+(home / "many/lost+found").mkdir(mode=0)
+said = run(mp.scan_cmd, mp.ScanArgs(target=f"{home}/many", min_files=1))
+check("a folder a scan may not read costs none of the others", 60, said.count("folder-"))
+
+# --- fetch
+
+out = home / "fetched-from"
+for name in ("1.jpg", "2.jpg", "3.jpg"):
+    photo(home / "here" / name)
+    photo(home / "there" / name)
+entries = index(out, f"here={home}/here", f"there={home}/there")
+for e in entries:
+    if e["label"] == "there":
+        e["host"] = "elsewhere"  # pulled with rsync, which stands in for the host with this machine's own files
+mp.write_manifest(out, entries)
+(out / "picks.json").write_text(json.dumps([e["id"] for e in entries]))
+(home / "bin").mkdir(exist_ok=True)
+(home / "bin/rsync").write_text("""#!/usr/bin/env bash
+code=0
+while IFS= read -r file; do mkdir -p "$4/$(dirname "$file")" && cp "/$file" "$4/$file" 2>/dev/null || code=23; done
+exit $code
+""")
+(home / "bin/rsync").chmod(0o755)
+os.environ["PATH"] = f"{home}/bin:{os.environ['PATH']}"
+(home / "here/2.jpg").unlink()
+(home / "there/2.jpg").unlink()
+try:
+    said = run(mp.fetch_cmd, mp.FetchArgs(out=str(home / "picked"), dir=str(out)))
+except (OSError, subprocess.CalledProcessError) as e:
+    said = repr(e)
+check("an original gone since the index costs none of the others",
+      ["here-1.jpg", "here-3.jpg", "there-1.jpg", "there-3.jpg"], sorted(p.name for p in (home / "picked").iterdir()))
+check("and is named", True, "here/2.jpg" in said and "there/2.jpg" in said)
+
+# --- the page: an entry's ts is the wall clock of the photo, written as if it were UTC
+
+if shutil.which("node"):
+    page = (BIN / "media-picker.html").read_text()
+    lines = "\n".join(re.findall(r"^const (?:year|stamp) = .*$", page, re.M))
+    shown = subprocess.run(["node", "-e", f"{lines} const e = {{ts: Date.UTC(2023, 11, 31, 23, 30) / 1000}}; console.log(year(e), stamp(e))"],
+                           env=os.environ | {"TZ": "Europe/Vienna"}, capture_output=True, text=True).stdout.split()
+    check("a photo of New Year's Eve is filed under its own year", ["2023", "2023-12-31"], shown)
+else:
+    skipped("the page's years", "node is not on PATH")
+
+finish()

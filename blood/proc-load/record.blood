@@ -1,0 +1,376 @@
+/// Turns readings of /proc into one line a minute.
+namespace proc_load
+
+/// Both are fixed in the kernel's ABI for x86-64.
+priv const TICKS_PER_SECOND: i64 = 100
+priv const PAGES_PER_MIB: u64 = 256
+priv const TOP_BY_MEMORY: u64 = 30
+
+/// Reads /proc every `interval` seconds, until stopped.
+pub fn record(dir: str, interval: f64, keep_days: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Unreadable } {
+    std.sys.Fs.make_dir_all("$dir/firefox")?
+    let r = Recorder.new(dir, "/proc")
+    let pruned = ""
+    let every = (interval * 1_000_000_000.0).to_i64()
+    while true {
+        let started = std.sys.Clock.now()
+        let now = std.sys.Clock.wall()
+        let today = std.time.local(now)?.date
+        if std.time.format_date(today) != pruned {
+            prune(dir, keep_days, today)?
+            pruned = std.time.format_date(today)
+        }
+        let up = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/uptime")?)
+        let uptime = std.num.parse_f64(std.text.split(up, " ")[0]) ?? -1.0
+        if uptime < 0.0 { fail Unreadable { path: "/proc/uptime" } }
+        r.reading(now.ns / 1_000_000_000, uptime)?
+        let took = std.sys.Clock.now() - started
+        std.sys.Clock.sleep(std.time.Duration { ns: every - took.to_i64() })
+    }
+}
+
+/// Removes the days before the last `keep_days`, `today` included.
+pub fn prune(dir: str, keep_days: u64, today: std.time.Date) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let last = std.time.days_from_civil(today) - keep_days.to_i64()
+    for kind in std.sys.Fs.list(dir)? {
+        // What is no directory holds no days.
+        let entries = std.sys.Fs.list("$dir/${kind.name}") catch { std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => [], _ => ? }
+        for e in entries {
+            if !e.name.ends_with(".jsonl") { continue }
+            let day: Option<std.time.Date> = (try std.time.parse_date(e.name[0..e.name.len() - 6])).ok()
+            if day is .Some(d) && std.time.days_from_civil(d) <= last { std.sys.Fs.remove("$dir/${kind.name}/${e.name}")? }
+        }
+    }
+}
+
+pub struct Recorder {
+    /// Where procs/<date>.jsonl goes.
+    dir: str
+    root: str
+    /// In the order first read, which decides between two of equal memory.
+    known: Map<Key, Known> = Map.new()
+    minute: i64 = 0
+    day: str = ""
+    last_uptime: Option<f64> = .None
+}
+
+/// What is known of one process since it was first read.
+priv struct Known {
+    comm: str
+    /// CPU ticks at the last reading.
+    ticks: i64
+    /// CPU ticks used in the current minute.
+    used: i64 = 0
+    rss: u64
+    /// Whether the last reading still had it.
+    alive: bool = true
+    /// Whether the current day's file holds its command line.
+    written: bool = false
+}
+
+/// Names a process. The start time tells a reused pid from the process before it.
+@derive(Copy, Eq, Ord, Hash)
+priv struct Key {
+    pid: u64
+    /// In clock ticks since boot.
+    start: i64
+}
+
+pub fn Recorder.new(dir: str, root: str) -> Recorder { Recorder { dir: dir.clone(), root: root.clone() } }
+
+/// Takes one reading at wall time `now`, in seconds, `uptime` seconds after boot; writes the previous minute's
+/// line first when `now` is in a new minute.
+pub fn Recorder.reading(mut r: Recorder, now: i64, uptime: f64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Unreadable } {
+    let minute = now - now % 60
+    if r.minute != 0 && minute != r.minute { flush(mut r)? }
+    r.minute = minute
+    let procs = read_procs(r.root)?
+    r.known.for_each_mut { _, mut k => k.alive = false }
+    for p in procs {
+        // One born since the last reading used all its CPU time since.
+        let born = if r.last_uptime is .Some(last) { p.key.start.to_f64() / TICKS_PER_SECOND.to_f64() > last } else { false }
+        let new = !r.known.contains(p.key)
+        let i = r.known.ensure(p.key, Known { comm: p.comm.clone(), ticks: p.ticks, rss: p.rss })
+        r.known.with_value_mut(i) { mut k =>
+            if !new { k.used += p.ticks - k.ticks } else if born { k.used = p.ticks }
+            if k.comm != p.comm { k.comm = p.comm.clone() }
+            k.ticks = p.ticks
+            k.rss = p.rss
+            k.alive = true
+        }
+    }
+    r.last_uptime = .Some(uptime)
+}
+
+priv fn flush(mut r: Recorder) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let day = std.time.format_date(std.time.local(at_second(r.minute))?.date)
+    let into = "${r.dir}/procs"
+    let path = "$into/$day.jsonl"
+    let out = std.bytes.Bytes.new()
+    if day != r.day {
+        r.day = day
+        // Else this line, which holds every command line when `record` has just started, would be lost with one a crash cut short.
+        if ends_inside_a_line(path)? { out.push_byte('\n') }
+        r.known.for_each_mut { _, mut k => k.written = false }
+    }
+    let busy = busy(r)
+    let new: Vec<Key> = []
+    for key in busy { if r.known.get_view(key) is .Some(k) && !k.written { new.push(key) } }
+
+    out.push_str("{\"t\":")
+    out.push_i64(r.minute)
+    out.push_str(",\"new\":{")
+    let first = true
+    for key in one_per_pid(move new) {
+        let .Some(k) = r.known.get_view(key) else { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        let dir = "${r.root}/${key.pid}"
+        out.push_str("\"${key.pid}\":[")
+        std.json.push_str(mut out, k.comm)
+        out.push_byte(',')
+        std.json.push_str(mut out, command_line(bytes_of("$dir/cmdline")))
+        out.push_byte(',')
+        out.push_u64(inner_pid(key.pid, bytes_of("$dir/status")))
+        out.push_byte(']')
+    }
+    out.push_str("},\"p\":{")
+    first = true
+    for key in one_per_pid(busy.clone()) {
+        let .Some(k) = r.known.get_view(key) else { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"${key.pid}\":[")
+        push_seconds(mut out, k.used)
+        out.push_byte(',')
+        out.push_u64(mib(k.rss))
+        out.push_byte(']')
+    }
+    out.push_str("}}\n")
+
+    std.sys.Fs.make_dir_all(into)?
+    append(path, out)?
+    for key in busy { let _ = r.known.modify(key) { mut k => k.written = true } }
+    // A process that exited is forgotten once its last minute is written.
+    r.known.retain { _, k => k.alive }
+    r.known.for_each_mut { _, mut k => k.used = 0 }
+}
+
+/// Every process that used CPU, and the largest by memory of those alive.
+priv fn busy(r: Recorder) -> Vec<Key> {
+    let keys = r.known.keys_view()
+    let all = r.known.values_view()
+    let picked: Vec<bool> = Vec.filled(all.len(), false)
+    let alive: Vec<u64> = []
+    for i in 0..all.len() {
+        if all[i].used > 0 { picked[i] = true }
+        if all[i].alive { alive.push(i) }
+    }
+    alive.sort_by { a, b => all[b].rss.cmp(all[a].rss) }
+    for n in 0..std.num.min(alive.len(), TOP_BY_MEMORY) { picked[alive[n]] = true }
+    let out: Vec<Key> = []
+    for i in 0..keys.len() { if picked[i] { out.push(keys[i]) } }
+    out
+}
+
+/// `keys` in order, the last alone of those that share a pid.
+priv fn one_per_pid(move keys: Vec<Key>) -> Vec<Key> {
+    keys.sort()
+    let out: Vec<Key> = []
+    for i in 0..keys.len() {
+        if i + 1 < keys.len() && keys[i + 1].pid == keys[i].pid { continue }
+        out.push(keys[i])
+    }
+    out
+}
+
+/// Ticks as seconds: `3.0`, `0.25`.
+priv fn push_seconds(mut out: std.bytes.Bytes, ticks: i64) {
+    let whole = std.i64.abs(ticks)
+    let hundredths = whole % 100
+    if ticks < 0 { out.push_byte('-') }
+    out.push_i64(whole / 100)
+    out.push_byte('.')
+    out.push_i64(hundredths / 10)
+    if hundredths % 10 != 0 { out.push_i64(hundredths % 10) }
+}
+
+/// Bytes to whole MiB, a half going to the even one.
+priv fn mib(pages: u64) -> u64 {
+    let whole = pages / PAGES_PER_MIB
+    let rest = pages % PAGES_PER_MIB
+    let half = PAGES_PER_MIB / 2
+    if rest > half || (rest == half && whole % 2 == 1) { whole + 1 } else { whole }
+}
+
+priv fn ends_inside_a_line(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return false }
+    let fd = std.sys.Fs.open(path, .Read)?
+    let last = try last_byte(fd)
+    std.sys.Fs.close(move fd)?
+    match last {
+        .Ok(b) => b is .Some(c) && c != '\n',
+        .Err(e) => fail std.sys.IoError { kind: e.kind, path: path.clone() },
+    }
+}
+
+/// None where the file is empty.
+priv fn last_byte(fd: std.os.Fd) -> Option<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    if size == 0 { return .None }
+    let read = std.bytes.Bytes.new()
+    let got = std.sys.Fs.read_at(fd, size - 1, 1, mut read)?
+    if got == 0 { .None } else { .Some(read.view_of()[0]) }
+}
+
+priv fn append(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    let wrote = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd)?
+    if wrote is .Err(e) { fail std.sys.IoError { kind: e.kind, path: path.clone() } }
+}
+
+/// The bytes of `path`; none where the process is gone.
+priv fn bytes_of(path: str) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let _ = try std.sys.Fs.read_into(path, mut out)
+    out
+}
+
+/// A command line as recorded, from the bytes of a `cmdline` file.
+priv fn command_line(raw: [u8]) -> str {
+    let joined = std.text.from_utf8_lossy(raw).replace_ascii_byte('\0', ' ')
+    first_chars(without_store_hashes(stripped(joined)), 200)
+}
+
+priv const STORE: str = "/nix/store/"
+
+/// `text` without the hashes of its /nix/store paths.
+priv fn without_store_hashes(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while (try text.find_from(STORE, at)) is .Ok(hit) {
+        let hash = hit + STORE.len()
+        let end = hash
+        while end < text.len() && end < hash + 32 && is_hash_byte(text.byte(end)) { end += 1 }
+        if end == hash + 32 && end < text.len() && text.byte(end) == '-' {
+            out.push(text[at..hash])
+            out.push("…-")
+            at = end + 1
+        } else {
+            out.push(text[at..hit + 1])
+            at = hit + 1
+        }
+    }
+    out.push(text[at..])
+    out
+}
+
+priv fn is_hash_byte(b: u8) -> bool { std.text.is_ascii_digit(b) || std.text.is_ascii_lower(b) }
+
+priv fn stripped(text: str) -> str {
+    let from = text.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        if !is_space(c.c) {
+            if from == text.len() { from = at }
+            to = at + c.len
+        }
+        at += c.len
+    }
+    if to == 0 { "" } else { text[from..to].clone() }
+}
+
+/// Whitespace as Python's `str.strip` has it: Unicode's, and the four ASCII separators.
+priv fn is_space(c: std.text.Char) -> bool { std.text.is_whitespace(c) || (c >= '\x1c' && c <= '\x1f') }
+
+/// The first `n` characters of `text`.
+pub fn first_chars(text: str, n: u64) -> str {
+    let at: u64 = 0
+    for _ in 0..n {
+        if at == text.len() { break }
+        at += std.text.decode_char(text, at).len
+    }
+    text[0..at].clone()
+}
+
+/// The pid the process has inside its own pid namespace, which is the one a sandboxed program reports: Firefox
+/// runs under firejail, which gives it a namespace of its own. The same as `pid` outside any.
+priv fn inner_pid(pid: u64, status: [u8]) -> u64 {
+    let text = std.text.from_utf8_lossy(status)
+    for l in std.text.lines_views(text) {
+        if !l.starts_with("NSpid:") { continue }
+        let words = std.text.words_views(l)
+        return std.num.parse_u64(words[words.len() - 1]) ?? pid
+    }
+    pid
+}
+
+priv struct Proc {
+    key: Key
+    comm: str
+    /// CPU time used so far, user plus system, in clock ticks.
+    ticks: i64
+    /// Resident memory in pages.
+    rss: u64
+}
+
+/// A /proc file that does not read as proc(5) has it.
+pub struct Unreadable { pub path: str }
+
+/// The processes under `root`, by pid.
+priv fn read_procs(root: str) -> Vec<Proc> needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let pids: Vec<u64> = []
+    let entries = std.sys.Fs.list(root)?
+    for e in entries {
+        if !std.text.is_ascii_digit(e.name.byte(0)) { continue }
+        let pid: Option<u64> = (try std.num.parse_u64(e.name)).ok()
+        if pid is .Some(n) { pids.push(n) }
+    }
+    pids.sort()
+    let procs: Vec<Proc> = []
+    let stat = std.bytes.Bytes.with_capacity(512)
+    for pid in pids {
+        let path = "$root/$pid/stat"
+        stat.clear()
+        // One that exited since the listing is not a process any more.
+        if (try std.sys.Fs.read_into(path, mut stat)) is .Err(_) { continue }
+        match move parse_stat(pid, stat) {
+            .Some(p) => procs.push(move p),
+            .None => fail Unreadable { path },
+        }
+    }
+    procs
+}
+
+/// The process a `stat` file of proc(5) describes.
+priv fn parse_stat(pid: u64, stat: [u8]) -> Option<Proc> {
+    // comm sits in parentheses and may itself hold spaces and parentheses.
+    let .Some(open) = std.bytes.find_byte_opt(stat, '(') else { return .None }
+    let .Some(close) = std.bytes.rfind_byte(stat, ')') else { return .None }
+    if close < open { return .None }
+    let ticks: i64 = 0
+    let start: i64 = 0
+    // Field 3 follows the parenthesis.
+    let field: u64 = 2
+    let at = close + 1
+    while at < stat.len() {
+        if stat[at] == ' ' { field += 1; at += 1; continue }
+        let end = stat.find_byte(at, stat.len(), ' ')
+        if field == 14 || field == 15 || field == 22 || field == 24 {
+            let n = std.num.parse_i64_bytes(stat[at..end]) ?? -1
+            if n < 0 { return .None }
+            if field == 22 { start = n }
+            else if field == 24 {
+                let comm = std.text.from_utf8_lossy(stat[open + 1..close])
+                return .Some(Proc { key: Key { pid, start }, comm, ticks, rss: n.to_u64() })
+            } else { ticks += n }
+        }
+        at = end
+    }
+    .None
+}
+
+pub fn at_second(t: i64) -> std.time.Timestamp { std.time.Timestamp { ns: t * 1_000_000_000 } }

@@ -1,4 +1,4 @@
-"""Fetching a web page through yoink's chain: home (xmg19 over ssh), yapit's server, and Olostep.
+"""Fetching a web page through yoink's chain: home (locally on pc/xmg19, else xmg19 over ssh), yapit's server, Olostep, and defuddle.md.
 
 Each fetch validates what came back against HTTP refusals, bot checks and empty JS shells,
 enforces a per-site rate limit on home across concurrent runs, and appends one JSON line to
@@ -10,14 +10,19 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import html
+import http.client
+import importlib.util
 import json
 import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
+import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
@@ -30,11 +35,15 @@ from yoink import download, library
 from yoink.download import Failed
 
 HOME_HOST = "xmg19"
-"""Home-connection workbench where Chrome-like requests run over ssh."""
+"""Home-connection workbench where Chrome-like requests run over ssh from off-network hosts."""
+HOME_HOSTS = frozenset({"pc", "xmg19"})
+"""Hosts already on max's home network, where the home fetcher runs locally with no ssh."""
 DEFAULT_HOME_INTERVAL = 60.0
 """Minimum seconds between home requests to the same site."""
 FETCH_TIMEOUT = 60.0
 OLOSTEP_URL = "https://api.olostep.com/v1/scrapes"
+DEFUDDLE_MD_URL = "https://defuddle.md/"
+"""Hosted Defuddle service tried last by `yoink read` once every fetcher before it has refused."""
 DEFUDDLE_PKG = "defuddle@0.19.13"
 MIN_VISIBLE_CHARS = 50
 """Minimum visible body characters before an HTML page counts as an empty shell."""
@@ -154,15 +163,21 @@ def fetch_chain(
     state_dir: Path | None = None,
     min_interval: float = DEFAULT_HOME_INTERVAL,
     fetchers: Sequence[Fetcher] | None = None,
+    country: str | None = None,
+    fallback_defuddle: bool = False,
     now: Callable[[], float] = time.time,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Page:
-    """Fetch raw bytes for url through the chain (home, then Olostep) without creating a yapit document."""
+    """Fetch raw bytes (or markdown, with fallback_defuddle) through the chain without creating a yapit document."""
     root = state_dir or default_state_dir()
-    chain = list(fetchers) if fetchers is not None else [
-        lambda u: fetch_home(u, state_dir=root, min_interval=min_interval, now=now, sleep=sleep),
-        fetch_olostep,
-    ]
+    if fetchers is not None:
+        chain = list(fetchers)
+    else:
+        chain = [lambda u: fetch_home(u, state_dir=root, min_interval=min_interval, now=now, sleep=sleep)]
+        if has_olostep():
+            chain.append(lambda u: fetch_olostep(u, country=country))
+        if fallback_defuddle:
+            chain.append(fetch_defuddle_md)
 
     def wrap(fetcher: Fetcher) -> Callable[[str], tuple[Page, str, int | None] | Refusal]:
         def run(u: str) -> tuple[Page, str, int | None] | Refusal:
@@ -233,6 +248,7 @@ def fetch_login(
     url: str,
     *,
     profile: str | None = None,
+    container: str | None = None,
     state_dir: Path | None = None,
 ) -> tuple[Page, list[tuple]]:
     """Fetch url with the cookies max's Firefox holds for its site, logging the attempt."""
@@ -242,11 +258,12 @@ def fetch_login(
     root = state_dir or default_state_dir()
     started = time.monotonic()
     prof = download.firefox_profile(profile)
-    rows = download.cookie_rows(prof)
+    rows = download.cookie_rows(prof, container=container)
     jar = download.jar_for(rows, host)
+    where = f"{prof.name}::{container}" if container else prof.name
     if not len(jar):
-        download.say(f"warning: no cookies for {host} in {prof.name}; fetching logged out")
-    download.say(f"Fetching {url} with {len(jar)} cookies from {prof.name}...")
+        download.say(f"warning: no cookies for {host} in {where}; fetching logged out")
+    download.say(f"Fetching {url} with {len(jar)} cookies from {where}...")
     try:
         body, content_type = download.fetch(url, jar)
     except Failed as e:
@@ -265,6 +282,20 @@ def format_refusals(url: str, refused: Sequence[Refusal]) -> str:
 # ---------------------------------------------------------------- fetchers
 
 
+def is_home_host(hostname: str | None = None) -> bool:
+    """Whether this host sits on max's home network and runs the home fetcher locally."""
+    raw = hostname if hostname is not None else (os.environ.get("YOINK_HOST") or socket.gethostname())
+    return raw.split(".", 1)[0].lower() in HOME_HOSTS
+
+
+def local_home_cmd(url: str, *, has_curl_cffi: bool | None = None) -> list[str]:
+    """Command that runs HOME_FETCH_SCRIPT locally: current Python when curl_cffi is installed, else uv."""
+    installed = (importlib.util.find_spec("curl_cffi") is not None) if has_curl_cffi is None else has_curl_cffi
+    if installed:
+        return [sys.executable, "-c", HOME_FETCH_SCRIPT, url]
+    return ["uv", "run", "--quiet", "--with", "curl_cffi", "python3", "-c", HOME_FETCH_SCRIPT, url]
+
+
 def fetch_home(
     url: str,
     *,
@@ -273,35 +304,40 @@ def fetch_home(
     now: Callable[[], float] = time.time,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Page | Refusal:
-    """Fetch url from xmg19 over ssh with curl_cffi impersonating Chrome."""
+    """Fetch url from max's home connection with curl_cffi impersonating Chrome (locally on pc/xmg19, else over ssh)."""
     root = state_dir or default_state_dir()
-    remote_cmd = shlex.join(["uv", "run", "--quiet", "--with", "curl_cffi", "python3", "-c", HOME_FETCH_SCRIPT, url])
-    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", HOME_HOST, remote_cmd]
+    use_local = is_home_host()
+    where = "local" if use_local else HOME_HOST
+    if use_local:
+        cmd = local_home_cmd(url)
+    else:
+        remote_cmd = shlex.join(["uv", "run", "--quiet", "--with", "curl_cffi", "python3", "-c", HOME_FETCH_SCRIPT, url])
+        cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", HOME_HOST, remote_cmd]
     with home_slot(site_key(url), root, min_interval=min_interval, now=now, sleep=sleep) as mark_reached:
         try:
             r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=FETCH_TIMEOUT)
         except FileNotFoundError:
-            return Refusal("home", "ssh is not on PATH")
+            return Refusal("home", f"{cmd[0]} is not on PATH")
         except subprocess.TimeoutExpired:
-            # ConnectTimeout=5 exits 255 if xmg19 is down, so hitting FETCH_TIMEOUT means the remote request may
+            # On ssh, ConnectTimeout=5 exits 255 if xmg19 is down, so hitting FETCH_TIMEOUT means the request may
             # already have reached the target site.
             mark_reached()
-            return Refusal("home", f"{HOME_HOST} timed out")
+            return Refusal("home", f"{where} timed out")
         if r.returncode != 0:
             err = r.stderr.decode("utf-8", "replace").strip()
-            line = err.splitlines()[-1] if err else f"ssh exited {r.returncode}"
-            if r.returncode == 255:
+            line = err.splitlines()[-1] if err else f"{cmd[0]} exited {r.returncode}"
+            if not use_local and r.returncode == 255:
                 return Refusal("home", f"{HOME_HOST} unreachable: {line}")
-            return Refusal("home", f"{HOME_HOST} command failed (exit {r.returncode}): {line}")
+            return Refusal("home", f"{where} command failed (exit {r.returncode}): {line}")
         head, sep, body = r.stdout.partition(b"\n")
         if not sep:
-            return Refusal("home", f"malformed response from {HOME_HOST}")
+            return Refusal("home", f"malformed response from {where}")
         try:
             meta = json.loads(head.decode("utf-8", "replace"))
         except ValueError:
             meta = None
         if not isinstance(meta, dict):
-            return Refusal("home", f"invalid header from {HOME_HOST}")
+            return Refusal("home", f"invalid header from {where}")
         mark_reached()
         if err := meta.get("error"):
             return Refusal("home", str(err))
@@ -311,6 +347,11 @@ def fetch_home(
         if reason := inspect_response(status, content_type, body):
             return Refusal("home", reason)
         return Page(body=body, content_type=content_type, url=final_url, fetcher="home")
+
+
+def has_olostep() -> bool:
+    """Whether Olostep credentials or `with-secrets` are available on this host."""
+    return bool(os.environ.get("OLOSTEP_API_KEY") or shutil.which("with-secrets"))
 
 
 def olostep_key() -> tuple[str | None, str]:
@@ -342,13 +383,17 @@ def fetch_olostep(
     url: str,
     *,
     endpoint: str | None = None,
+    country: str | None = None,
 ) -> Page | Refusal:
     """Fetch url through Olostep's scrape API (`POST /v1/scrapes` with `formats: ["html"]`)."""
     key, why = olostep_key()
     if not key:
         return Refusal("olostep", why)
     target = endpoint or os.environ.get("YOINK_OLOSTEP_URL") or OLOSTEP_URL
-    payload = json.dumps({"url_to_scrape": url, "formats": ["html"]}).encode("utf-8")
+    body_obj: dict[str, object] = {"url_to_scrape": url, "formats": ["html"]}
+    if country:
+        body_obj["country"] = country
+    payload = json.dumps(body_obj).encode("utf-8")
     req = urllib.request.Request(
         target,
         data=payload,
@@ -384,6 +429,52 @@ def fetch_olostep(
     if reason := inspect_response(status, content_type, body):
         return Refusal("olostep", reason)
     return Page(body=body, content_type=content_type, url=final_url, fetcher="olostep")
+
+
+def fetch_defuddle_md(
+    url: str,
+    *,
+    endpoint: str | None = None,
+) -> Page | Refusal:
+    """Fetch clean markdown for url from defuddle.md's hosted service."""
+    base = (endpoint or os.environ.get("YOINK_DEFUDDLE_URL") or DEFUDDLE_MD_URL).rstrip("/") + "/"
+    target = base + urllib.parse.quote(url.split("#", 1)[0], safe=":/?[]@!$&'()*+,;=%-._~")
+    req = urllib.request.Request(
+        target,
+        method="GET",
+        headers={
+            "User-Agent": download.USER_AGENT,
+            "Accept": "text/markdown, text/plain;q=0.9, */*;q=0.8",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:
+            status = int(resp.status)
+            content_type = resp.headers.get("Content-Type", "")
+            body = resp.read()
+    except urllib.error.HTTPError as e:
+        detail = ""
+        if e.fp is not None:
+            try:
+                payload = json.loads(e.read().decode("utf-8", "replace"))
+                if isinstance(payload, dict) and payload.get("error"):
+                    detail = str(payload["error"])
+            except ValueError:
+                pass
+        return Refusal("defuddle.md", f"HTTP {e.code}: {detail}" if detail else f"HTTP {e.code} {e.reason}")
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
+        return Refusal("defuddle.md", f"network error: {e}")
+    if not body or not body.strip():
+        return Refusal("defuddle.md", "empty response")
+    if is_html_response(content_type, body):
+        return Refusal("defuddle.md", inspect_response(status, content_type, body) or "unexpected HTML response")
+    mime = content_type.split(";", 1)[0].strip().lower()
+    if mime and mime not in ("text/markdown", "text/plain"):
+        return Refusal("defuddle.md", f"unexpected content-type: {mime}")
+    text = decode_body(body, content_type)
+    if reason := inspect_markdown(text):
+        return Refusal("defuddle.md", reason)
+    return Page(body=body, content_type=content_type or "text/markdown; charset=utf-8", url=url, fetcher="defuddle.md")
 
 
 # ---------------------------------------------------------------- page validation
@@ -666,7 +757,12 @@ def defuddle_markdown(
     if "pdf" in mime or body.lstrip().startswith(b"%PDF-"):
         raise Failed(f"{url} is a PDF; `yoink read` extracts web pages, and `yoink {url}` sends PDFs to yapit")
     if mime in ("text/markdown", "text/plain"):
-        return decode_body(body, content_type)
+        text = decode_body(body, content_type)
+        if mime == "text/markdown" and not frontmatter:
+            fm, stripped = library.split_frontmatter(text)
+            if fm:
+                return stripped
+        return text
     prepared = inject_base_href(decode_body(body, content_type), url).encode("utf-8")
     command = defuddle_command(frontmatter=frontmatter)
     try:

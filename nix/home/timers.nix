@@ -43,6 +43,11 @@ let
     bash coreutils uv jq
   ]);
 
+  # nodejs for npm, which clears its own index; jq for bin/run-log.
+  staleCachesPath = lib.makeBinPath (with pkgs; [
+    bash coreutils findutils gawk gnugrep gnused jq nodejs
+  ]);
+
   # In a unit that runs claude: its profile's own login, whichever account `clawd use`
   # switched the personal profile's sessions to (nix/home/claude-token.sh).
   ownLogin = "CLAUDE_ACCOUNT_SWITCH=ignore";
@@ -333,6 +338,29 @@ in
         "yapit-rsyncnet.service"
       ];
     };
+  };
+
+  # --- uv's and npm's caches ---
+
+  systemd.user.services.stale-caches = {
+    Unit.Description = "Clear what nothing used lately from uv's and npm's caches";
+    Service = {
+      Type = "oneshot";
+      # oneshot has no start timeout of its own, and a hung run would make every later firing a silent no-op.
+      TimeoutStartSec = "2h";
+      Environment = [ "PATH=${staleCachesPath}" ];
+      ExecStart = "${dotfiles}/bin/stale-caches --record";
+      # Nice ranks a process only inside its own unit; CPUWeight ranks the unit among the others.
+      Nice = 19;
+      CPUWeight = "idle";
+      IOSchedulingClass = "idle";
+    };
+  };
+
+  systemd.user.timers.stale-caches = {
+    Unit.Description = "Clear uv's and npm's caches, weekly";
+    Timer = { OnCalendar = "weekly"; Persistent = true; };
+    Install.WantedBy = [ "timers.target" ];
   };
 
   # --- YouTube cookie export → PC ---
@@ -1524,6 +1552,18 @@ in
     Install.WantedBy = [ "default.target" ];
   };
 
+  # The sessions the hub lists as closed unexpectedly. It looks for this unit by its name.
+  systemd.user.services.killed-sessions = {
+    Unit.Description = "Write down each session that closed unexpectedly";
+    Service = {
+      ExecStart = "${agents}/mx/services/killed-sessions";
+      Environment = [ "PATH=${lib.makeBinPath [ pkgs.python3 pkgs.coreutils ]}:/usr/bin:/bin" ]; # journalctl is Ubuntu's
+      Restart = "always";
+      RestartSec = 5;
+    };
+    Install.WantedBy = [ "default.target" ];
+  };
+
   # A dGPU whose firmware dies on a wake makes every suspend and hibernate hang
   # (docs/zephyrus.md, Traps). The kernel logs it; this tells max to reboot.
   systemd.user.services.dgpu-wedge-watch = {
@@ -1550,6 +1590,15 @@ Don't hibernate or suspend until then. The kernel logged: $line"
     # Also retries a missing UPower config until `./setup critical_battery` writes it.
     Service.Restart = "on-failure";
     Service.RestartSec = 60;
+    Install.WantedBy = [ "default.target" ];
+  };
+
+  systemd.user.services.close-on-battery = {
+    Unit.Description = "Close the laptop for agents' work as it goes on battery";
+    Service.Environment = "PATH=${pkgs.glib.bin}/bin:${home}/.nix-profile/bin:/usr/bin:/bin"; # room, and the uv it runs by
+    Service.ExecStart = "${dotfiles}/bin/close-on-battery";
+    Service.Restart = "always";
+    Service.RestartSec = 5;
     Install.WantedBy = [ "default.target" ];
   };
 

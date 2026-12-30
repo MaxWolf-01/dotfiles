@@ -139,19 +139,28 @@
       homeConfigurations."minimal" = mkHome [ ./nix/home/hosts/minimal.nix ];
       homeConfigurations."minimal-root" = mkHome [ ./nix/home/hosts/minimal-root.nix ];
 
-      # What the test suites need beyond uv and a host's own tools: `nix develop -c make test`.
-      devShells.${system}.default = pkgs.mkShell {
-        packages = with pkgs; [ python3 zstd fzf sops age ffmpeg restic rclone dnsproxy openssl dig zbar notmuch strace dbus libnotify glib util-linux nodejs bubblewrap ];
-        # uv's Python reads /etc/ssl/cert.pem, which a NixOS host has only once it runs nix/nixos/uv-python.nix.
-        SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-        # The Chromium Playwright downloads is linked for a conventional Linux; on NixOS it
-        # runs through nix-ld, which finds its libraries here. Elsewhere this is unread.
-        shellHook = ''
-          export NIX_LD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath (with pkgs; [
-            glib nspr nss at-spi2-core dbus expat libxkbcommon alsa-lib udev libgbm
-            libX11 libXcomposite libXdamage libXext libXfixes libXrandr libxcb
-          ])}''${NIX_LD_LIBRARY_PATH:+:$NIX_LD_LIBRARY_PATH}
-        '';
+      packages.${system}.proc-load = pkgs.callPackage ./blood/proc-load.nix { };
+
+      devShells.${system} = {
+        # What the test suites need beyond uv and a host's own tools: `nix develop -c make test`.
+        default = pkgs.mkShell {
+          packages = with pkgs; [ python3 zstd fzf sops age ffmpeg restic rclone dnsproxy openssl dig zbar notmuch strace dbus libnotify glib util-linux nodejs bubblewrap ];
+          # uv's Python reads /etc/ssl/cert.pem, which a NixOS host has only once it runs nix/nixos/uv-python.nix.
+          SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+          # The Chromium Playwright downloads is linked for a conventional Linux; on NixOS it
+          # runs through nix-ld, which finds its libraries here. Elsewhere this is unread.
+          shellHook = ''
+            export NIX_LD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath (with pkgs; [
+              glib nspr nss at-spi2-core dbus expat libxkbcommon alsa-lib udev libgbm
+              libX11 libXcomposite libXdamage libXext libXfixes libXrandr libxcb
+            ])}''${NIX_LD_LIBRARY_PATH:+:$NIX_LD_LIBRARY_PATH}
+          '';
+        };
+        # The same with the program in Blood, for tests/proc-load*.test. Apart, so that a Blood that does not build stops
+        # no other suite.
+        blood = self.devShells.${system}.default.overrideAttrs {
+          PROC_LOAD_IN_BLOOD = self.packages.${system}.proc-load;
+        };
       };
     };
 }

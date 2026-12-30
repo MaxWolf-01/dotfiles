@@ -1,89 +1,95 @@
 #!/usr/bin/env -S uv run --script --quiet
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["tyro>=1.0.14"]
+# dependencies = ["tyro>=1.0.14", "hypothesis"]
 # ///
 # tier: fast
-"""proc-load against a made-up /proc and its own files: what a minute's line holds, and what `top` makes of the
-lines and of Firefox's tab map."""
+"""proc-load, in Python and in Blood, against a made-up /proc and its own files: what a minute's line holds, what
+`top` makes of the lines and of Firefox's tab map, and that the two programs agree."""
 
-import contextlib
-import io
 import json
+import shutil
 import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
 
+from hypothesis import given
+from hypothesis import strategies as st
+
 sys.path.insert(0, str(Path(__file__).parent))
-from check import bin_module, check, finish
-
-pl = bin_module("proc-load")
-TICK = pl.TICK
+from check import check, checked, expect, finish, prop, run_properties, skipped
+from proc_load_programs import BUILT, NOT_BUILT, TICK, InBlood, InPython, pl, recorded
 
 
-def write_proc(root: Path, pid: int, comm: str, ticks: int, rss_pages: int, start: int = 100, cmd: str = "",
-               inner: int = 0) -> None:
+def write_proc(root: Path, pid: int, comm: str | bytes, ticks: int, rss_pages: int, start: int = 100,
+               cmd: str | bytes = "", inner: int = 0) -> None:
+    comm = comm.encode() if isinstance(comm, str) else comm
+    cmd = cmd.replace(" ", "\0").encode() + b"\0" if isinstance(cmd, str) else cmd
     d = root / str(pid)
     d.mkdir(parents=True, exist_ok=True)
     # Fields 3.. of proc(5): state, then 10 fields up to utime (14), stime (15), ..., starttime (22), vsize, rss (24).
     rest = ["S"] + ["0"] * 10 + [str(ticks), "0"] + ["0"] * 6 + [str(start), "0", str(rss_pages)] + ["0"] * 20
-    (d / "stat").write_text(f"{pid} ({comm}) " + " ".join(rest) + "\n")
-    (d / "cmdline").write_bytes(cmd.replace(" ", "\0").encode() + b"\0")
-    (d / "status").write_text(f"Name:\t{comm}\nNSpid:\t{pid}" + (f"\t{inner}" if inner else "") + "\n")
+    (d / "stat").write_bytes(b"%d (%s) %s\n" % (pid, comm, " ".join(rest).encode()))
+    (d / "cmdline").write_bytes(cmd)
+    (d / "status").write_bytes(b"Name:\t%s\nNSpid:\t%d" % (comm, pid) + (b"\t%d" % inner if inner else b"") + b"\n")
 
 
-with tempfile.TemporaryDirectory() as tmp:
-    tmp = Path(tmp)
+def behaves(program, tmp: Path) -> None:
+    def holds(what: str, expected, actual) -> None:
+        check(f"{program.name}: {what}", expected, actual)
+
     root, out = tmp / "proc", tmp / "state"
     (root / "self").mkdir(parents=True)  # not a pid: skipped
     minute = int(datetime(2026, 11, 2, 10, 40).timestamp())
+
+    def top(**window) -> list[str]:
+        return program.top(out, minute + 300, since="5m", until="2026-11-02 10:45", **window).split("\n")
 
     write_proc(root, 10, "Isolated Web Co", ticks=0, rss_pages=1000,
                cmd="/nix/store/" + "a" * 32 + "-firefox-158/lib/firefox/firefox -contentproc", inner=7)
     write_proc(root, 20, "brave", ticks=50, rss_pages=500, cmd="/opt/brave.com/brave/brave --type=renderer --lang=en")
     write_proc(root, 30, "sleepy (x) y", ticks=7, rss_pages=10)
-    rec = pl.Recorder(out, root)
-    rec.reading(minute + 5, uptime=1000)
+    write_proc(root, 50, "Web Content", ticks=9, rss_pages=256, cmd="/usr/lib/firefox -contentproc")
+    program.start(out, root)
+    program.reading(minute + 5, uptime=1000)
 
     write_proc(root, 10, "Isolated Web Co", ticks=3 * TICK, rss_pages=2000,
                cmd="/nix/store/" + "a" * 32 + "-firefox-158/lib/firefox/firefox -contentproc", inner=7)
-    write_proc(root, 20, "brave", ticks=50 + TICK, rss_pages=500, cmd="/opt/brave.com/brave/brave --type=renderer --lang=en")
+    write_proc(root, 20, "brave", ticks=50 + 5 * TICK, rss_pages=500, cmd="/opt/brave.com/brave/brave --type=renderer --lang=en")
+    write_proc(root, 50, "Web Content", ticks=9 + TICK, rss_pages=256, cmd="/usr/lib/firefox -contentproc")
     write_proc(root, 40, "wakatime-cli", ticks=TICK // 2, rss_pages=5, start=int(1005 * TICK))  # born after the first reading
-    rec.reading(minute + 15, uptime=1010)
-    rec.reading(minute + 65, uptime=1060)  # the next minute: the first one is written
+    program.reading(minute + 15, uptime=1010)
+    program.reading(minute + 65, uptime=1060)  # the next minute: the first one is written
 
     lines = (out / "procs" / "2026-11-02.jsonl").read_text().splitlines()
     first = json.loads(lines[0])
-    check("one line for the finished minute", 1, len(lines))
-    check("CPU seconds of a process seen at both readings", 3.0, first["p"]["10"][0])
-    check("memory in MiB at the last reading", round(2000 * pl.PAGE / 2**20), first["p"]["10"][1])
-    check("a process born between readings counts all its CPU time", 0.5, first["p"]["40"][0])
-    check("an idle process is listed for its memory (among the 30 largest)", 0.0, first["p"]["30"][0])
-    check("a comm with spaces and parentheses is read whole", "sleepy (x) y", first["new"]["30"][0])
-    check("store hashes are shortened in command lines", "/nix/store/…-firefox-158/lib/firefox/firefox -contentproc",
+    holds("one line for the finished minute", 1, len(lines))
+    holds("CPU seconds of a process seen at both readings", 3.0, first["p"]["10"][0])
+    holds("memory in MiB at the last reading", round(2000 * pl.PAGE / 2**20), first["p"]["10"][1])
+    holds("a process born between readings counts all its CPU time", 0.5, first["p"]["40"][0])
+    holds("an idle process is listed for its memory (among the 30 largest)", 0.0, first["p"]["30"][0])
+    holds("a comm with spaces and parentheses is read whole", "sleepy (x) y", first["new"]["30"][0])
+    holds("store hashes are shortened in command lines", "/nix/store/…-firefox-158/lib/firefox/firefox -contentproc",
           first["new"]["10"][1])
 
-    rec.reading(minute + 125, uptime=1120)
+    program.reading(minute + 125, uptime=1120)
     second = json.loads((out / "procs" / "2026-11-02.jsonl").read_text().splitlines()[1])
-    check("a command line is written once a day", {}, second["new"])
+    holds("a command line is written once a day", {}, second["new"])
 
     (out / "firefox").mkdir(parents=True)
-    (out / "firefox" / "2026-11-02.jsonl").write_text(
-        json.dumps({"t": minute - 600, "parent": 1, "procs": [
-            {"pid": 7, "type": "webIsolated", "origin": "https://youtube.com", "tabs": [["YouTube Music", "https://music.youtube.com/"]]},
-        ]}) + "\n"
-    )
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        pl.top(since="5m", until="2026-11-02 10:45", dir=out)
-    rows = buf.getvalue().splitlines()
-    check("busiest first", True, rows[2].split()[3] == "10")
-    check("the pid inside a pid namespace is recorded", 7, first["new"]["10"][2])
-    check("a Firefox process shows its site and tabs, joined on its pid inside firejail's namespace",
-          "firefox webIsolated https://youtube.com: YouTube Music", rows[2].split(maxsplit=4)[4])
-    check("a Brave process shows its type", "brave renderer", rows[3].split(maxsplit=4)[4])
-    check("avg is percent of one core over the recorded minutes (two of the five)", "2.5%", rows[2].split()[0])
+    (out / "firefox" / "2026-11-02.jsonl").write_text("".join(
+        json.dumps({"t": at, "parent": 1, "procs": [{"pid": 7, "type": "webIsolated", "origin": "https://youtube.com", "tabs": [tab]}]}, ensure_ascii=False) + "\n"
+        for at, tab in [(minute - 900, ["Closed since", "https://youtube.com/closed"]),
+                        (minute - 600, ["YouTube \u2028 Music", "https://music.youtube.com/"])]
+    ))
+    rows = top()
+    holds("busiest first", ["20", "10", "50"], [row.split()[3] for row in rows[2:5]])
+    holds("the pid inside a pid namespace is recorded", 7, first["new"]["10"][2])
+    holds("a Firefox process shows its site and the tabs it last had, joined on its pid inside firejail's namespace",
+          "firefox webIsolated https://youtube.com: YouTube \u2028 Music", rows[3].split(maxsplit=4)[4])
+    holds("a Brave process shows its type", "brave renderer", rows[2].split(maxsplit=4)[4])
+    holds("avg is percent of one core over the recorded minutes (two of the five)", "2.5%", rows[3].split()[0])
 
     # A file begun by an older recorder, whose command lines carry no namespace pid, until a restart writes them anew.
     old = out / "procs" / "2026-11-02.jsonl"
@@ -91,15 +97,146 @@ with tempfile.TemporaryDirectory() as tmp:
     stripped = json.loads(old_lines[0])
     stripped["new"] = {pid: entry[:2] for pid, entry in stripped["new"].items()}
     old.write_text("\n".join([json.dumps(stripped), *old_lines[1:], json.dumps({"t": minute + 180, "new": first["new"], "p": {}})]) + "\n")
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        pl.top(since="5m", until="2026-11-02 10:45", dir=out)
-    check("a namespace pid written later in the window still joins the tabs",
-          "firefox webIsolated https://youtube.com: YouTube Music", buf.getvalue().splitlines()[2].split(maxsplit=4)[4])
+    holds("a namespace pid written later in the window still joins the tabs",
+          "firefox webIsolated https://youtube.com: YouTube \u2028 Music", top()[3].split(maxsplit=4)[4])
+    # 3 and 1 CPU seconds in one of the three minutes; 8 and 1 MiB.
+    holds("--by name sums per program", ["2.2%", "7%", "9M", "firefox"], top(by="name")[3].split())
 
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        pl.top(since="5m", until="2026-11-02 10:45", by="name", dir=out)
-    check("--by name sums per program", "firefox", buf.getvalue().splitlines()[2].split()[-1])
+    crowd, listed = tmp / "crowd", tmp / "listed"
+    for pid in range(1, 33):
+        write_proc(crowd, pid, b"caf\xc3", ticks=0, rss_pages=256 * (pid // 2))
+    program.start(listed, crowd)
+    program.reading(minute, uptime=1000)
+    program.reading(minute + 60, uptime=1060)
+    first = json.loads((listed / "procs" / "2026-11-02.jsonl").read_text())
+    # 1 has the least memory; 2 and 3 have the same.
+    holds("of the idle the 30 largest are listed, of equals the one with the lower pid", [str(n) for n in range(2, 33) if n != 3], list(first["p"]))
+    holds("a name in odd bytes is recorded", "caf\ufffd", first["new"]["2"][0])
+
+    # A power cut leaves the day's last line cut short, and the recorder starts again.
+    torn = tmp / "torn"
+    path = torn / "procs" / "2026-11-02.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text('{"t":1,"new":{"20":["brave","/opt/bra')
+    # U+2028 and U+0085 end a line for str.splitlines, and JSON leaves both as they are.
+    write_proc(root, 20, "brave", ticks=50, rss_pages=500, cmd="/opt/brave.com/brave/brave --type=renderer a\u2028b\u0085c")
+    program.start(torn, root)
+    program.reading(minute + 5, uptime=1000)
+    program.reading(minute + 65, uptime=1060)
+
+    def brave_shown() -> bool:
+        return "brave renderer" in program.top(torn, minute + 300, since="5m", until="2026-11-02 10:45")
+
+    holds("the first line after a torn one, which holds the command lines, is read, line separators in them or not", True, brave_shown())
+    # The next crash cuts the line inside a character of a command line.
+    with path.open("ab") as file:
+        file.write('{"t":2,"new":{"60":["vi","vi ü'.encode()[:-1])
+    holds("a line cut inside a character costs that line alone", True, brave_shown())
+    with path.open("ab") as file:
+        file.write(b'\n{"t":%d,"new":{"70":["ed","ed \xc3",70]},"p":{"70":[1.0,2]}}\n' % minute)
+    holds("a whole line with a broken byte in its text is read", True, "ed \ufffd" in program.top(torn, minute + 300, since="5m", until="2026-11-02 10:45"))
+
+    for kind in ("procs", "firefox"):
+        for name in ("2026-10-30.jsonl", "2026-10-31.jsonl", "notes.jsonl", "2026-10-01.txt"):
+            (out / kind / name).write_text("")
+    program.prune(out, 3, "2026-11-02")
+    holds("pruning removes the days before the last three, and nothing that is no day",
+          ["2026-10-01.txt", "2026-10-31.jsonl", "2026-11-02.jsonl", "notes.jsonl"] * 2,
+          [p.name for kind in ("procs", "firefox") for p in sorted((out / kind).iterdir())])
+
+
+# --- the two programs on the same made-up machine
+
+BITS = [b"/nix/store/" + b"a1" * 16 + b"-", b"/nix/store/", b"/opt/x/", b".", b"-wrapped", b"firefox", b"--type=", b"renderer",
+        b"--utility-sub-type=", b"network.mojom.Net_1", b"\0", b" ", b"\n", b"\t", b"\x1c", b"\r", "\u0085".encode(), b'"', b"\\", b"\x7f", b"\x01",
+        "ü".encode(), "\u2028".encode(), "\u00a0".encode(), "漢".encode()[:2], b"\xff", "🔥".encode(), b"x" * 90]
+"""What command lines and names are put together from: what the programs look for, and what is easy to read wrongly."""
+
+words = st.lists(st.sampled_from(BITS), max_size=8).map(b"".join)
+processes = st.lists(
+    st.fixed_dictionaries({
+        "pid": st.integers(1, 60), "born": st.integers(0, 7), "lives": st.integers(1, 8),
+        "comm": words.map(lambda b: b[:15]), "cmd": words, "inner": st.sampled_from([0, 7, 8]),
+        "ticks": st.integers(0, 90), "each": st.sampled_from([0, 0, 1, 10, 333, 6000]),
+        "rss": st.sampled_from([0, 1, 127, 128, 129, 384, 5000, 900000]),
+    }), max_size=50)
+CROWD = [{"pid": 100 + n, "born": 0, "lives": 9, "comm": b"firefox", "cmd": b"/opt/x/firefox\0-n", "inner": 7 + n, "ticks": 0,
+          "each": 0, "rss": 256 * (n % 7)} for n in range(45)]
+"""More processes than a line lists for their memory, some of equal size, the first two Firefox's as the tab maps name them."""
+titles = st.sampled_from(["", "Mail", "Größe \u2028 x", "a | b", "🔥" * 80, "cut \ud83d"])
+tab_maps = st.lists(st.tuples(st.integers(-3000, 500), st.lists(st.fixed_dictionaries({
+    "pid": st.sampled_from([7, 8, 20]), "type": st.sampled_from(["web", ""]), "origin": st.sampled_from(["", "https://a.at"]),
+    "tabs": st.lists(st.tuples(titles, titles), max_size=3)}), max_size=3)), max_size=6)
+# What the day's file holds when the recorder starts: nothing, whole lines, or a last line a crash cut short.
+WHOLE = '{"t":1,"new":{"7":["ü","/opt/ü",7]},"p":{"7":[1.0,2]}}\n'.encode()
+left = st.sampled_from([None, b"", WHOLE, WHOLE + WHOLE[:-1], WHOLE + WHOLE[:21], WHOLE.replace("ü".encode(), b"\xc3"), b"\n"])
+# Midnight, the hour the clocks skip, the one they repeat, and a plain moment.
+moments = st.sampled_from([(2026, 11, 2, 23, 58), (2026, 3, 29, 1, 58), (2026, 10, 25, 1, 58), (2026, 11, 2, 10, 40)])
+gaps = st.lists(st.sampled_from([5, 10, 60, 90, 3600]), min_size=1, max_size=7)
+windows = st.fixed_dictionaries({
+    "since": st.sampled_from(["1s", "90s", "5m", "1h", "3h", "1d"]),
+    "until": st.sampled_from(["", "02:30", "2026-10-25 02:30", "2026-3-29 2:30", "2026-11-03 00:01"]),
+    "limit": st.sampled_from([0, 3, 100]), "by": st.sampled_from(["process", "name"])})
+
+
+def agree(python, blood) -> None:
+    @prop("both programs write the same lines and print the same tables")
+    @checked(150)
+    @given(st.builds(list.__add__, processes, st.sampled_from([[], CROWD[:2], CROWD])), tab_maps, moments, gaps, st.lists(windows, min_size=1, max_size=4), st.none() | st.floats(0, 1), left)
+    def same(procs, maps, moment, gaps, windows, torn, left) -> None:
+        begin = int(datetime(*moment).timestamp())
+        with tempfile.TemporaryDirectory() as tmp:
+            outs = {program: Path(tmp) / name for program, name in ((python, "python"), (blood, "blood"))}
+            root = Path(tmp) / "proc"
+            for program, out in outs.items():
+                program.start(out, root)
+                if left is not None:
+                    (out / "procs").mkdir(parents=True)
+                    (out / "procs" / f"{datetime.fromtimestamp(begin).date()}.jsonl").write_bytes(left)
+            now, uptime = begin, 1000.0
+            holder = {}  # which process has a pid
+            starts = {}  # a pid is never used twice in one clock tick, so no two processes share both
+            for step, gap in enumerate([0, *gaps, 60]):
+                now, uptime = now + gap, uptime + gap
+                shutil.rmtree(root, ignore_errors=True)
+                root.mkdir()
+                for n, p in enumerate(procs):
+                    if step == p["born"]:
+                        holder.setdefault(p["pid"], n)  # one born while its pid is taken never lives
+                    if step == p["born"] + p["lives"] and holder.get(p["pid"]) == n:
+                        del holder[p["pid"]]
+                    if holder.get(p["pid"]) == n:
+                        write_proc(root, p["pid"], p["comm"], p["ticks"] + p["each"] * (step - p["born"]), p["rss"],
+                                   start=starts.setdefault(n, int(uptime - 3) * TICK + n), cmd=p["cmd"], inner=p["inner"])
+                for program in outs:
+                    program.reading(now, uptime)
+            expect(recorded(outs[python]) == recorded(outs[blood]), f"python: {recorded(outs[python])}\nblood:  {recorded(outs[blood])}")
+
+            out = outs[python]
+            (out / "firefox").mkdir(exist_ok=True)
+            for at, serves in sorted(maps, key=lambda m: m[0]):
+                day = datetime.fromtimestamp(begin + at).date().isoformat()
+                with (out / "firefox" / f"{day}.jsonl").open("a", encoding="utf-8") as f:
+                    f.write(json.dumps({"t": begin + at, "parent": 1, "procs": serves}, ensure_ascii="\\ud83d'" in repr(serves)) + "\n")
+            for path in out.glob("procs/*") if torn is not None else ():
+                whole = path.read_bytes()
+                path.write_bytes(whole[: int(len(whole) * torn)] + whole)  # a crash cuts anywhere, inside a character too
+            for window in windows:
+                tables = [program.top(out, now + 0.25, **window) for program in outs]
+                expect(tables[0] == tables[1], f"{window}\npython:\n{tables[0]}\nblood:\n{tables[1]}")
+
+    run_properties()
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    behaves(InPython(), Path(tmp))
+if BUILT:
+    blood = InBlood(BUILT)
+    with tempfile.TemporaryDirectory() as tmp:
+        behaves(blood, Path(tmp))
+    agree(InPython(), blood)
+    blood.close()
+else:
+    skipped("the program in Blood", NOT_BUILT)
 
 finish()

@@ -141,11 +141,45 @@ def firefox_profile(explicit: str | None) -> Path:
     return max(profiles, key=lambda p: (p / "cookies.sqlite").stat().st_mtime)
 
 
-def cookie_rows(profile: Path) -> list[tuple]:
-    """Every cookie Firefox has stored, read from a copy of its database.
+CONTAINER_LABELS = {
+    "userContextPersonal.label": "Personal",
+    "userContextWork.label": "Work",
+    "userContextBanking.label": "Banking",
+    "userContextShopping.label": "Shopping",
+}
+
+
+def firefox_container_id(profile: Path, container: str) -> int:
+    """The numeric userContextId for a named Firefox container in profile/containers.json."""
+    path = profile / "containers.json"
+    if not path.is_file():
+        raise Failed(f"no containers.json in Firefox profile {profile.name}")
+    try:
+        identities = json.loads(path.read_text(encoding="utf-8")).get("identities", [])
+    except (OSError, ValueError) as e:
+        raise Failed(f"could not read {path}: {e}") from None
+    by_lower: dict[str, int] = {}
+    for item in identities:
+        if not isinstance(item, dict) or "userContextId" not in item:
+            continue
+        name = item.get("name") or CONTAINER_LABELS.get(item.get("l10nId") or item.get("l10nID") or "", "")
+        if not name:
+            continue
+        cid = int(item["userContextId"])
+        if name == container:
+            return cid
+        by_lower.setdefault(name.lower(), cid)
+    if container.lower() in by_lower:
+        return by_lower[container.lower()]
+    raise Failed(f"no Firefox container named {container!r} in {profile.name}")
+
+
+def cookie_rows(profile: Path, *, container: str | None = None) -> list[tuple]:
+    """Every cookie Firefox has stored (optionally limited to one container), read from a copy of its database.
 
     Firefox keeps the original open, and the most recent writes sit in the write-ahead log rather than the database file.
     """
+    container_id = firefox_container_id(profile, container) if container else None
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / "cookies.sqlite"
         for suffix in ("", "-wal", "-shm"):
@@ -153,8 +187,19 @@ def cookie_rows(profile: Path) -> list[tuple]:
             if src.exists():
                 shutil.copy2(src, f"{copy}{suffix}")
         db = sqlite3.connect(copy)
-        rows = db.execute("SELECT host, name, value, path, expiry, isSecure FROM moz_cookies").fetchall()
-        db.close()
+        try:
+            if container_id is None:
+                rows = db.execute("SELECT host, name, value, path, expiry, isSecure FROM moz_cookies").fetchall()
+            else:
+                cols = {r[1] for r in db.execute("PRAGMA table_info(moz_cookies)").fetchall()}
+                if "originAttributes" not in cols:
+                    rows = []
+                else:
+                    pat = re.compile(rf"(?:^|\^|&)userContextId={container_id}(?:&|$)")
+                    raw = db.execute("SELECT host, name, value, path, expiry, isSecure, originAttributes FROM moz_cookies").fetchall()
+                    rows = [r[:6] for r in raw if pat.search(r[6] or "")]
+        finally:
+            db.close()
     return rows
 
 

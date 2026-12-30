@@ -185,10 +185,20 @@ in
   # cheaper to lose, so panes are the last candidates. The prefix directory
   # covers every pane scope, at creation: panes already running when the
   # drop-in lands are not marked.
-  config.xdg.configFile."systemd/user/tmux-spawn-.scope.d/oomd.conf".text = ''
-    [Scope]
-    ManagedOOMPreference=avoid
-  '';
+  # The kernel's own OOM killer takes one process; systemd's default policy,
+  # stop, would then end the whole pane with the session in it.
+  # The server itself, and what it runs for popups, sits in the scope of the
+  # Ghostty window that started it, and every session ends with it.
+  config.xdg.configFile = lib.genAttrs [
+    "systemd/user/tmux-spawn-.scope.d/oom.conf"
+    "systemd/user/app-ghostty-surface-transient-.scope.d/oom.conf"
+  ] (_: {
+    text = ''
+      [Scope]
+      ManagedOOMPreference=avoid
+      OOMPolicy=continue
+    '';
+  });
 
   config.programs.tmux = {
     enable = true;

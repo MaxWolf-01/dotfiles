@@ -13,9 +13,9 @@ by the id of someone known by voice or by a plain name, for Claude to name the v
 Every voice is compared with everyone known by voice, listed or not; someone becoming known
 remakes nothing until --again voices.
 `me` is who the notes are written for, `context` what is known about the recording, `date`,
-`language` and `keyterms` what the transcription is told. `want` picks from transcript,
-notes, clean, slides and page; without it a project gets transcript, notes and page, and
-slides where a video is given.
+`language` and `keyterms` what the transcription is told. `service` is who transcribes, elevenlabs
+or mai; without it, mai. `want` picks from transcript, notes, clean, slides and page;
+without it a project gets transcript, notes and page, and slides where a video is given.
 
 A project's time is the clock with the gaps taken out: its recordings and stretches are laid
 where the clock puts them, time in which none ran is cut, and where two overlap their audio
@@ -55,12 +55,13 @@ from scribe import words as words_step
 from scribe.common import LOG, Failed, Progress, encode, hms, read_json, recording_date, run_cmd, sha256_of, slug, write_json
 from scribe.conversation import labels, people, shape_of, with_surnames
 from scribe.page import render_folder
+from scribe.services import DEFAULT, UNNAMED, Service, service
 
 
 STEPS = ["words", "voices", "clean", "notes", "slides", "page"]
 AFTER = {"words": ["voices"], "voices": ["clean", "notes", "page"], "clean": ["page"], "notes": ["page"], "slides": ["page"]}
 """What each step's output is made into."""
-FIELDS = {"title", "recordings", "url", "date", "people", "me", "context", "language", "keyterms", "want"}
+FIELDS = {"title", "recordings", "url", "date", "people", "me", "context", "language", "keyterms", "service", "want"}
 WANTS = {"transcript", "notes", "clean", "slides", "page"}
 STRETCH = re.compile(r"^(?P<id>[^#]+)(?:#(?P<a>\d{1,2}:\d{2})-(?P<b>\d{1,2}:\d{2}))?$")
 SLIDES = Path(__file__).resolve().parent / "slides.py"
@@ -110,6 +111,7 @@ def read_project(folder: Path) -> dict:
         raise Failed("project.toml names `recordings` or a `url`, one of the two")
     if set(p.get("want", [])) - WANTS:
         raise Failed(f"want holds {', '.join(sorted(set(p['want']) - WANTS))}; it can hold {', '.join(sorted(WANTS))}")
+    service(p.get("service", DEFAULT))
     return p
 
 
@@ -238,11 +240,12 @@ class Make:
     def words_of(self, name: str, audio: list, running: bool, span) -> dict:
         terms = self.p.get("keyterms", [])
         lang = self.p.get("language", "auto")
+        by = self.p.get("service", DEFAULT)
         out = self.folder / "cache" / "words" / f"{slug(name, 80)}.json"
-        key = digest([a.sha256 for a in audio], span, lang, terms, running)
+        key = digest([a.sha256 for a in audio], span, lang, terms, running, *([by] if by != UNNAMED else []))
 
         def transcribe() -> str:
-            got = words_step.transcribe(audio, running, span, lang, terms, fresh="words" in self.again, key=fetch_key, progress=self.progress)
+            got = words_step.transcribe(audio, running, span, lang, terms, fresh="words" in self.again, secrets=fetch_secrets, progress=self.progress, by=by)
             write_json(out, got)
             return f"{sum(w['type'] == 'word' for w in got['words']):,} words in {hms(got['to'] - got['from'])}"
 
@@ -520,16 +523,17 @@ def subprocess_in(cwd: Path, cmd: list[str]) -> str:
     return r.stdout
 
 
-def fetch_key() -> str:
-    """The transcription service's key: from the environment, else through with-secrets."""
-    if key := os.environ.get("ELEVENLABS_API_KEY"):
-        return key
+def fetch_secrets(s: Service) -> dict[str, str]:
+    """The transcription service's key and what goes with it: from the environment, else through with-secrets."""
+    if not s.missing(os.environ):
+        return s.filled(os.environ)
     if not shutil.which("with-secrets"):
-        raise Failed("ELEVENLABS_API_KEY is not set and with-secrets is not on PATH to fetch it")
-    key = run_cmd(["with-secrets", "elevenlabs", "printenv", "ELEVENLABS_API_KEY"], "fetching the ElevenLabs key").strip()
-    if not key:
-        raise Failed("with-secrets elevenlabs gave no ELEVENLABS_API_KEY")
-    return key
+        raise Failed(f"{', '.join(s.missing(os.environ))} is not set and with-secrets is not on PATH to fetch it")
+    said = run_cmd(["with-secrets", s.credentials, "sh", "-c", 'for n; do printenv "$n" || echo; done', "sh", *s.variables], f"fetching the {s.company} key")
+    got = dict(zip(s.variables, said.splitlines()))
+    if s.missing(got):
+        raise Failed(f"with-secrets {s.credentials} gave no {', '.join(s.missing(got))}")
+    return s.filled(got)
 
 
 def project_time(stretches: list[dict], clock: dt.datetime) -> float:

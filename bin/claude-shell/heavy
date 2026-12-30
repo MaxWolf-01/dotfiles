@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Whether a shell line starts a test suite, a build or another heavy run on this machine.
+
+bin/claude-shell/bash asks it of each Bash call on a host with an agentwork.slice (nix/home/hosts/zephyrus.nix).
+It reads the words of the line, and of what the line hands to a shell or a wrapper here, never a string that is only
+printed, searched for or sent to another host. What it misses still runs inside that slice.
+
+Usage: heavy < line     prints the heavy command and exits 1, or 2 where it would outlive the line or run outside its cgroup;
+                        exits 0 where there is none, or it cannot read the line
+"""
+
+import re
+import shlex
+import sys
+
+SEPARATORS = re.compile(r"[;&|()\n]+$")
+SHELLS = {"bash", "sh", "zsh", "dash"}
+WRAPPERS = {"nice", "ionice", "timeout", "time", "nohup", "setsid", "env", "exec", "command", "eval", "xargs", "systemd-run", "job",
+            "with-secrets", "nosleep", "flock", "room", "uv", "uvx", "nix", "npx", "bunx", "sudo", "stdbuf", "choom", "do", "then", "else", "!", "{"}
+RUNNERS = {"pytest", "py.test", "vitest", "jest", "tox", "nox", "ctest", "ninja", "xcodebuild", "nixos-rebuild", "scribe-embed"}
+ASK_THEMSELVES = {"mq", "run-checks", "room"}  # each asks `room may` before a heavy run here, or sends it to another machine
+DAEMONS = {"docker", "nix", "nixos-rebuild"}  # their builds run under a system service
+VERBS = {
+    "make": re.compile(r"(test|check|coverage|release|build|all)([-_].*)?$"), "just": re.compile(r"(test|check|build|release)([-_].*)?$"),
+    "npm": re.compile(r"(test|t|build|ci)(:.*)?$"), "pnpm": re.compile(r"(test|build)(:.*)?$"), "yarn": re.compile(r"(test|build)(:.*)?$"),
+    "bun": re.compile(r"(test|build)(:.*)?$"), "cargo": re.compile(r"(build|test|nextest|bench|clippy|install|run)$"), "go": re.compile(r"(test|build)$"),
+    "docker": re.compile(r"(build|buildx|--build)$"), "podman": re.compile(r"build$"), "nix": re.compile(r"build$"), "playwright": re.compile(r"test$"),
+    "cmake": re.compile(r"--build$"), "scribe": re.compile(r"make$"),
+}
+
+
+def without_heredocs(line: str) -> str:
+    """The line without the bodies of its here-documents, which are data."""
+    kept, ends = [], []
+    for row in line.split("\n"):
+        if ends:
+            if row.strip("\t") == ends[0]:
+                ends.pop(0)
+            continue
+        kept.append(row)
+        ends += [m[2] for m in re.finditer(r"(?<!<)<<-?\s*(['\"\\]?)([A-Za-z_]\w*)\1?", row)]
+    return "\n".join(kept)
+
+
+def commands(line: str) -> list[tuple[list[str], bool]]:
+    """The words of each command, and whether it runs in the background."""
+    line = re.sub(r"\d?>&\d?|&>>?", " ", line)  # an `&` that redirects
+    lexer = shlex.shlex(without_heredocs(line).replace("\\\n", " "), posix=True, punctuation_chars=";&|()\n")
+    lexer.whitespace, lexer.commenters, found = " \t\r", "", [[]]
+    for word in lexer:
+        if SEPARATORS.match(word):
+            found[-1] = (found[-1], word.strip("\n") == "&")
+            found.append([])
+        else:
+            found[-1].append(word)
+    found[-1] = (found[-1], False)
+    return [(words, behind) for words, behind in found if words]
+
+
+def heavy(line: str) -> tuple[str, bool] | None:
+    """The first heavy command of the line, one that escapes before one that does not, and whether it escapes: whether what
+    holds the line would not hold it."""
+    found = [(said[0], said[1] or behind) for words, behind in commands(line) if (said := heavy_words(words))]
+    return max(found, key=lambda said: said[1], default=None)
+
+
+def heavy_words(words: list[str]) -> tuple[str, bool] | None:
+    escapes = "systemd-run" in words
+    for at, word in enumerate(words):
+        if re.match(r"[A-Za-z_]\w*=", word) or word.startswith("-"):
+            continue
+        name, rest = word.rsplit("/", 1)[-1], words[at + 1:]
+        said = " ".join(words[at:at + 4]), escapes or name in DAEMONS
+        if name == "job" and "--" in rest:
+            inner = heavy_words(rest[rest.index("--") + 1:])
+            return inner and (inner[0], inner[1] or rest[0] == "run")
+        plain = [w for w in rest if not w.startswith("-") or w == "--build"]
+        if name in RUNNERS or name.endswith(".test"):
+            return said
+        if name in ("python", "python3") and "-m" in rest and {"pytest", "unittest"} & set(rest):
+            return said
+        if name in ASK_THEMSELVES:
+            inner = heavy_words(rest[rest.index("--") + 1:]) if name == "room" and "--" in rest else None
+            return inner if inner and inner[1] else None
+        if (verb := VERBS.get(name)) and any(verb.match(w) for w in (plain if name in ("make", "just", "docker") else plain[:2])):
+            return said
+        if name in SHELLS or name == "eval":
+            if name == "eval" or any(re.match(r"-[a-z]*c[a-z]*$", w) for w in rest):
+                inner = next((inner for w in plain if " " in w and (inner := heavy(w))), None)
+                return inner and (inner[0], inner[1] or escapes)
+            return said if plain and plain[0].endswith(".test") else None
+        if name not in WRAPPERS and not wrapped(words[:at], word):
+            return None
+    return None
+
+
+def wrapped(before: list[str], word: str) -> bool:
+    """Whether a word that is no command stands among a wrapper's own arguments, as `600` does after `timeout`."""
+    return any(w.rsplit("/", 1)[-1] in WRAPPERS for w in before)
+
+
+if __name__ == "__main__":
+    try:
+        said = heavy(sys.stdin.read())
+    except ValueError:
+        said = None
+    if said:
+        print(said[0])
+        sys.exit(2 if said[1] else 1)

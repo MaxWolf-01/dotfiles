@@ -8,9 +8,10 @@
 Every web page yoink fetches goes through one chain, tried in order until one returns the page and
 not a refusal, a bot check or an empty shell:
 
-- home: xmg19 over ssh, a Chrome-like request (curl_cffi), limited to one request a minute per site by default.
+- home: locally on pc and xmg19, else xmg19 over ssh, a Chrome-like request (curl_cffi), limited to one request a minute per site by default.
 - yapit's server (when saving an article to the library).
-- Olostep (`with-secrets olostep`).
+- Olostep (when `OLOSTEP_API_KEY` or `with-secrets` is available).
+- defuddle.md's hosted service (`yoink read` only, once every fetcher before it has refused).
 
 Each fetch appends one JSON line to `$XDG_STATE_HOME/yoink/fetches.jsonl` saying which fetcher
 succeeded and which refused, and why.
@@ -20,19 +21,24 @@ cookies max's Firefox holds for its site; no password is typed or stored.
 
 yoink looks at each link and picks who handles it:
 
-- a YouTube video is a talk: yoink downloads its audio, and its video for the slides, hands them to
-  `scribe make` and deletes them after. It lands in <output-dir>/<slug>/ as a scribe project whose
-  project.toml names the link, and costs about $0.22 an hour of audio (`scribe --help`).
-- any other link, a PDF's included, and a local file go through yapit as an article, into
-  <output-dir>/<slug>/ beside its media.
+- site files in `yoink/sites/` and `secrets/yoink-sites/` (or `$YOINK_SITE_DIRS`) are checked first;
+  each site file names the hosts or link patterns it takes and handles matching links using yoink's
+  chain, per-site pacing, Firefox cookies, and built-in tools (talk, article, video, gallery).
+- a YouTube video not claimed by a site file is a talk: yoink downloads its audio, and its video
+  for the slides, hands them to `scribe make` and deletes them after. It lands in
+  <output-dir>/<slug>/ as a scribe project whose project.toml names the link, and is paid for by
+  the hour of audio (`scribe --help`).
+- any other link not claimed by a site file, a PDF's included, and a local file go through yapit as
+  an article, into <output-dir>/<slug>/ beside its media.
 
 Several links, or `-` for a file of links on stdin (one per line, `#` comments skipped), run in
 order and print one line per link saying what happened (`ok`, `exists` or `fail`, link, detail).
 
-A link that could be either, such as another video site or a media file, is not guessed at: yoink says
-so and stops, and --as talk or --as article settles it. A link already in the library is not fetched
-again unless --again asks for it. A talk that broke off goes on where it stopped when typed again: the
-downloads are kept until scribe is done, and a transcription paid for is never paid again.
+A link that could be either, such as another video site or a media file, is not guessed at: yoink
+says so and stops, and `--as talk`, `--as article`, `--as video`, or `--as gallery` settles it. A
+link already in the library is not fetched again unless --again asks for it. A talk that broke off
+goes on where it stopped when typed again: the downloads are kept until scribe is done, and a
+transcription paid for is never paid again.
 
 YouTube refuses some VPN addresses. A download refused here is tried on pc, and copied back.
 
@@ -72,7 +78,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import tyro  # noqa: E402
 
 from scribe.terminal import error, home, sgr, styled  # noqa: E402
-from yoink import chain, download, library  # noqa: E402
+from yoink import chain, download, library, site  # noqa: E402
 from yoink.download import OUT, Failed, say  # noqa: E402
 
 LIBRARY = Path.home() / "Documents" / "library"
@@ -95,10 +101,10 @@ SHORT_EXTRACTION = 250
 class Args:
     links: Annotated[list[str], tyro.conf.Positional, tyro.conf.arg(metavar="LINK")]
     """One or more links or local files, or `-` for a file of links on stdin (one per line, `#` comments skipped)."""
-    as_: Annotated[Literal["auto", "talk", "article"], tyro.conf.arg(name="as")] = "auto"
-    """What each link is. auto places a YouTube video as a talk and any other page as an article, and refuses to guess between them."""
+    as_: Annotated[Literal["auto", "talk", "article", "video", "gallery"], tyro.conf.arg(name="as")] = "auto"
+    """What each link is. auto checks site files, then places a YouTube video as a talk and any other page as an article."""
     output_dir: Path = LIBRARY
-    """Parent directory. What is yoinked lands in <output-dir>/<slug>/."""
+    """Parent directory. What is yoinked lands in <output-dir>/<slug>/ or inside <output-dir> for media downloads."""
     name: str = ""
     """Directory and file name to use instead of the slug of the title (single link only)."""
     again: bool = False
@@ -113,7 +119,9 @@ class Args:
     login: bool = False
     """Article: fetch the page here with the cookies max's Firefox holds for its site, for a page behind a login, and save its audio beside it."""
     profile: Annotated[str | None, tyro.conf.arg(metavar="PROFILE")] = None
-    """Article, with --login: the Firefox profile, by name or path. Default: whichever has the newest cookies."""
+    """Firefox profile, by name or path, for --login, video, and gallery cookies. Default: whichever has the newest cookies."""
+    container: Annotated[str | None, tyro.conf.arg(metavar="CONTAINER")] = None
+    """Firefox container name for cookies (used with --login, --as video, --as gallery, and site files)."""
     audio: bool = True
     """Article, with --login: save the page's audio file and embed it in the markdown."""
     home_interval: float = chain.DEFAULT_HOME_INTERVAL
@@ -171,14 +179,46 @@ def format_status_line(status: str, link: str, detail: str, *, use_style: bool) 
     return f"{head}  {link}  {sgr('2', clean)}" if clean else f"{head}  {link}"
 
 
+def make_save_context(
+    args: Args,
+    sites: tuple[site.SiteSpec, ...],
+    ext_dirs: tuple[Path, ...],
+) -> site.SiteContext:
+    def upload_article(u: str, body: bytes, content_type: str) -> site.SiteResult:
+        if not args.again and (there := library.folder_of(args.output_dir, u)):
+            say(f"{u} is in the library already; --again fetches it once more")
+            return site.SiteResult("exists", str(there))
+        doc = upload_to_yapit(body, content_type, u, args.output_dir, args.name, args.pages, args.ai)
+        return site.SiteResult("ok", doc)
+
+    ctx = site.SiteContext(
+        mode="save",
+        output_dir=args.output_dir.expanduser(),
+        name=args.name,
+        login=args.login,
+        profile=args.profile,
+        container=args.container,
+        home_interval=args.home_interval,
+        extractor_dirs=ext_dirs,
+        talk_fn=lambda u: talk(u, args),
+        article_save_fn=lambda u: site.SiteResult(*article(u, args)),
+        article_upload_fn=upload_article,
+    )
+    ctx.dispatch_fn = lambda u: site.SiteResult(*yoink_one(u, args, sites=sites, ctx=ctx))
+    return ctx
+
+
 def yoink(args: Args) -> None:
     if not args.links:
         raise Failed("no link given; pass one or more links, or `-` to read links from stdin (see `yoink --help`)")
     links, batch = resolve_links(args.links)
     if args.name and len(links) > 1:
         raise Failed(f"--name applies to one link, not {len(links)}")
+    site_dirs = site.default_site_dirs()
+    sites = site.load_sites(site_dirs)
+    ctx = make_save_context(args, sites, site.extractor_dirs(site_dirs))
     if not batch:
-        _, detail = yoink_one(links[0], args)
+        _, detail = yoink_one(links[0], args, sites=sites, ctx=ctx)
         if detail:
             print(detail)
         return
@@ -186,7 +226,7 @@ def yoink(args: Args) -> None:
     failed = 0
     for link in links:
         try:
-            status, detail = yoink_one(link, args)
+            status, detail = yoink_one(link, args, sites=sites, ctx=ctx)
         except Failed as e:
             status, detail = "fail", str(e)
             failed += 1
@@ -195,16 +235,35 @@ def yoink(args: Args) -> None:
         sys.exit(1)
 
 
-def yoink_one(link: str, args: Args) -> tuple[str, str]:
-    kind = args.as_ if args.as_ != "auto" else place(link)
+def yoink_one(
+    link: str,
+    args: Args,
+    *,
+    sites: tuple[site.SiteSpec, ...],
+    ctx: site.SiteContext,
+) -> tuple[str, str]:
+    if args.as_ == "auto":
+        if matched := site.match_site(sites, link, mode="save"):
+            if not args.again and (there := library.folder_of(args.output_dir, link)):
+                say(f"{link} is in the library already; --again fetches it once more")
+                return "exists", str(there)
+            return site.normalize_result(matched.handle(link, ctx), str(ctx.output_dir))
+        kind = place(link)
+    else:
+        kind = args.as_
     if kind == "talk" and Path(link).expanduser().exists():
         raise Failed(f"{link} is a file here, and a talk is downloaded: a recording of max's goes in with `rec add`, then `scribe make`")
     if kind == "talk":
         return "ok", talk(link, args)
     if kind == "article":
         return article(link, args)
+    if kind == "video":
+        return "ok", ctx.video(link)
+    if kind == "gallery":
+        return "ok", ctx.gallery(link)
     raise Failed(f"{link} is {kind}, which yoink does not guess at. "
-                 "--as talk transcribes its audio (about $0.22 an hour); --as article sends it to yapit.")
+                 "--as talk transcribes its audio, which is paid for; --as article sends it to yapit; "
+                 "--as video downloads it with yt-dlp; --as gallery downloads it with gallery-dl.")
 
 
 def place(link: str) -> str:
@@ -363,7 +422,7 @@ def save_article_url(
 def logged_in(link: str, args: Args) -> str:
     """The page fetched here with Firefox's cookies for its site, since yapit's server carries none of max's
     sessions, then handed to yapit as a file; the page's audio is saved beside the markdown."""
-    page, rows = chain.fetch_login(link, profile=args.profile)
+    page, rows = chain.fetch_login(link, profile=args.profile, container=args.container)
     host = urlparse(link).hostname or ""
     body, content_type = page.body, page.content_type
     doc_str = upload_to_yapit(body, content_type, link, args.output_dir, args.name, args.pages, args.ai)
@@ -409,12 +468,15 @@ def talk(link: str, args: Args) -> str:
                **({"people": args.names} if args.names else {}), **({"keyterms": args.keyterms} if args.keyterms else {}),
                "want": ["transcript", "notes", "page", *(["slides"] if args.slides else [])]}
     toml = folder / "project.toml"
+    cache = folder / "cache"
     if not toml.exists():
-        toml.write_text("".join(f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in project.items()))
+        # Whole or not at all: half a project would be taken for one max wrote, by every later run.
+        partial = cache / "project.toml.partial"
+        partial.write_text("".join(f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in project.items()))
+        partial.replace(toml)
     if (folder / f"{folder.name}.md").exists():
         download.run(["scribe", "make", str(folder)], "making the folder again")
         return str(folder)
-    cache = folder / "cache"
     files = []
     if args.slides and not (folder / "figures.json").exists():
         video = download.cached(cache, "video")
@@ -446,14 +508,16 @@ def fetched(meta: dict, fmt: str, stem: str, cache: Path, where: str, via: str) 
 def claim(folder: Path, meta: dict) -> None:
     """The folder belongs to this video from now on; one holding another video is refused."""
     record = folder / "cache" / "talk.json"
+    partial = record.with_name("talk.json.partial")  # what a run the disk had no room for may leave
     if record.exists():
         other = json.loads(record.read_text())
         if other["id"] != meta["id"]:
             raise Failed(f"{folder} holds another talk, {other['webpage_url']}. Pick another --name.")
-    elif folder.exists() and any(folder.iterdir()):
+    elif any(p.is_file() and p != partial for p in folder.rglob("*")):
         raise Failed(f"{folder} exists and holds no talk of yoink's. Pick another --name.")
     record.parent.mkdir(parents=True, exist_ok=True)
-    record.write_text(json.dumps(meta, ensure_ascii=False, indent=1))
+    partial.write_text(json.dumps(meta, ensure_ascii=False, indent=1))
+    partial.replace(record)
 
 
 # ---------------------------------------------------------------- books
@@ -496,17 +560,21 @@ class BookArgs:
 def book(args: BookArgs) -> None:
     outdir = LIBRARY / args.name
     failed: list[str] = []
+    links: dict[str, str] = {}
     source_is_url = bool(args.source and urlparse(args.source).scheme in ("http", "https"))
     pending: list[tuple[str, str]] = []
     for entry in args.entries:
-        if "=" in entry:
-            name, _, value = entry.partition("=")
-        elif args.source:
-            raise Failed(f"with --source, entries are name=pages (got {entry!r})")
-        else:
+        name, given, value = entry.partition("=")
+        if not given or "://" in name:  # a = after :// is the link's own
+            if args.source:
+                raise Failed(f"with --source, entries are name=pages (got {entry!r})")
             name, value = urlparse(entry).path.rstrip("/").rpartition("/")[2], entry
         if not name:
             say(f"skip: could not infer a name from {entry}")
+            failed.append(entry)
+            continue
+        if links.setdefault(name, value) != value:
+            say(f"skip: {entry} would be the entry {name} too; give it a name of its own, as name=url")
             failed.append(entry)
             continue
         if (outdir / name / f"{name}.md").exists():
@@ -634,7 +702,10 @@ def yoink_new(args: PlaylistArgs) -> None:
     done, failed = [], []
     for v in new:
         say(f"yoinking {v['id']}: {v['title']}")
-        r = subprocess.run(["yoink", f"https://www.youtube.com/watch?v={v['id']}", "--output-dir", str(args.library.expanduser())],
+        # Nobody is there to pick another --name for a folder that is taken; yoink reads it only where the video has none.
+        name = slug(v.get("title") or "")
+        taken = ["--name", f"{name}-{v['id']}"] if (args.library.expanduser() / name).exists() else []
+        r = subprocess.run(["yoink", f"https://www.youtube.com/watch?v={v['id']}", "--output-dir", str(args.library.expanduser()), *taken],
                            stderr=subprocess.PIPE, text=True)
         sys.stderr.write(r.stderr)
         if r.returncode:
@@ -677,12 +748,14 @@ def end_run(args: PlaylistArgs, done: list[str], failed: list[str], problems: li
 
 FETCH_DOC = """Fetch a web page through the chain and write its raw bytes to stdout, for programs.
 
-Saves nothing to disk and creates no yapit document. Uses home (xmg19 over ssh), then Olostep
-(which returns rendered HTML); with --login, fetches here with max's Firefox cookies instead.
+Saves nothing to disk and creates no yapit document. Uses home (locally on pc and xmg19, else xmg19 over ssh), then Olostep
+when configured (which returns rendered HTML); with --render, skips home and goes straight to Olostep for a page
+that needs JavaScript; with --login, fetches here with max's Firefox cookies instead.
 
 Examples:
 
     yoink fetch https://example.com/page > page.html
+    yoink fetch 'https://geizhals.at/?phist=3316843&age=366' --render > phist.html
     yoink fetch https://www.economist.com/piece --login > piece.html
 """
 
@@ -691,18 +764,23 @@ Examples:
 class FetchArgs:
     url: Annotated[str, tyro.conf.Positional, tyro.conf.arg(metavar="URL")]
     """The web page URL."""
+    render: bool = False
+    """Skip home and fetch JS-rendered HTML directly through Olostep."""
     login: bool = False
     """Fetch here with the cookies max's Firefox holds for the site, instead of the chain."""
     profile: Annotated[str | None, tyro.conf.arg(metavar="PROFILE")] = None
     """With --login: the Firefox profile, by name or path. Default: whichever has the newest cookies."""
+    container: Annotated[str | None, tyro.conf.arg(metavar="CONTAINER")] = None
+    """With --login: the Firefox container name for cookies."""
     home_interval: float = chain.DEFAULT_HOME_INTERVAL
     """Minimum seconds between requests to one site from home; 0 disables the wait."""
 
 
-READ_DOC = """Fetch a web page through the chain and print it as markdown, extracted locally with Defuddle.
+READ_DOC = """Fetch a web page through the chain and print it as markdown.
 
-Saves nothing to disk and creates no yapit document. Uses home (xmg19 over ssh), then Olostep;
-with --login, fetches here with max's Firefox cookies instead.
+Checks site files that support reading (such as thread extractors), else extracts locally with Defuddle.
+Saves nothing to disk and creates no yapit document. Uses home (locally on pc and xmg19, else xmg19 over ssh), then Olostep
+when configured, then defuddle.md's hosted service; with --render, skips home and uses Olostep; with --login, fetches here with max's Firefox cookies instead.
 
 Examples:
 
@@ -715,7 +793,7 @@ Examples:
 @dataclass
 class ReadArgs(FetchArgs):
     frontmatter: bool = True
-    """Prepend Defuddle's YAML frontmatter (title, author, word count). --no-frontmatter prints the body alone."""
+    """Prepend YAML frontmatter (title, author, word count). --no-frontmatter prints the body alone."""
 
 
 def validate_http_url(url: str) -> None:
@@ -727,22 +805,76 @@ def validate_http_url(url: str) -> None:
         raise Failed(f"{url} is not an http(s) link")
 
 
-def fetch_raw(url: str, *, login: bool, profile: str | None, home_interval: float) -> chain.Page:
+def fetch_raw(
+    url: str,
+    *,
+    render: bool = False,
+    login: bool = False,
+    profile: str | None = None,
+    home_interval: float = chain.DEFAULT_HOME_INTERVAL,
+    container: str | None = None,
+    fallback_defuddle: bool = False,
+) -> chain.Page:
     validate_http_url(url)
+    if render and login:
+        raise Failed("--render and --login cannot be combined")
     if login:
-        page, _ = chain.fetch_login(url, profile=profile)
+        page, _ = chain.fetch_login(url, profile=profile, container=container)
         return page
-    return chain.fetch_chain(url, min_interval=home_interval)
+    if render:
+        return chain.fetch_chain(url, fetchers=[chain.fetch_olostep])
+    return chain.fetch_chain(url, min_interval=home_interval, fallback_defuddle=fallback_defuddle)
+
+
+def read_one(url: str, args: ReadArgs, sites: tuple[site.SiteSpec, ...], ctx: site.SiteContext) -> str:
+    validate_http_url(url)
+    if args.render and args.login:
+        raise Failed("--render and --login cannot be combined")
+    if matched := site.match_site(sites, url, mode="read"):
+        res = matched.handle(url, ctx)
+        if isinstance(res, site.SiteResult):
+            return res.detail
+        return str(res or "")
+    page = fetch_raw(
+        url,
+        render=args.render,
+        login=args.login,
+        profile=args.profile,
+        container=args.container,
+        home_interval=args.home_interval,
+        fallback_defuddle=True,
+    )
+    return chain.defuddle_markdown(page.body, page.url, content_type=page.content_type, frontmatter=args.frontmatter)
 
 
 def read_page(args: ReadArgs) -> None:
-    page = fetch_raw(args.url, login=args.login, profile=args.profile, home_interval=args.home_interval)
-    markdown = chain.defuddle_markdown(page.body, page.url, content_type=page.content_type, frontmatter=args.frontmatter)
+    site_dirs = site.default_site_dirs()
+    sites = site.load_sites(site_dirs)
+    ctx = site.SiteContext(
+        mode="read",
+        output_dir=LIBRARY.expanduser(),
+        render=args.render,
+        login=args.login,
+        profile=args.profile,
+        container=args.container,
+        home_interval=args.home_interval,
+        frontmatter=args.frontmatter,
+        extractor_dirs=site.extractor_dirs(site_dirs),
+    )
+    ctx.dispatch_fn = lambda u: read_one(u, args, sites, ctx)
+    markdown = read_one(args.url, args, sites, ctx)
     sys.stdout.write(markdown if markdown.endswith("\n") else markdown + "\n")
 
 
 def fetch_page(args: FetchArgs) -> None:
-    page = fetch_raw(args.url, login=args.login, profile=args.profile, home_interval=args.home_interval)
+    page = fetch_raw(
+        args.url,
+        render=args.render,
+        login=args.login,
+        profile=args.profile,
+        container=args.container,
+        home_interval=args.home_interval,
+    )
     sys.stdout.buffer.write(page.body)
     sys.stdout.buffer.flush()
 
