@@ -14,6 +14,7 @@ import re
 import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import Literal
 
 from scribe.common import Failed, run_cmd
 
@@ -71,16 +72,20 @@ def elevenlabs_charge(headers: Mapping[str, str], seconds: float) -> tuple[float
 # https://learn.microsoft.com/en-us/azure/ai-services/speech-service/mai-transcribe
 
 
+Style = Literal["verbatim", "clean"]
+"""Every word as spoken, or without the filler words and the repeated ones."""
+
+
 MAI_USD_PER_HOUR = 0.10
 """The preview's price in December 2026. A response states no cost."""
 
 
-def ask_mai(env: dict[str, str], language: str, keyterms: list[str], dictated: bool = False) -> tuple[str, dict, dict]:
-    """A dictation is one speaker's and read as text alone, so it asks for no speakers and no times."""
+def ask_mai(env: dict[str, str], language: str, keyterms: list[str], dictated: Style | None = None) -> tuple[str, dict, dict]:
+    """A dictation is one speaker's and read as text alone, so it asks for no speakers and no times, and has a style. Everything else keeps every word."""
     # $SCRIBE_AZURE_URL points it at a test server.
     host = os.environ.get("SCRIBE_AZURE_URL") or f"https://{env['AZURE_SPEECH_REGION']}.api.cognitive.microsoft.com"
     definition = {
-        "enhancedMode": {"enabled": True, "model": "MAI-Transcribe-2.5", "modelOptions": {"transcribeStyle": "verbatim"}},
+        "enhancedMode": {"enabled": True, "model": "MAI-Transcribe-2.5", "modelOptions": {"transcribeStyle": dictated or "verbatim"}},
         "profanityFilterMode": "None",  # it answers with asterisks for a swear word unless told not to
         **({"locales": [language]} if language != "auto" else {}),
         **({"phraseList": {"phrases": keyterms}} if keyterms else {}),

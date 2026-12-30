@@ -12,9 +12,12 @@ import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 const HOME = GLib.get_home_dir();
 const RUNTIME = GLib.get_user_runtime_dir();
+// There while the switch is on; dictate reads it (`dictate --help`).
+const CLEAN = `${GLib.get_user_state_dir()}/dictate/clean`;
 const PROJECTS = `${HOME}/Documents/scribe`;
 const ME = 'Max';
 const LATEST = 8;
@@ -48,6 +51,8 @@ class RecordBar extends PanelMenu.Button {
 
         const strip = new St.BoxLayout({style_class: 'record-bar', y_align: Clutter.ActorAlign.CENTER});
         this.add_child(strip);
+        this._noUms = new St.Button({style_class: 'record-bar-button record-bar-no-ums', label: 'No ums', can_focus: true});
+        this._noUms.connect('clicked', () => this._setClean(false));
         // Left of the dictation button, which so keeps its place as this one comes and goes.
         this._cancel = iconButton('window-close-symbolic');
         this._cancel.accessible_name = 'Cancel dictation';
@@ -62,6 +67,7 @@ class RecordBar extends PanelMenu.Button {
         this._open.accessible_name = 'Latest dictations and recordings';
         this._open.connect('clicked', () => this.menu.toggle());
         for (const [button, says] of [
+            [this._noUms, () => 'Dictations leave out "um"s and repeated words\nA click keeps every word again.'],
             [this._cancel, () => 'Cancel\nNothing is sent; the sound is kept.'],
             [this._dictate, () => this._dictationHint()],
             [this._record, () => this._state ? `Stop\n${describe(this._state)}` : 'Record from the best microphone plugged in'],
@@ -75,6 +81,17 @@ class RecordBar extends PanelMenu.Button {
         // The button explained, or about to be, and what says how.
         this._hinted = null;
         this._hintTimer = 0;
+
+        this._switch = new PopupMenu.Switch(false);
+        const line = new St.BoxLayout({style_class: 'record-bar-row', x_expand: true});
+        line.add_child(new St.Label({text: 'Leave out "um"s and repeated words', x_expand: true, y_align: Clutter.ActorAlign.CENTER}));
+        line.add_child(this._switch);
+        this._clean = new St.Button({
+            style_class: 'record-bar-switch', child: line, can_focus: true, x_expand: true, toggle_mode: true,
+            accessible_name: 'Leave out "um"s and repeated words',
+        });
+        this._clean.connect('clicked', () => this._setClean(this._clean.checked));
+        this.menu.box.add_child(this._explained(this._clean, () => 'For a text that goes to a person. Off, a dictation keeps every word as spoken.'));
 
         this._panel = new St.BoxLayout({style_class: 'record-bar-panel', orientation: Clutter.Orientation.VERTICAL});
         this.menu.box.add_child(this._panel);
@@ -114,6 +131,7 @@ class RecordBar extends PanelMenu.Button {
         this._monitors = [
             onStart('rec', () => this._follow()),
             onStart('dictate', why => why ? this._dictationFailed('Failed', why) : this._followDictation()),
+            this._watchClean(),
         ];
         this._follow();
         this._followDictation();
@@ -161,6 +179,28 @@ class RecordBar extends PanelMenu.Button {
     _dictationFailed(text, why) {
         Main.notify('Dictation', why);
         this._showDictation({text, why});
+    }
+
+    _watchClean() {
+        // GLib looks for a missing folder every few seconds, and gets told of a missing file.
+        GLib.mkdir_with_parents(GLib.path_get_dirname(CLEAN), 0o755);
+        const monitor = Gio.File.new_for_path(CLEAN).monitor_file(Gio.FileMonitorFlags.NONE, null);
+        monitor.connect('changed', () => this._showClean());
+        this._showClean();
+        return monitor;
+    }
+
+    _setClean(on) {
+        if (on) {
+            GLib.file_set_contents(CLEAN, '');
+        } else {
+            GLib.unlink(CLEAN);
+        }
+        this._showClean();
+    }
+
+    _showClean() {
+        this._noUms.visible = this._switch.state = this._clean.checked = GLib.file_test(CLEAN, GLib.FileTest.EXISTS);
     }
 
     _toggleDictation() {
@@ -257,9 +297,10 @@ class RecordBar extends PanelMenu.Button {
         });
     }
 
-    _send(id) {
+    // In the switch's style unless one is given.
+    _send(id, style = null) {
         this._wait([id], 'Writing…');
-        run(['dictate', 'send', id], this._cancellable, (ok, output, errors) => {
+        run(['dictate', 'send', id, ...style ? ['--style', style] : []], this._cancellable, (ok, output, errors) => {
             if (ok)
                 copy(output.replace(/\n$/, ''));
             else
@@ -334,7 +375,7 @@ class RecordBar extends PanelMenu.Button {
         }
     }
 
-    _drawDictation({id, start, text, state, why}) {
+    _drawDictation({id, start, text, style, state, why}) {
         const line = new St.BoxLayout({style_class: 'record-bar-row'});
         line.rowKey = id;
         const center = {y_align: Clutter.ActorAlign.CENTER};
@@ -347,15 +388,25 @@ class RecordBar extends PanelMenu.Button {
         line.add_child(said);
         if (this._busy.has(id)) {
             line.add_child(new St.Label({text: this._busy.get(id), style_class: 'record-bar-quiet', ...center}));
-        } else if (text) {
-            line.add_child(this._wordButton('edit-copy-symbolic', 'Copy', 'All of its text.', () => {
-                copy(text);
-                this.menu.close();
-            }));
+        } else if (text || style === 'clean') { // a clean one is empty where nothing but "um" was said
+            line.add_child(this._otherStyle(id, style));
+            if (text) {
+                line.add_child(this._wordButton('edit-copy-symbolic', 'Copy', 'All of its text.', () => {
+                    copy(text);
+                    this.menu.close();
+                }));
+            }
         } else if (state === 'failed') {
             line.add_child(this._wordButton('view-refresh-symbolic', 'Send again', 'Its sound is kept. The text goes to the clipboard.', () => this._send(id)));
         }
         return line;
+    }
+
+    _otherStyle(id, style) {
+        const [name, says, other] = style === 'clean'
+            ? ['Every word', 'with every word as spoken', 'verbatim'] : ['Drop ums', 'without "um"s and repeated words', 'clean'];
+        return this._wordButton('view-refresh-symbolic', name, `Written again from its sound, ${says}.\nThe text goes to the clipboard.`,
+            () => this._send(id, other));
     }
 
     _draw(row, picking) {
