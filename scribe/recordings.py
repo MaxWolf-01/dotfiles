@@ -1,50 +1,86 @@
-"""What became of each recording: `scribe recordings`, which lists the latest, and `scribe new`, which makes a project of some."""
+"""What became of each recording: `scribe recordings`, which lists the latest, `scribe new`, which makes a project of some,
+and `scribe unpaid`, which says what that would cost."""
 
 import datetime as dt
 import json
 import sys
+from itertools import count
 from pathlib import Path
 
 from scribe.common import LOG, Failed, read_json, run_cmd
-from scribe.project import STRETCH, is_making, read_project, title_of
+from scribe.project import STRETCH, clock_of, entry, is_making, read_project, sides_of, title_of
+from scribe.services import DEFAULT
 from scribe.share import run_share
+from scribe.words import kept, unheard
 
 
-def new(ids: list[str], place: Path, me: str) -> Path:
-    """The project of these recordings below place, made unless it is there already."""
-    start = {r["id"]: r["start"] for r in every()}
-    if missing := [i for i in ids if i not in start]:
-        raise Failed(f"no recording {', '.join(missing)}; `rec ls` lists them")
-    ids = sorted(set(ids), key=lambda i: dt.datetime.fromisoformat(start[i]))
-    folder = place.expanduser().resolve() / ids[0]
+def new(lines: list[str], place: Path, me: str) -> Path:
+    """The project of these recordings, or stretches of them, below place, made unless it is there already."""
+    lines = together(lines, starts())
+    first = STRETCH.match(lines[0])["id"]
+    folder = next(f for f in (place.expanduser().resolve() / (first if n == 1 else f"{first}-{n}") for n in count(1))
+                  if not (f / "project.toml").exists() or read_project(f).get("recordings") == lines)
     toml = folder / "project.toml"
     if toml.exists():
-        if (has := read_project(folder).get("recordings")) != ids:
-            raise Failed(f"{toml} exists already and lists {', '.join(has or ['no recordings'])}. Edit its `recordings` and run `scribe make {folder}`.")
         return folder
     folder.mkdir(parents=True, exist_ok=True)
     LOG.move(folder)
-    says = {"recordings": ids, **({"me": me} if me else {})}
+    says = {"recordings": lines, **({"me": me} if me else {}), "any_service": True}
     part = folder / "project.toml.part"
     part.write_text("".join(f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in says.items()))
     part.replace(toml)
     return folder
 
 
+def unpaid(lines: list[str]) -> float:
+    """Seconds of these recordings no service transcribed yet, each side of a call counted: what a project `new` makes of them pays for."""
+    seconds = 0.0
+    for e in (side for line in together(lines, starts()) for side in sides_of(entry(line))):
+        a, b = e.span or (0.0, sum(x.seconds for x in e.audio))
+        seconds += sum(hi - lo for lo, hi in unheard(kept(e.audio, a, b, DEFAULT, True), a, b))
+    return seconds
+
+
+def together(lines: list[str], start: dict[str, dt.datetime]) -> list[str]:
+    """The lines as one project lists them, in the order they were made, no moment of a recording twice: one that is there whole
+    takes the place of its stretches, and stretches that meet are one."""
+    of: dict[str, list] = {}
+    for line in lines:
+        m = STRETCH.match(line.strip())
+        if not m or m["id"] not in start:
+            raise Failed(f"no recording {line}; `rec ls` lists them")
+        of.setdefault(m["id"], []).append(clock_of(m, start[m["id"]]) if m["a"] else None)
+    out = []
+    for i, clocks in of.items():
+        if None in clocks:
+            out.append((start[i], i))
+            continue
+        runs: list[list[dt.datetime]] = []
+        for frm, to in sorted(clocks):
+            if runs and frm <= runs[-1][1]:
+                runs[-1][1] = max(runs[-1][1], to)
+            else:
+                runs.append([frm, to])
+        out += [(frm, f"{i}#{frm:%H:%M}-{to:%H:%M}") for frm, to in runs]
+    return [line for _, line in sorted(out)]
+
+
 def latest(place: Path, last: int) -> list[dict]:
-    """The latest recordings, newest first, each with the project below place that holds it."""
-    of: dict[str, tuple[Path, dict]] = {}
-    for toml in sorted(place.expanduser().resolve().glob("*/project.toml"), key=lambda t: t.stat().st_mtime):
+    """The latest recordings, newest first, each with the projects below place that hold it, the one changed last first."""
+    of: dict[str, dict[Path, dict]] = {}
+    for toml in sorted(place.expanduser().resolve().glob("*/project.toml"), key=lambda t: t.stat().st_mtime, reverse=True):
         try:
             p = read_project(toml.parent)
         except Failed as exc:
             print(f"scribe: {toml.parent} is left out: {exc}", file=sys.stderr)
             continue
-        of |= {m["id"]: (toml.parent, p) for line in p.get("recordings", []) if (m := STRETCH.match(line.strip()))}
+        for line in p.get("recordings", []):
+            if m := STRETCH.match(line.strip()):
+                of.setdefault(m["id"], {})[toml.parent] = p
     recordings = sorted(every(), key=lambda r: dt.datetime.fromisoformat(r["start"]), reverse=True)[:last]
-    links = online({of[r["id"]][0] for r in recordings if r["id"] in of})
+    links = online({folder for r in recordings for folder in of.get(r["id"], {})})
     return [{"id": r["id"], "start": r["start"], "end": r["end"], "seconds": round(sum(f["seconds"] for f in r["files"]), 3),
-             "project": became(*of[r["id"]], links) if r["id"] in of else None} for r in recordings]
+             "projects": [became(folder, p, links) for folder, p in of.get(r["id"], {}).items()]} for r in recordings]
 
 
 def became(folder: Path, p: dict, links: dict[Path, str]) -> dict:
@@ -66,6 +102,10 @@ def online(folders: set[Path]) -> dict[Path, str]:
     now = dt.datetime.now(dt.UTC)
     live = {s["id"] for s in shares if not s.get("expires") or dt.datetime.fromisoformat(s["expires"]) > now}
     return {f: s["url"] for f, s in shared.items() if s.get("id") in live}
+
+
+def starts() -> dict[str, dt.datetime]:
+    return {r["id"]: dt.datetime.fromisoformat(r["start"]) for r in every()}
 
 
 def every() -> list[dict]:

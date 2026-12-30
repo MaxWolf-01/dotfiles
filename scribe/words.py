@@ -25,7 +25,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from scribe.common import LOG, Failed, Progress, data_dir, duration_of, hms, read_json, run_cmd, sha256_of, write_json
-from scribe.services import DEFAULT, Service, from_environment, service, service_of
+from scribe.services import DEFAULT, SERVICES, Service, from_environment, service, service_of
 
 
 RATE = 16000
@@ -94,8 +94,9 @@ def span_between(audio: list[Audio], start: dt.datetime, end: dt.datetime) -> tu
 
 def transcribe(audio: list[Audio], running: bool, span: tuple[float, float] | None = None, language: str = "auto",
                keyterms: list[str] = (), fresh: bool = False, secrets: Callable[[Service], dict[str, str]] = from_environment,
-               progress: Progress | None = None, by: str = DEFAULT) -> dict:
+               progress: Progress | None = None, by: str = DEFAULT, any_service: bool = False) -> dict:
     """The words of the input as the service `by` heard them, from its pieces kept and from requests for what none covers.
+    With any_service, what `by` never heard is taken from the pieces of the other services before it is asked for.
 
     {"audio": [{"file", "sha256", "seconds", "clock"}], "from", "to", "language", "transcription", "words": [...]}
     Each word is as `scribe/services.py` reads it (text, start, end, type, speaker_id), with its times moved to
@@ -104,23 +105,11 @@ def transcribe(audio: list[Audio], running: bool, span: tuple[float, float] | No
     progress, asked = progress or Progress(), service(by)
     total = sum(a.seconds for a in audio)
     a, b = span or (0.0, total)
-    pieces = [] if fresh else placed(audio, by)
-    done = []
-    for p in sorted(pieces, key=lambda p: -p["at_ts"]):  # the newest wins where two overlap; an older one keeps the rest
-        free = [(max(a, p["s"]), min(b, p["e"]))]
-        for q in done:
-            free = [(lo, hi) for f0, f1 in free for lo, hi in ((f0, min(f1, q["s"])), (max(f0, q["e"]), f1)) if lo < hi]
-        done += [{**p, "s": lo, "e": hi} for lo, hi in free]
-    gaps, at = [], a
-    for p in sorted(done, key=lambda p: p["s"]):
-        if p["s"] - at >= SHORTEST:
-            gaps.append((at, p["s"]))
-        at = max(at, p["e"])
+    done = [] if fresh else kept(audio, a, b, by, any_service)
+    gaps = unheard(done, a, b)
     end = b
-    if b - at >= SHORTEST:
-        gaps.append((at, b))
-    elif done and running:
-        end = min(max(at, a), b)
+    if done and running and not (gaps and gaps[-1][1] == b):
+        end = min(max(a, *(p["e"] for p in done)), b)
     for g0, g1 in gaps:
         last = g1 == b
         if last and running and b >= total - 0.01:
@@ -138,12 +127,12 @@ def transcribe(audio: list[Audio], running: bool, span: tuple[float, float] | No
         k = responses.index(id(p["response"]))
         # A kept piece can state less audio than was sent, as ffprobe counts an m4a, so its words run on to the next piece.
         lo, hi = max(a, p["s"]), after["s"] if after else end
-        for w in asked.words(p["response"]):
+        for w in service(p["by"]).words(p["response"]):
             s = p["offset"] + w["start"]
             if lo <= s < hi or (s >= hi and hi == p["files_end"]):
                 words.append({**w, "start": round(min(s, hi), 3), "end": round(min(p["offset"] + w["end"], hi), 3),
                               **({"speaker_id": f"{k + 1}/{w.get('speaker_id')}"} if voices else {})})
-    lang = next((x for p in done if (x := asked.language(p["response"]))), None)
+    lang = next((x for p in done if (x := service(p["by"]).language(p["response"]))), None)
     models = ", ".join(dict.fromkeys(p["model"] for p in sorted(done, key=lambda p: p["s"]))) or asked.model
     return {"audio": [{"file": str(x.path) if x.path else None, "sha256": x.sha256, "seconds": x.seconds, "clock": x.clock} for x in audio],
             "from": round(a, 3), "to": round(end, 3), "language": lang, "transcription": models, "words": words}
@@ -154,6 +143,29 @@ def parts(audio: list[Audio], a: float, b: float, longest: float) -> list[tuple[
     n = max(1, math.ceil((b - a) / (longest - QUIET_WITHIN)))
     cuts = [a, *(quiet_end(audio, a, a + (b - a) * k / n) for k in range(1, n)), b]
     return list(pairwise(cuts))
+
+
+def kept(audio: list[Audio], a: float, b: float, by: str, any_service: bool) -> list[dict]:
+    """The kept pieces, cut so that none overlap, that cover seconds a to b of the input as far as any do."""
+    done: list[dict] = []
+    for name in [by, *(n for n in SERVICES if n != by and any_service)]:
+        for p in sorted(placed(audio, name), key=lambda p: -p["at_ts"]):  # the newest wins where two overlap; an older one keeps the rest
+            free = [(max(a, p["s"]), min(b, p["e"]))]
+            for q in done:
+                free = [(lo, hi) for f0, f1 in free for lo, hi in ((f0, min(f1, q["s"])), (max(f0, q["e"]), f1)) if lo < hi]
+            done += [{**p, "s": lo, "e": hi} for lo, hi in free
+                     if name == by or hi - lo >= SHORTEST]  # a piece can state less audio than it heard: no other service has a say in that rest
+    return done
+
+
+def unheard(done: list[dict], a: float, b: float) -> list[tuple[float, float]]:
+    """What of seconds a to b no piece covers and is long enough to be asked for."""
+    gaps, at = [], a
+    for p in sorted(done, key=lambda p: p["s"]):
+        if p["s"] - at >= SHORTEST:
+            gaps.append((at, p["s"]))
+        at = max(at, p["e"])
+    return [*gaps, (at, b)] if b - at >= SHORTEST else gaps
 
 
 def placed(audio: list[Audio], by: str) -> list[dict]:
@@ -169,7 +181,7 @@ def placed(audio: list[Audio], by: str) -> list[dict]:
                 continue
             last = audio[i + len(run) - 1]
             out.append({"s": x.at + r["start"], "e": x.at + r["end"], "offset": x.at + r["start"], "response": r["response"],
-                        "files_end": last.at + last.seconds,
+                        "files_end": last.at + last.seconds, "by": by,
                         "model": r["request"].get("model", "ElevenLabs Scribe v2"),
                         "at_ts": dt.datetime.fromisoformat(r["at"]).timestamp()})
     return out
@@ -273,4 +285,4 @@ def request(audio: list[Audio], a: float, b: float, language: str, keyterms: lis
     LOG.write(f"transcription {body.get('transcription_id')}, request {headers.get('x-trace-id') or headers.get('request-id') or headers.get('apim-request-id')}")
     usd, how = asked.charge(headers, b - a)
     progress.paid(usd, asked.company, how)
-    return {"s": a, "e": b, "offset": a, "files_end": audio[last].at + audio[last].seconds, "response": body, "at_ts": time.time(), "model": asked.model}
+    return {"s": a, "e": b, "offset": a, "files_end": audio[last].at + audio[last].seconds, "response": body, "at_ts": time.time(), "by": by, "model": asked.model}

@@ -14,7 +14,8 @@ Every voice is compared with everyone known by voice, listed or not; someone bec
 remakes nothing until --again voices.
 `me` is who the notes are written for, `context` what is known about the recording, `date`,
 `language` and `keyterms` what the transcription is told. `service` is who transcribes, elevenlabs
-or mai; without it, mai. `want` picks from transcript, notes, clean, slides and page;
+or mai; without it, mai. `any_service` = true takes over what another service heard already, and has only
+the rest transcribed. `want` picks from transcript, notes, clean, slides and page;
 without it a project gets transcript, notes and page, and slides where a video is given.
 
 A project's time is the clock with the gaps taken out: its recordings and stretches are laid
@@ -63,7 +64,7 @@ from scribe.services import DEFAULT, UNNAMED, fetch_secrets, service
 STEPS = ["words", "voices", "clean", "notes", "slides", "page"]
 AFTER = {"words": ["voices"], "voices": ["clean", "notes", "page"], "clean": ["page"], "notes": ["page"], "slides": ["page"]}
 """What each step's output is made into."""
-FIELDS = {"title", "recordings", "url", "date", "people", "me", "context", "language", "keyterms", "service", "want"}
+FIELDS = {"title", "recordings", "url", "date", "people", "me", "context", "language", "keyterms", "service", "any_service", "want"}
 WANTS = {"transcript", "notes", "clean", "slides", "page"}
 STRETCH = re.compile(r"^(?P<id>[^#]+)(?:#(?P<a>\d{1,2}:\d{2})-(?P<b>\d{1,2}:\d{2}))?$")
 SLIDES = Path(__file__).resolve().parent / "slides.py"
@@ -284,10 +285,11 @@ class Make:
         lang = self.p.get("language", "auto")
         by = self.p.get("service", DEFAULT)
         out = self.folder / "cache" / "words" / f"{slug(name, 80)}.json"
-        key = digest([a.sha256 for a in audio], span, lang, terms, running, *([by] if by != UNNAMED else []))
+        others = self.p.get("any_service", False)
+        key = digest([a.sha256 for a in audio], span, lang, terms, running, *([by] if by != UNNAMED else []), *(["any"] if others else []))
 
         def transcribe() -> str:
-            got = words_step.transcribe(audio, running, span, lang, terms, fresh="words" in self.again, secrets=fetch_secrets, progress=self.progress, by=by)
+            got = words_step.transcribe(audio, running, span, lang, terms, fresh="words" in self.again, secrets=fetch_secrets, progress=self.progress, by=by, any_service=others)
             write_json(out, got)
             return f"{sum(w['type'] == 'word' for w in got['words']):,} words in {hms(got['to'] - got['from'])}"
 
@@ -317,39 +319,8 @@ class Make:
 
     def entries(self) -> list[Entry]:
         if not hasattr(self, "_entries"):
-            self._entries = [e for x in self.p["recordings"] for e in sides_of(self.entry(x))]
+            self._entries = [e for x in self.p["recordings"] for e in sides_of(entry(x))]
         return self._entries
-
-    def entry(self, line: str) -> Entry:
-        m = STRETCH.match(line.strip())
-        if not m:
-            raise Failed(f"{line!r} in recordings is no recording id, nor one with a stretch such as ID#23:35-00:25")
-        r = subprocess.run(["rec", "path", m["id"]], capture_output=True, text=True)
-        if r.returncode:
-            raise Failed(f"rec path {m['id']} failed: {(r.stderr or r.stdout).strip()[-400:]}")
-        where = Path(r.stdout.strip())
-        audio, running = words_step.inputs([where])
-        if not audio:
-            raise Failed(f"recording {m['id']} holds no finished audio yet")
-        clocks = [(dt.datetime.fromisoformat(a.clock), a) for a in audio]
-        clock = span = None
-        if m["a"]:
-            start = clocks[0][0]
-            frm = start.replace(hour=int(m["a"].split(":")[0]), minute=int(m["a"].split(":")[1]), second=0, microsecond=0)
-            if frm < start - dt.timedelta(hours=1):
-                frm += dt.timedelta(days=1)
-            to = frm.replace(hour=int(m["b"].split(":")[0]), minute=int(m["b"].split(":")[1]))
-            if to <= frm:
-                to += dt.timedelta(days=1)
-            clock = (frm, to)
-            span = words_step.span_between(audio, frm, to)
-        e = Entry(m["id"], audio, running, clock, span)
-        for c0, a in clocks:
-            c1 = c0 + dt.timedelta(seconds=a.seconds)
-            lo, hi = (max(c0, clock[0]), min(c1, clock[1])) if clock else (c0, c1)
-            if lo < hi:
-                e.pieces.append((lo, hi, a, (lo - c0).total_seconds()))
-        return e
 
     def merge(self, entries: list[Entry], got: list[dict]) -> dict:
         """Every entry's words laid on the clock, the gaps in which none ran cut out."""
@@ -380,8 +351,10 @@ class Make:
         for st in stretches:
             st["recording"] = next(e.id for e in entries for lo, hi, *_ in e.pieces if lo <= dt.datetime.fromisoformat(st["clock"]) < hi)
         lang = next((w["language"] for w in got if w.get("language")), None)
+        by = got if self.p.get("any_service") else got[:1]  # a project of before is not made again for how its services are named
+        models = dict.fromkeys(m for w in by for m in w["transcription"].split(", "))
         return {"audio": [{"file": None, "sha256": digest(*(a.sha256 for e in entries for a in e.audio)), "seconds": round(at, 3), "clock": None}],
-                "from": 0.0, "to": round(at, 3), "language": lang, "transcription": got[0]["transcription"] if got else "",
+                "from": 0.0, "to": round(at, 3), "language": lang, "transcription": ", ".join(models),
                 "words": words, "stretches": stretches}
 
     # ------------------------------------------------------------ the audio
@@ -568,6 +541,42 @@ def subprocess_in(cwd: Path, cmd: list[str]) -> str:
     if r.returncode:
         raise Failed(f"finding the slides failed (exit {r.returncode}): {r.stderr.strip()[-800:]}")
     return r.stdout
+
+
+def entry(line: str) -> Entry:
+    """What a line of `recordings` names."""
+    m = STRETCH.match(line.strip())
+    if not m:
+        raise Failed(f"{line!r} in recordings is no recording id, nor one with a stretch such as ID#23:35-00:25")
+    r = subprocess.run(["rec", "path", m["id"]], capture_output=True, text=True)
+    if r.returncode:
+        raise Failed(f"rec path {m['id']} failed: {(r.stderr or r.stdout).strip()[-400:]}")
+    where = Path(r.stdout.strip())
+    audio, running = words_step.inputs([where])
+    if not audio:
+        raise Failed(f"recording {m['id']} holds no finished audio yet")
+    clocks = [(dt.datetime.fromisoformat(a.clock), a) for a in audio]
+    clock = span = None
+    if m["a"]:
+        clock = clock_of(m, clocks[0][0])
+        span = words_step.span_between(audio, *clock)
+    e = Entry(m["id"], audio, running, clock, span)
+    for c0, a in clocks:
+        c1 = c0 + dt.timedelta(seconds=a.seconds)
+        lo, hi = (max(c0, clock[0]), min(c1, clock[1])) if clock else (c0, c1)
+        if lo < hi:
+            e.pieces.append((lo, hi, a, (lo - c0).total_seconds()))
+    return e
+
+
+def clock_of(m: re.Match, start: dt.datetime) -> tuple[dt.datetime, dt.datetime]:
+    """The clock times of a line's stretch, in a recording that began at start."""
+    (h0, m0), (h1, m1) = (map(int, m[k].split(":")) for k in "ab")
+    frm = start.replace(hour=h0, minute=m0, second=0, microsecond=0)
+    if frm < start - dt.timedelta(hours=1):
+        frm += dt.timedelta(days=1)
+    to = frm.replace(hour=h1, minute=m1)
+    return frm, to if to > frm else to + dt.timedelta(days=1)
 
 
 def sides_of(entry: Entry) -> list[Entry]:

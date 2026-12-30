@@ -104,6 +104,7 @@ class RecordBar extends PanelMenu.Button {
             this._unhint();
             this._asking = null;
             this._picked.clear();
+            this._again = {of: '', seconds: 0};
             this._fill();
             if (open) {
                 // The panel shows the failed one, and why.
@@ -121,6 +122,8 @@ class RecordBar extends PanelMenu.Button {
         // What the panel started and waits for, by the row's key.
         this._busy = new Map();
         this._picked = new Set();
+        // How many seconds of the picked transcripts' audio would be paid for a second time; null until scribe has said.
+        this._again = {of: '', seconds: 0};
         // The project whose share waits for its second click.
         this._asking = null;
 
@@ -368,19 +371,48 @@ class RecordBar extends PanelMenu.Button {
                 return;
         }
         const rows = rowsOf(this._recordings);
-        const loose = rows.filter(row => !row.project && !this._busy.has(row.key));
+        const free = rows.filter(row => row.finished && !this._waits(row));
         for (const key of this._picked) {
-            if (!loose.some(row => row.key === key))
+            if (!free.some(row => row.key === key))
                 this._picked.delete(key);
         }
         for (const row of rows)
-            this._panel.add_child(this._draw(row, loose.length > 1));
-        if (this._picked.size > 1) {
-            const join = this._wordButton('document-edit-symbolic', `Transcribe ${this._picked.size} as one`,
-                `One transcript of all, in the order they were made.\n${COSTS}`, () => this._transcribe([...this._picked]));
-            join.add_style_class_name('record-bar-join');
-            this._panel.add_child(join);
+            this._panel.add_child(this._draw(row, free.length > 1, free.includes(row)));
+        if (this._picked.size > 1)
+            this._panel.add_child(this._drawJoin([...this._picked].map(key => free.find(row => row.key === key))));
+    }
+
+    _drawJoin(rows) {
+        const again = this._paidAgain(rows.filter(({project}) => project?.report).flatMap(({lines}) => lines));
+        if (again === null)
+            return new St.Label({text: 'Looking for what was transcribed before…', style_class: 'record-bar-quiet record-bar-join'});
+        const text = again ? `, ${length(Math.max(again, 60))} paid again` : '';
+        const join = this._wordButton('document-edit-symbolic', `Transcribe ${rows.length} as one${text}`,
+            `One transcript of all, in the order they were made. Those there are stay as they are.\n${
+                again ? 'What was heard before is not kept, so it is paid for a second time.' : COSTS}`,
+            () => this._transcribe(rows.map(({key}) => key), rows.flatMap(({lines}) => lines)));
+        join.add_style_class_name('record-bar-join');
+        return join;
+    }
+
+    _paidAgain(lines) {
+        const of = lines.join(' ');
+        if (this._again.of === of)
+            return this._again.seconds;
+        this._again = {of, seconds: lines.length ? null : 0};
+        if (lines.length) {
+            run(['scribe', 'unpaid', ...lines], this._cancellable, (ok, output, errors) => {
+                if (this._again.of !== of)
+                    return;
+                this._again = ok ? {of, seconds: Number(output)} : {of: '', seconds: 0};
+                if (!ok) {
+                    this._picked.clear();
+                    Main.notify('Recordings not joined', reason(errors));
+                }
+                this._fill();
+            });
         }
+        return this._again.seconds;
     }
 
     _drawDictation({id, start, text, style, state, why}) {
@@ -417,20 +449,20 @@ class RecordBar extends PanelMenu.Button {
             () => this._send(id, other));
     }
 
-    _draw(row, picking) {
+    _draw(row, picking, free) {
         const {project, key} = row;
         const line = new St.BoxLayout({style_class: 'record-bar-row'});
         line.rowKey = key;
         if (picking) {
             const picked = this._picked.has(key);
             const pick = iconButton(picked ? 'checkbox-checked-symbolic' : 'checkbox-symbolic');
-            pick.accessible_name = `Pick ${row.when}`;
+            pick.accessible_name = `Pick ${[row.when, project?.title].filter(Boolean).join(', ')}`;
             pick.connect('clicked', () => {
                 picked ? this._picked.delete(key) : this._picked.add(key);
                 this._fill();
             });
             // Holds its place in a row that cannot be picked.
-            if (project || this._busy.has(key)) {
+            if (!free) {
                 pick.opacity = 0;
                 pick.reactive = pick.can_focus = false;
             }
@@ -452,16 +484,22 @@ class RecordBar extends PanelMenu.Button {
         return line;
     }
 
+    // What a row waits for, if anything.
+    _waits({key, ids, project}) {
+        return [key, ...ids].map(k => this._busy.get(k)).find(Boolean) ?? (project?.making ? 'Transcribing…' : null);
+    }
+
     // What can be done with a row next.
-    _steps({key, ids, project}) {
-        const waits = [key, ...ids].map(k => this._busy.get(k)).find(Boolean) ?? (project?.making ? 'Transcribing…' : null);
+    _steps(row) {
+        const {key, ids, project} = row;
+        const waits = this._waits(row);
         if (waits)
             return [new St.Label({text: waits, style_class: 'record-bar-quiet', y_align: Clutter.ActorAlign.CENTER})];
         if (!project?.report) {
             // A picked row goes with the others, through the button below them.
             if (this._picked.size > 1 && this._picked.has(key))
                 return [];
-            return [this._wordButton('document-edit-symbolic', 'Transcribe', COSTS, () => this._transcribe(ids, project))];
+            return [this._wordButton('document-edit-symbolic', 'Transcribe', COSTS, () => this._transcribe(project ? [key] : ids, ids, project))];
         }
         if (this._asking === key) {
             // Cancel stands where Share stood, so a double click puts nothing online.
@@ -489,8 +527,7 @@ class RecordBar extends PanelMenu.Button {
     }
 
     // A project that is there already, its make failed or never run, is made again as it stands.
-    _transcribe(ids, project = null) {
-        const keys = project ? [project.folder] : ids;
+    _transcribe(keys, lines, project = null) {
         this._wait(keys, 'Starting…');
         this._picked.clear();
         const make = folder => run(['scribe', 'make', folder, '--background'], this._cancellable, (ok, _output, errors) =>
@@ -499,7 +536,7 @@ class RecordBar extends PanelMenu.Button {
             make(project.folder);
             return;
         }
-        run(['scribe', 'new', ...ids, '--in', PROJECTS, '--me', ME], this._cancellable, (ok, output, errors) => {
+        run(['scribe', 'new', ...lines, '--in', PROJECTS, '--me', ME], this._cancellable, (ok, output, errors) => {
             if (ok)
                 make(output.trim());
             else
@@ -637,12 +674,13 @@ function length(seconds) {
 // what is still being recorded, which the bar shows.
 function rowsOf(recordings) {
     const rows = new Map();
-    for (const recording of recordings.filter(r => r.end || r.project)) {
-        const key = recording.project?.folder ?? recording.id;
-        rows.set(key, [...rows.get(key) ?? [], recording]);
+    for (const recording of recordings.filter(r => r.end || r.projects.length)) {
+        for (const project of recording.projects.length ? recording.projects : [null]) {
+            const key = project?.folder ?? recording.id;
+            rows.set(key, {project, of: [...rows.get(key)?.of ?? [], recording]});
+        }
     }
-    return [...rows].map(([key, of]) => {
-        const {project} = of[0];
+    return [...rows].map(([key, {project, of}]) => {
         const count = new Set(project?.recordings.map(line => line.split('#')[0])).size || 1;
         // Known where the list holds all of them, and the project takes each whole.
         const whole = count === of.length && !project?.recordings.some(line => line.includes('#'));
@@ -650,6 +688,9 @@ function rowsOf(recordings) {
         return {
             key, project,
             ids: of.map(r => r.id),
+            // As a project lists them, stretches included.
+            lines: project?.recordings ?? of.map(r => r.id),
+            finished: of.every(r => r.end),
             when: day(new Date(of.at(-1).start)),
             size: size.filter(Boolean).join(', '),
         };
