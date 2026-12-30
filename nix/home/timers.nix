@@ -1524,6 +1524,18 @@ in
     Install.WantedBy = [ "default.target" ];
   };
 
+  # The sessions the hub lists as closed unexpectedly. It looks for this unit by its name.
+  systemd.user.services.killed-sessions = {
+    Unit.Description = "Write down each session that closed unexpectedly";
+    Service = {
+      ExecStart = "${agents}/mx/services/killed-sessions";
+      Environment = [ "PATH=${lib.makeBinPath [ pkgs.python3 pkgs.coreutils ]}:/usr/bin:/bin" ]; # journalctl is Ubuntu's
+      Restart = "always";
+      RestartSec = 5;
+    };
+    Install.WantedBy = [ "default.target" ];
+  };
+
   # A dGPU whose firmware dies on a wake makes every suspend and hibernate hang
   # (docs/zephyrus.md, Traps). The kernel logs it; this tells max to reboot.
   systemd.user.services.dgpu-wedge-watch = {
