@@ -11,7 +11,8 @@
 # every byte a pane emits, so a pane is skipped only when its window has been
 # silent since the second the previous save started and its size, cursor,
 # history and pane id are unchanged. Unchanged pane files stay in save/ between
-# saves, and the archive is rebuilt only when a pane file changed or went away.
+# saves, and a new archive is written only when they differ from what the newest
+# one holds.
 #
 # Each new archive is renamed into place, never written through, and hardlinked
 # as pane_contents_<time>.tar.gz beside the state file of the same time. Every
@@ -162,7 +163,7 @@ if [ -f "$fingerprints" ]; then
 fi
 
 captured=()
-declare -A empty=() had_file=()
+declare -A empty=()
 : >"$cmds"
 for key in "${pane_keys[@]}"; do
     if [ "${prev[$key]-}" = "${fp[$key]}" ] && [[ -f "$stage/pane-$key" || -v was_empty[$key] ]] \
@@ -171,7 +172,6 @@ for key in "${pane_keys[@]}"; do
         continue
     fi
     captured+=("$key")
-    [ -f "$stage/pane-$key" ] && had_file[$key]=1
     tq target "$key"
     tq file "$stage/pane-$key"
     printf 'capture-pane -eJ -S - -t %s -b tmux-save\nsave-buffer -b tmux-save %s\ndelete-buffer -b tmux-save\n' \
@@ -205,7 +205,6 @@ fi
 # end of one long string retries at every position and takes minutes. The strip
 # runs in sed: bash's own pattern substitution is worse than quadratic in the
 # codes on a line, and one screen of a full-screen TUI took 10 s a save.
-dirty=0
 for key in "${captured[@]}"; do
     f="$stage/pane-$key"
     lines=()
@@ -218,12 +217,10 @@ for key in "${captured[@]}"; do
         if [ "$nonempty" -le 1 ]; then
             empty[$key]=1
             rm -f "$f"
-            [[ -v had_file[$key] ]] && dirty=1
             continue
         fi
     fi
     printf '%s\n' "${lines[@]:0:last+1}" >"$f"
-    dirty=1
 done
 
 # Files of panes that no longer exist.
@@ -231,7 +228,7 @@ declare -A live=()
 for key in "${pane_keys[@]}"; do live[$key]=1; done
 for f in "$stage"/pane-*; do
     [ -e "$f" ] || continue
-    [[ -v live[${f#"$stage/pane-"}] ]] || { rm -f "$f"; dirty=1; }
+    [[ -v live[${f#"$stage/pane-"}] ]] || rm -f "$f"
 done
 
 {
@@ -241,8 +238,18 @@ done
     done
 } >"$fingerprints"
 
-if ((dirty)) || [ ! -f "$dir/pane_contents.tar.gz" ]; then
-    tar cf - -C "$dir/save" ./pane_contents/ | gzip >"$dir/pane_contents.tar.gz.tmp"
-    mv "$dir/pane_contents.tar.gz.tmp" "$dir/pane_contents.tar.gz"
-    ln -f "$dir/pane_contents.tar.gz" "$dir/pane_contents_$ts.tar.gz"
+# Only names and text go in, so equal panes make equal bytes.
+panes_tar() { tar cf - --sort=name --mtime=@0 -C "$dir/save" ./pane_contents/; }
+
+# Compared with the archive, not with the pane files of the save before: that save may have been cut off, or its disk
+# full, between writing the one and the other.
+newest=$dir/pane_contents.tar.gz
+cmp -s <(gzip -dc "$newest" 2>/dev/null) <(panes_tar) && exit 0
+set -o pipefail
+if ! panes_tar | gzip >"$newest.tmp"; then
+    rm -f "$newest.tmp"
+    echo "tmux-save: the panes' text could not be archived; $newest stays as the save before left it, and the next save tries again. Check the space left: df -h $dir" >&2
+    exit 1
 fi
+mv "$newest.tmp" "$newest"
+ln -f "$newest" "$dir/pane_contents_$ts.tar.gz"
