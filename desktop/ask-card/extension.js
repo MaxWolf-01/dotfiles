@@ -27,6 +27,7 @@ const MARGIN = 8;
 // The house style's tooltip delay.
 const HOVER_MS = 750;
 
+Gio._promisify(Gio.DBusConnection.prototype, 'call');
 Gio._promisify(Gio.File.prototype, 'enumerate_children_async');
 Gio._promisify(Gio.FileEnumerator.prototype, 'next_files_async');
 Gio._promisify(Gio.File.prototype, 'load_contents_async');
@@ -187,12 +188,15 @@ class AskCard extends PanelMenu.Button {
             acts.push(this._button('Yes', 'Have the YubiKey sign this text', 'ask-button-main', () => run([`${fields.bin}/notify`, 'yes', key,
                 GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, text.text, -1)])));
         }
-        if (fields.tmux)
-            acts.push(this._button('Go to prompt', 'Switch tmux to where it asks', 'ask-button-main', () => run([`${fields.bin}/notify`, 'go', key]), true));
-        if (fields.job) {
-            acts.push(this._button('Stop job', `Stop ${fields.job}, and what it runs`, '', () => run([`${fields.bin}/job`, 'stop', fields.job],
-                fields.jobs ? {JOB_STATE_DIR: fields.jobs} : {})));
+        const job = verb => run([`${fields.bin}/job`, verb, fields.job], fields.jobs ? {JOB_STATE_DIR: fields.jobs} : {});
+        if (fields.start)
+            acts.push(this._button('Start', `Start ${fields.job}, which waits for this`, 'ask-button-main', () => job('start')));
+        if (fields.tmux) {
+            acts.push(this._button(...fields.job ? ['Go to job', `Go to the terminal of ${fields.job}`] : ['Go to terminal', 'Go to the terminal that asks'],
+                fields.start ? '' : 'ask-button-main', () => run([`${fields.bin}/notify`, 'go', key]), true));
         }
+        if (fields.job)
+            acts.push(this._button('Stop job', `Stop ${fields.job}, and what it runs`, '', () => job('stop')));
         if (acts.length)
             view.add_child(row(...acts));
         // What is said of a text changes as the asking goes on, below the button so as not to move it.
@@ -225,11 +229,17 @@ class AskCard extends PanelMenu.Button {
         const box = new St.BoxLayout({style_class: 'ask-row', orientation: Clutter.Orientation.VERTICAL});
         box.add_child(who);
         box.add_child(row(
-            small('jump', 'Switch tmux to the session that asks', async () => {
+            small('its terminal', 'Go to the terminal of the session that asks', async () => {
                 const {token} = await askHub('GET', '/api/token', this._cancellable);
                 await askHub('POST', '/api/jump', this._cancellable, {unit: await unit()}, token);
             }),
-            small('copy link', 'Copy the address of its page on the hub', async () => {
+            small('in the hub', 'Go to its page in the hub, in the browser', async () => {
+                const {origins} = await askHub('GET', '/.health', this._cancellable);
+                await Gio.DBus.session.call('dev.mwolf.HubKey', '/dev/mwolf/HubKey', 'dev.mwolf.HubKey', 'Open',
+                    new GLib.Variant('(ass)', [origins, `/u/${encodeURIComponent(await unit())}`]), null,
+                    Gio.DBusCallFlags.NONE, -1, this._cancellable);
+            }),
+            small('copy link', 'Copy the address of its page in the hub', async () => {
                 const {url} = await askHub('GET', '/.health', this._cancellable);
                 copy(`${url}/u/${encodeURIComponent(await unit())}`);
             }),
