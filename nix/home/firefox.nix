@@ -44,6 +44,10 @@ let
     export FIREFOX_LAUNCH=${firefoxLaunch}
     exec ${home}/bin/firefox-local-html "$@"
   '';
+  webLink = pkgs.writeShellScript "web-link" ''
+    export PATH="${home}/.nix-profile/bin:/usr/local/bin:/usr/bin:/bin" FIREFOX_LAUNCH="${firefoxLaunch}"
+    exec ${pkgs.python3}/bin/python3 ${home}/bin/web-link "$@"
+  '';
 in
 {
   home.file.".config/firejail/firefox.local".source = ../../firejail/firefox.local;
@@ -59,6 +63,17 @@ in
     terminal = false;
   };
   xdg.mimeApps.defaultApplications."text/html" = "firefox-local-html.desktop";
+
+  # The desktop's opener for web links (desktop.nix), which goes to the browser that runs.
+  xdg.desktopEntries.web-link = {
+    name = "Web link";
+    exec = "${webLink} %u";
+    icon = "web-browser";
+    type = "Application";
+    mimeType = [ "x-scheme-handler/http" "x-scheme-handler/https" ];
+    noDisplay = true;
+    terminal = false;
+  };
 
   xdg.desktopEntries.firefox = {
     name = "Firefox";
