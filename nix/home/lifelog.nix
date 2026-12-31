@@ -581,7 +581,7 @@ let
     services.picture-index = {
       Unit = {
         Description = "Bring the picture store up to date and have Haiku describe its pictures";
-        After = [ "network-online.target" ];
+        After = [ "network-online.target" "phone-sync.service" ];
         Wants = [ "network-online.target" ];
       };
       Service = {
@@ -603,7 +603,7 @@ let
       Unit.Description = "Picture store and descriptions (daily, from 2027 on)";
       Timer = {
         # Not in 2026: max's Claude week is new on 1 January 2027 at 06:00, and the backlog is not to come out of the
-        # one before. phone-sync has brought the day's pictures by then, and the nightly backups are done.
+        # one before. The nightly backups are done by then.
         OnCalendar = "2027..2099-*-* 06:00:00 Europe/Vienna";
         Persistent = true;
       };
@@ -612,7 +612,7 @@ let
 
     # --- Pictures Jarvis asks for ---
     # Always on: it follows Jarvis's requests over one ssh connection and ends with it, so any exit (jarvis rebooted,
-    # the tailnet gone, the phone's dataset still locked) is one to come back from. ssh reaches jarvis with the
+    # the tailnet gone) is one to come back from. ssh reaches jarvis with the
     # key `picture-feed --help` says how to make; without it the unit does not start.
 
     services.picture-feed = {
