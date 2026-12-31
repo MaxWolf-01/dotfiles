@@ -772,7 +772,8 @@ in
       # default, so a wedged pass would otherwise leave every later firing a
       # silent no-op.
       TimeoutStartSec = "30min";
-      Environment = [ "PATH=${uvScriptPath}" ];
+      # tmux and git: it types into a session's pane, and looks for the project's agent repo.
+      Environment = [ "PATH=${uvScriptPath}:${lib.makeBinPath [ pkgs.tmux pkgs.git ]}" ];
       ExecStart = "${agents}/mx/bin/idle-caches renew --env CLAUDE_ACCOUNT_SWITCH=keep";
     };
   };
