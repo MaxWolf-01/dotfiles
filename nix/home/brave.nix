@@ -54,6 +54,12 @@ in
 {
   programs.brave = {
     enable = true;
+    # GNOME starts it at 100, where Ghostty is: ghostty.nix, oom.conf.
+    package = pkgs.brave.overrideAttrs (old: {
+      preFixup = (old.preFixup or "") + ''
+        gappsWrapperArgs+=(--run 'echo 300 > /proc/self/oom_score_adj')
+      '';
+    });
     # External-extension manifests: Brave installs these into every profile.
     extensions = [
       { id = "jnbbnacmeggbgdjgaoojpmhdlkkpblgi"; } # WakaTime

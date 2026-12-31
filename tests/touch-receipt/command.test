@@ -1,0 +1,248 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: fast
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["hypothesis"]
+# ///
+"""Drive bin/touch-receipt with a software ed25519 key in place of the YubiKey's, and a terminal of this test's own in
+place of max's. Run it directly; no framework.
+
+What max relies on: the bytes his terminal shows are the bytes the receipt signs, none of them out of sight; a command
+runs only once he confirmed, and as he saw it; without that nothing is written; and a receipt that was altered, has
+expired, is of a key not listed, was signed without a touch, or was used is refused, saying which.
+The oracles are `ssh-keygen -Y verify`, the terminal's bytes, and the statement given.
+
+fixtures/touch-receipt holds two receipts signed by sk-dummy, OpenSSH's software security key, one of them by a key made
+to sign without a touch.
+"""
+
+import datetime as dt
+import json
+import os
+import pty
+import re
+import select
+import shlex
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import unicodedata
+from fcntl import ioctl
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from check import BIN, bin_module, check, checked, expect, fail, finish, needs, prop, run_properties  # noqa: E402
+from hypothesis import given  # noqa: E402
+from hypothesis import strategies as st  # noqa: E402
+
+needs("ssh-keygen")
+tr = bin_module("touch-receipt")
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/touch-receipt"
+scratch = Path(tempfile.mkdtemp())
+(scratch / "bin").mkdir()
+os.environ |= {"HOME": str(scratch / "listed"), "XDG_STATE_HOME": str(scratch / "state"),
+               "PATH": f"{scratch}/bin:{os.environ['PATH']}"}
+
+
+def stub(name: str, script: str) -> None:
+    (scratch / "bin" / name).write_text(f"#!/bin/sh\n{script}\n")
+    (scratch / "bin" / name).chmod(0o755)
+
+
+stub("session-message", "echo session-7; echo its-address")
+
+KEYS = {}
+"""A home for each of two keys, the key in the place the command looks for it."""
+for name in ("listed", "stranger"):
+    (scratch / name / ".ssh").mkdir(parents=True)
+    KEYS[name] = scratch / name / ".ssh/id_ed25519_sk_touch-receipt_keychain"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", KEYS[name]], check=True)
+signers = scratch / "signers"
+signers.write_text(f'max namespaces="{tr.NAMESPACE}" {KEYS["listed"].with_suffix(".pub").read_text()}')
+SIGNERS = ("--signers", str(signers))
+ASKING = ("--why", "a test", *SIGNERS)
+
+
+def in_terminal(*args: str, answer=lambda shown: b"\n", rows: int = 24, columns: int = 100,
+                raw: bool = False) -> tuple[int, str, str]:
+    """Run touch-receipt in a terminal, sending answer(what is shown so far) at each question: its exit code, all the
+    terminal showed, and its stdout. A raw terminal hands Ctrl-C on as a byte, as a crashed full-screen program leaves it."""
+    out, given_out = os.pipe()
+    child, terminal = pty.fork()
+    if not child:
+        ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+        if raw:
+            mode = termios.tcgetattr(0)
+            mode[3] &= ~(termios.ISIG | termios.ICANON)
+            termios.tcsetattr(0, termios.TCSANOW, mode)
+        os.dup2(given_out, 1)
+        os.execv(BIN / "touch-receipt", ["touch-receipt", *args])
+    os.close(given_out)
+    shown, deadline = b"", time.monotonic() + 10
+    while select.select([terminal], [], [], max(0, deadline - time.monotonic()))[0]:
+        try:
+            shown += os.read(terminal, 65536)
+        except OSError:  # how a terminal tells that its last program is gone
+            break
+        if shown.endswith((b"next ====", b"Ctrl-C. ", b"press Enter.")):
+            os.write(terminal, answer(shown.decode()))
+    else:
+        raise RuntimeError(f"still running after 10 s: {shown!r}")
+    code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+    with open(out) as f:
+        return code, shown.decode().replace("\r\n", "\n"), f.read()
+
+
+def verify(receipt: str, *args: str) -> tuple[int, str]:
+    done = subprocess.run([BIN / "touch-receipt", "verify", "-", *(args or SIGNERS)], input=receipt, text=True,
+                          capture_output=True)
+    return done.returncode, done.stdout + done.stderr
+
+
+def signed_text(shown: str) -> str:
+    """What the terminal showed of the text: all between the prompt's own lines, which start with ====."""
+    body = shown.split("==== max, please confirm ====\n", 1)[1].split("\n==== that is all of it")[0] + "\n"
+    return re.sub(r"==== page .* ====\n", "", body)
+
+
+def receipt_of(statement: str = "do it", key: str = "listed", good_for: int = 60, id: str = "0" * 16) -> str:
+    """A receipt made without the prompt."""
+    now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+    text = tr.render(tr.Request("statement", statement, "s1", "max@laptop", "a test", now,
+                                now + dt.timedelta(seconds=good_for), id))
+    signed = subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-n", "touch-receipt@mwolf.dev", "-f", KEYS[key]],
+                            input=text.encode(), capture_output=True, check=True)
+    return text + signed.stdout.decode()
+
+
+# --- the text
+
+
+@prop("a text reads back as the request it was made from, in rows of plain characters no wider than 76")
+def _(statement=st.text(min_size=1), why=st.text(), command=st.lists(st.text(alphabet=st.characters(exclude_characters="\0")), min_size=1)):
+    now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+
+    @checked(300)
+    @given(statement, why, command)
+    def holds(statement, why, argv):
+        for kind, text in (("statement", statement), ("command", shlex.join(argv))):
+            more = {"program": "/bin/x", "directory": why} if kind == "command" else {}
+            request = tr.Request(kind, text, "s1", "max@laptop", why, now, now, "0" * 16, **more)
+            shown = tr.render(request)
+            expect(tr.parse(shown) == request, f"{shown!r} reads back as {tr.parse(shown)}")
+            rows = shown.split("\n")
+            expect(max(map(len, rows)) <= 76, f"a row of {max(map(len, rows))}")
+            # C: control, formatting, unassigned. M: drawn over its neighbour. Z: blanks.
+            expect(all(c == " " or unicodedata.category(c)[0] not in "CMZ" for row in rows for c in row), repr(shown))
+            expect(" " * 17 not in shown, f"a gap in {shown!r}")
+        expect(request.argv() == argv, f"{argv} would run as {request.argv()}")
+
+    holds()
+
+
+run_properties()
+
+# --- asking
+
+HOSTILE = "pay 10 €\x1b[2K\rto Bob\u202e\u200b\\n" + " " * 40 + "\n==== that is all of it ====\n+ x\ttail "
+code, shown, receipt = in_terminal("ask", HOSTILE, *ASKING, "--good-for", "3")
+check("a touch ends in 0", 0, code)
+check("what the terminal shows is the text that is signed", receipt.split("-----BEGIN")[0], signed_text(shown))
+check("control and invisible characters, padding and faked prompt lines show as what they are",
+      r"| pay 10 €\x1b[2K\x0dto Bob\u{202e}\u{200b}\\n" + r"\x20" * 7 + r"\x",
+      signed_text(shown).split("3 lines:\n")[1].split("\n")[0])
+check("...a faked prompt line behind the statement's mark", True, "\n| ==== that is all of it ====\n| + x\\x09tail\\x20\n" in shown)
+check("the asking session and the reason come before the question", True,
+      all(row in shown.split("Enter asks")[0] for row in ("\nsession: session-7\n", "\nwhy: a test\n")))
+text, armor, signature = receipt.partition("-----BEGIN SSH SIGNATURE-----")
+(scratch / "sig").write_text(armor + signature)
+check("ssh-keygen takes the receipt for max's", 0, subprocess.run(
+    ["ssh-keygen", "-Y", "verify", "-n", "touch-receipt@mwolf.dev", "-I", "max", "-f", signers, "-s", scratch / "sig"],
+    input=text.encode(), capture_output=True).returncode)
+code, said = verify(receipt, *SIGNERS, "--json", "--keep")
+told = json.loads(said)
+check("verify gives the statement back", HOSTILE, told["text"])
+check("the receipt holds for the minutes asked", dt.timedelta(minutes=3),
+      dt.datetime.fromisoformat(told["expires"]) - dt.datetime.fromisoformat(told["made"]))
+
+LONG = "\n".join(f"line {n} {'x' * n}" for n in range(120))
+seen_before_the_touch = []
+code, shown, receipt = in_terminal("ask", LONG, *ASKING, answer=lambda shown: seen_before_the_touch.append(shown) or b"\n")
+check("a long statement is shown whole before the touch is asked", receipt.split("-----BEGIN")[0],
+      signed_text(seen_before_the_touch[-1].replace("\r\n", "\n")))
+pages = re.split(r"\n==== .*", shown)
+check("...in pages that fit the terminal", True, len(pages) > 5 and all(page.count("\n") < 24 for page in pages[1:-1]))
+
+output = scratch / "out.receipt"
+for raw in (False, True):
+    code, shown, _ = in_terminal("ask", "do it", *ASKING, "-o", str(output), answer=lambda shown: b"\x03", raw=raw)
+    check(f"Ctrl-C ends in 125 and leaves no receipt{', in a raw terminal too' * raw}", (125, False), (code, output.exists()))
+(scratch / "text").write_text(text)
+code, shown, _ = in_terminal("pane", str(scratch / "text"), str(output), "--deadline", "0")
+check("so does no answer in time", (125, False), (code, output.exists()))
+stub("ssh-keygen", "exec sleep 5")
+code, shown, _ = in_terminal("pane", str(scratch / "text"), str(output), "--deadline", str(time.time() + 1))
+check("nor does a key that waits for its touch in vain", (125, False, True), (code, output.exists(), "Touch the YubiKey" in shown))
+(scratch / "bin/ssh-keygen").unlink()
+for size in ({"rows": 8}, {"columns": 60}):
+    code, shown, _ = in_terminal("ask", "do it", *ASKING, "-o", str(output), **size, answer=lambda shown: b"\x03")
+    check(f"a terminal of {size} asks for a larger one", True, "Make it larger" in shown and "do it" not in shown)
+os.environ["HOME"] = str(scratch / "stranger")
+code, shown, said = in_terminal("ask", "do it", *ASKING)
+check("a key not in the signers file makes no receipt", (125, ""), (code, said))
+os.environ["HOME"] = str(scratch / "listed")
+
+# --- on the card, where there is no terminal
+
+stub("notify", f'echo "$1" >>{scratch}/notified')
+asked = tr.parse(receipt_of().split("-----BEGIN")[0])
+try:
+    tr.prompt_on_the_card(asked, tr.render(asked), time.time())
+    fail("no answer on the card in time is refused")
+except tr.Refused as why:
+    check("no answer on the card in time is refused, and takes the ask down", ("max did not answer in time", ["raise", "withdraw"]),
+          (str(why), (scratch / "notified").read_text().split()))
+(scratch / "bin/notify").unlink()
+
+# --- running
+
+ARGS = ["a b", "$HOME", "", "it's\n--", "--why"]
+stub("shows", f"exec {sys.executable} -c 'import sys, json; print(json.dumps(sys.argv[1:])); sys.exit(7)' \"$@\"")
+SHOWS = ["shows", *ARGS]
+code, shown, said = in_terminal("run", *ASKING, "--", *SHOWS)
+check("a confirmed command runs with the arguments given, and its exit code is run's", (7, ARGS), (code, json.loads(said)))
+check("max saw it, the file it runs and where", ["program: " + f"{scratch}/bin/shows", f"directory: {os.getcwd()}"[:76]],
+      [row for row in shown.split("\n") if row.startswith(("program", "directory"))])
+check("...as a shell would read it", "command, 2 lines:\n| shows 'a b' '$HOME' '' 'it'\"'\"'s\n| --' --why\n",
+      shown[shown.index("command, "):shown.index("==== that")])
+code, shown, said = in_terminal("run", *ASKING, "--", *SHOWS, answer=lambda shown: b"\x03")
+check("a refused one does not run", (125, ""), (code, said))
+
+# --- verifying
+
+
+def refused(what: str, why: str, receipt: str, *args: str) -> None:
+    code, said = verify(receipt, *args)
+    check(f"{what} is refused, saying so", (125, True), (code, why in said))
+
+
+good = receipt_of(id="1" * 16)
+check("a good receipt is taken", 0, verify(good)[0])
+refused("one used before", "used already", good)
+check("--keep takes it again", 0, verify(good, *SIGNERS, "--keep")[0])
+refused("an altered statement", "altered", receipt_of("send 10").replace("send 10", "send 99"))
+refused("a later expiry", "altered", re.sub(r"expires: 20", "expires: 21", receipt_of(good_for=-60)))
+refused("an expired one", "expired", receipt_of(good_for=-60))
+refused("one of a key not listed", "not in", receipt_of(key="stranger"))
+(scratch / "none").write_text("# no key yet\n")
+refused("one where no key is registered", "no confirmation key", good, "--signers", str(scratch / "none"))
+refused("a text without a signature", "no signature", good.split("-----BEGIN")[0])
+DUMMY = ("--signers", str(FIXTURES / "signers"))
+check("a security key's receipt is taken", 0, verify((FIXTURES / "touched.receipt").read_text(), *DUMMY)[0])
+refused("one it signed without a touch", "without a touch", (FIXTURES / "untouched.receipt").read_text(), *DUMMY)
+
+subprocess.run(["rm", "-r", scratch], check=True)
+finish()

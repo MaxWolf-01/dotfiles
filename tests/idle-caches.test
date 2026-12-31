@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# tier: fast
+# Check the laptop's idle-caches service and timer from the flake, and renew two
+# live stand-in sessions through the real mx/bin/idle-caches, real model-runs,
+# real nix/home/claude-token.sh wrapper and a stand-in claude: one started on the
+# personal login stays on it while `clawd use helferline` is active, one started
+# on the helferline token stays on it after `clawd use personal`, without --env
+# nothing changes, and no token is printed, logged or put on claude's command line.
+# Run it directly; no framework.
+
+set -uo pipefail
+
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+work=$(mktemp -d)
+pids=()
+cleanup() {
+    for p in "${pids[@]}"; do
+        kill "$p" 2>/dev/null || true
+    done
+    wait 2>/dev/null || true
+    rm -rf "$work"
+}
+trap cleanup EXIT
+
+. "$repo/tests/check.sh"
+. "$repo/tests/mx-adapters.sh"
+needs sops age-keygen uv nix jq python3
+
+# --- 1. The flake's service and timer: laptop alone, every 5 min ---
+
+facts='u: {
+    service = u.services.idle-caches or null;
+    timer = u.timers.idle-caches or null;
+  }'
+
+if ! home=$(nix eval --json "$repo#homeConfigurations" \
+        --apply "cs: builtins.mapAttrs (_: c: ($facts) c.config.systemd.user) cs" 2>"$work/nix-errors") ||
+   ! nixos_hosts=$(nix eval --json "$repo#nixosConfigurations" --apply builtins.attrNames 2>"$work/nix-errors"); then
+    fail "the flake's configurations evaluate" "$(tail -20 "$work/nix-errors")"
+    finish
+fi
+
+having=()
+while IFS= read -r host; do
+    [ -n "$host" ] && having+=("$host")
+done < <(jq -r 'to_entries[] | select(.value.service or .value.timer) | .key' <<<"$home")
+
+while IFS= read -r host; do
+    if host_users=$(GIT_SSH_COMMAND="ssh -o BatchMode=yes" nix eval --json "$repo#nixosConfigurations.$host" \
+            --apply "c: builtins.mapAttrs (_: hc: ($facts) hc.systemd.user) (c.config.home-manager.users or { })" \
+            </dev/null 2>"$work/nix-errors"); then
+        while IFS= read -r user; do
+            [ -n "$user" ] && having+=("$host/$user")
+        done < <(jq -r 'to_entries[] | select(.value.service or .value.timer) | .key' <<<"$host_users")
+    else
+        skipped "host $host has no idle-caches unit" "could not evaluate nixosConfigurations.$host"
+    fi
+done < <(jq -r '.[]' <<<"$nixos_hosts")
+
+check "no host but the laptop has the idle-caches service or timer" "zephyrus" "$(printf '%s\n' "${having[@]}" | xargs)"
+
+laptop=$(jq -c .zephyrus <<<"$home")
+if [ "$(jq -r '.service == null or .timer == null' <<<"$laptop")" = true ]; then
+    fail "the laptop has both idle-caches service and timer" "$laptop"
+    finish
+fi
+
+check "the timer fires every 5 minutes" "*:0/5" "$(jq -r '.timer.Timer.OnCalendar' <<<"$laptop")"
+check "the timer is wanted by timers.target" "timers.target" "$(jq -r '.timer.Install.WantedBy | join(" ")' <<<"$laptop")"
+check "the evaluated unit sets no CLAUDE_CODE_OAUTH_TOKEN" "" \
+    "$(grep -o 'CLAUDE_CODE_OAUTH_TOKEN' <<<"$laptop" || true)"
+
+exec_start=$(jq -r '.service.Service.ExecStart | if type == "array" then .[0] else . end' <<<"$laptop")
+unit_path=$(jq -r '.service.Service.Environment | map(select(startswith("PATH="))) | .[0] // "" | sub("^PATH="; "")' <<<"$laptop")
+
+# --- 2. End-to-end renewals through the real wrapper and stand-in claude ---
+
+export UV_CACHE_DIR=$(uv cache dir) UV_PYTHON_INSTALL_DIR=$(uv python dir)
+outer_path=$PATH
+export HOME="$work/home"
+export XDG_STATE_HOME="$work/state"
+export MODEL_RUNS_LOG="$work/model-runs.jsonl"
+. "$repo/tests/claude-accounts.sh"
+accounts_key
+account_token personal personal-token 2027-10-01
+account_token helferline helferline-token 2027-10-01
+
+mkdir -p "$HOME/.local/bin" "$HOME/.claude/sessions" "$HOME/.claude/projects/p" "$work/project"
+cat >"$HOME/.local/bin/claude" <<'STUB'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--standin-session" ]; then
+    printf '%s\t%s\n' "${CLAUDE_CODE_OAUTH_TOKEN-none}" "${CLAUDE_ACCOUNT-none}" >"$2"
+    exec cat
+fi
+cat >/dev/null
+resume=""
+for ((i = 1; i <= $#; i++)); do
+    if [ "${!i}" = "--resume" ]; then
+        j=$((i + 1))
+        resume=${!j}
+    fi
+done
+printf '%s\t%s\t%s\n' "$resume" "${CLAUDE_CODE_OAUTH_TOKEN-none}" "${CLAUDE_ACCOUNT-none}" >>"$RENEWAL_LOG"
+printf '%s\n' "$*" >>"$RENEWAL_ARGV"
+printf '{"type":"result","subtype":"success","session_id":"fork-%s","num_turns":1,"total_cost_usd":0.02,"duration_api_ms":100,"usage":{"input_tokens":2,"cache_read_input_tokens":90000,"cache_creation_input_tokens":50},"model_usage_since_last_result":{"claude-opus-5-6":{"costUSD":0.02}}}\n' "$resume"
+STUB
+chmod +x "$HOME/.local/bin/claude"
+install_claude_wrapper "$HOME/.nix-profile/bin" switch
+
+clawd() { PATH="$repo/bin:$outer_path" command clawd "$@"; }
+
+# Start a stand-in session through the real wrapper so /proc/<pid>/environ holds
+# the exact login the wrapper gave it, then write its registry, transcript and mx record.
+# Sets started_login to "<token>\t<account>" (not called in a subshell, so pids[] tracks it).
+start_session() {
+    local name=$1 ctx=$2
+    local ready="$work/ready-$name" hold="$work/hold-$name"
+    mkfifo "$ready" "$hold"
+    exec {hold_fd}<>"$hold"
+    PATH="$HOME/.nix-profile/bin:$HOME/.local/bin:$outer_path" \
+        RENEWAL_LOG="$work/renewals.tsv" RENEWAL_ARGV="$work/argv.log" \
+        MODEL_RUNS_LOG="$MODEL_RUNS_LOG" XDG_STATE_HOME="$XDG_STATE_HOME" \
+        env -u CLAUDE_CONFIG_DIR -u CLAUDE_CODE_OAUTH_TOKEN -u CLAUDE_ACCOUNT -u CLAUDE_ACCOUNT_SWITCH \
+        claude --standin-session "$ready" <"$hold" >/dev/null 2>&1 &
+    local pid=$!
+    pids+=("$pid")
+    started_login=$(cat "$ready")
+
+    local ago
+    ago=$(python3 -c 'from datetime import UTC, datetime, timedelta; print((datetime.now(UTC) - timedelta(minutes=52)).isoformat())')
+    printf '{"sessionId":"%s","pid":%d,"cwd":"%s","status":"idle","kind":"interactive"}\n' \
+        "$ctx" "$pid" "$work/project" >"$HOME/.claude/sessions/$pid.json"
+    printf '{"type":"assistant","timestamp":"%s","message":{"id":"msg-1","model":"claude-opus-5-6","usage":{"input_tokens":2,"cache_read_input_tokens":90000,"cache_creation_input_tokens":50,"cache_creation":{"ephemeral_1h_input_tokens":50}},"content":[]}}\n' \
+        "$ago" >"$HOME/.claude/projects/p/$ctx.jsonl"
+    PYTHONPATH="$adapters" python3 -B -c '
+import sys, base_harness
+ctx, name, pid, cwd = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+sid = base_harness.new_id()
+base_harness.save({
+    "id": sid, "code": sid[:4], "names": [name],
+    "contexts": [{"id": ctx, "harness": "claude", "since": 0, "why": "started"}],
+    "origin": None, "held": {"pid": pid, "began": "", "pane": "", "context": ctx, "last": 0},
+    "machine": {"host": "", "moves": 0}, "cwd": cwd,
+    "runs_on": {"model": "", "effort": ""}, "context": None,
+})
+' "$ctx" "$name" "$pid" "$work/project"
+}
+
+# Run the evaluated unit's ExecStart (or plain `idle-caches renew` when asked) on the unit's PATH.
+# If a directory in the evaluated PATH is not yet realized in this host's Nix store, report it skipped.
+run_path=$unit_path
+IFS=: read -ra path_dirs <<<"$unit_path"
+for d in "${path_dirs[@]}"; do
+    if [ ! -d "$d" ]; then
+        skipped "the unit's PATH alone runs a pass" "$d is not in this store"
+        run_path="$unit_path:$outer_path"
+        break
+    fi
+done
+mx_root=${adapters%/adapters}
+mapped_exec=${exec_start/\/home\/max\/repos\/github\/MaxWolf-01\/agents\/mx/$mx_root}
+
+run_renew() {
+    local mode=$1
+    rm -f "$XDG_STATE_HOME/mx/idle-caches/open.json" "$work/renewals.tsv" "$work/pass.log"
+    local cmd
+    if [ "$mode" = unit ]; then
+        cmd=$mapped_exec
+    else
+        cmd="$mx_root/bin/idle-caches renew"
+    fi
+    # Split on spaces: ExecStart carries no quoted whitespace.
+    read -ra words <<<"$cmd"
+    env -i HOME="$HOME" XDG_STATE_HOME="$XDG_STATE_HOME" PATH="$run_path" \
+        UV_CACHE_DIR="$UV_CACHE_DIR" UV_PYTHON_INSTALL_DIR="$UV_PYTHON_INSTALL_DIR" \
+        "${words[@]}" >"$work/pass.log" 2>&1
+    local rc=$?
+    cat "$work/pass.log" >>"$work/renew-output.log"
+    for f in "$XDG_STATE_HOME/mx/idle-caches/open.json" "$XDG_STATE_HOME/mx/idle-caches/pauses.jsonl"; do
+        [ -f "$f" ] && cat "$f" >>"$work/state-seen.log"
+    done
+    if [ "$rc" -ne 0 ] || [ ! -s "$work/renewals.tsv" ]; then
+        cat "$work/pass.log" >&2
+        cat "$XDG_STATE_HOME/mx/idle-caches/open.json" >&2 2>/dev/null || true
+    fi
+    return "$rc"
+}
+
+login_for() {
+    [ -f "$work/renewals.tsv" ] || return 0
+    awk -F'\t' -v ctx="$1" '$1 == ctx { print $2 "\t" $3 }' "$work/renewals.tsv"
+}
+
+# Start one session on the personal login, switch to helferline, start a second on the helferline token.
+start_session personal ctx-personal
+check "session 1 starts on the personal profile's own login" $'none\tnone' "$started_login"
+
+clawd use helferline >/dev/null
+start_session helferline ctx-helferline
+check "session 2 starts on the helferline token after clawd use helferline" $'helferline-token\thelferline' "$started_login"
+
+# While clawd use is helferline: unit's renewal keeps session 1 on personal login and session 2 on helferline token.
+run_renew unit
+check "unit's renewal succeeds under clawd use helferline" 0 $?
+check "personal-login session is renewed on its own login while clawd use is helferline" \
+    $'none\tnone' "$(login_for ctx-personal)"
+check "helferline-token session is renewed on the helferline token while clawd use is helferline" \
+    $'helferline-token\thelferline' "$(login_for ctx-helferline)"
+
+# Switch back to personal: unit's renewal keeps session 2 on helferline token and session 1 on personal login.
+clawd use personal >/dev/null
+run_renew unit
+check "unit's renewal succeeds after clawd use personal" 0 $?
+check "helferline-token session is still renewed on the helferline token after clawd use personal" \
+    $'helferline-token\thelferline' "$(login_for ctx-helferline)"
+check "personal-login session is still renewed on its own login after clawd use personal" \
+    $'none\tnone' "$(login_for ctx-personal)"
+
+# Without --env, nothing changed: the wrapper still re-picks the login from clawd use.
+run_renew plain
+check "without --env under clawd use personal, the wrapper still drops the carried token" \
+    $'none\tnone' "$(login_for ctx-helferline)"
+
+clawd use helferline >/dev/null
+run_renew plain
+check "without --env under clawd use helferline, the wrapper still switches the personal session" \
+    $'helferline-token\thelferline' "$(login_for ctx-personal)"
+
+# --- 3. No token is printed, logged, written to state or put on claude's command line ---
+
+checked_files=("$work/renew-output.log" "$work/argv.log" "$MODEL_RUNS_LOG" "$work/state-seen.log")
+missing=""
+for f in "${checked_files[@]}"; do
+    [ -s "$f" ] || missing="$missing $f"
+done
+check "every output, log, state and argv file searched for tokens is non-empty" "" "$missing"
+leaked=$(grep -rnE 'personal-token|helferline-token' "${checked_files[@]}" 2>/dev/null || true)
+check "no token is printed, logged, written to state or put on claude's command line" "" "$leaked"
+
+finish

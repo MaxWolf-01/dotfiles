@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # tier: fast
-# Run the unit's ExecStartPre, as the flake evaluates it for the laptop, on a scratch AppImage and cache directory.
-# Its text is read from the derivation alone, nothing built, and runs on this host's coreutils and findutils.
+# Run the scripts of the laptop's units, as the flake evaluates them, on a scratch AppImage, cache directory, app
+# directory and archive.
+# Their text is read from the derivations alone, nothing built, and runs on this host's coreutils, findutils and jq.
 # Run it directly; no framework.
 #
 # What max relies on: the unpacked tree of a replaced AppImage version is gone once the unit starts again, and the
-# current version's tree, which a launch from the app grid may be running from, is kept.
+# current version's tree, which a launch from the app grid may be running from, is kept. A recording and its transcript
+# are still in the archive once the app has dropped them. Each run is in the job run log, which the overdue watchdog reads.
 
 set -uo pipefail
 
@@ -16,14 +18,33 @@ needs nix jq
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-unit=homeConfigurations.zephyrus.config.systemd.user.services.vibe-typer.Service
-if ! drv=$(nix eval --raw "$repo#$unit.ExecStartPre" \
-        --apply 's: builtins.head (builtins.attrNames (builtins.getContext s))' 2>"$work/errors") ||
-   ! nix derivation show "$drv" 2>>"$work/errors" | jq -er '.. | .structuredAttrs?.text? // empty' \
-        | sed -E 's|/nix/store/[^/ ]+/bin/||g' >"$work/prune"; then
-    fail "the laptop's unit has the ExecStartPre" "$(tail -20 "$work/errors")"
+user=homeConfigurations.zephyrus.config.systemd.user
+if ! nix eval --json "$repo#$user" --apply 'u:
+        let
+          drv = setting: builtins.head (builtins.attrNames (builtins.getContext (toString setting)));
+          keep = u.services.vibe-typer-keep.Service.ExecStart;
+        in {
+          prune = drv u.services.vibe-typer.Service.ExecStartPre;
+          keep = drv keep;
+          keepRuns = toString keep;
+          keepPath = u.paths.vibe-typer-keep;
+        }' >"$work/units" 2>"$work/errors"; then
+    fail "the laptop's units evaluate" "$(tail -20 "$work/errors")"
     finish
 fi
+
+# script <name>: writes the script to $work/<name>, its tools taken from PATH.
+script() {
+    if ! nix derivation show "$(jq -r ".$1" "$work/units")" 2>"$work/errors" \
+            | jq -er '.. | .structuredAttrs?.text? // empty' | sed -E 's|/nix/store/[^/ ]+/bin/||g' >"$work/$1"; then
+        fail "the laptop's $1 script is read" "$(tail -20 "$work/errors")"
+        finish
+    fi
+}
+script prune
+script keep
+# The units run the checkout at ~/.dotfiles.
+sed -i "s|/home/max/.dotfiles/|$repo/|" "$work/keep"
 
 start() { bash "$work/prune" "$work/VibeTyper.AppImage" "$work/cache" 2>&1; }
 
@@ -41,5 +62,64 @@ check "a start finishes quietly" "0 " "$status $said"
 check "...with the older version's tree gone and the current one kept, whole" \
     "$current $current/AppRun app-scratch" "$(cd "$work/cache" && find . -mindepth 1 -maxdepth 2 ! -name usr \
         | sed 's|^\./||' | sort | tr '\n' ' ' | sed 's/ $//')"
+
+check "the archive's unit starts at login and watches the app's list" "paths.target /home/max/.config/vibe-typer/history.json" \
+    "$(jq -r '"\(.keepPath.Install.WantedBy | join(" ")) \(.keepPath.Path.PathChanged)"' "$work/units")"
+check "...and keeps what the app has in max's documents" \
+    "/home/max/.config/vibe-typer /home/max/Documents/dictation/vibe-typer" \
+    "$(jq -r '.keepRuns | split(" ")[1:] | join(" ")' "$work/units")"
+
+app=$work/app archive=$work/archive
+mkdir -p "$app/recordings"
+export RUN_LOG_DIR=$work/runs
+logged() { tail -n 1 "$RUN_LOG_DIR/vibe-typer-keep.jsonl" | jq -r "$1"; }
+keep() { bash "$work/keep" "$app" "$archive" 2>&1; }
+transcripts() { jq -r '"\(.ts) \(.text)"' "$archive/history.jsonl"; }
+
+echo one >"$app/recordings/one.wav"
+echo two >"$app/recordings/two.wav"
+echo '[{"ts": 2, "text": "zwei"}, {"ts": 1, "text": "eins"}]' >"$app/history.json"
+said=$(keep); status=$?
+check "the first run, with no archive yet, finishes quietly" "0 " "$status $said"
+check "...with a recording taking no space of its own while the app has it" "yes" \
+    "$([ "$app/recordings/two.wav" -ef "$archive/recordings/two.wav" ] && echo yes)"
+check "...and in the job run log" "ok" "$(logged .outcome)"
+
+rm "$app/recordings/one.wav"
+echo three >"$app/recordings/three.wav"
+echo '[{"ts": 3, "text": "drei"}, {"ts": 2, "text": "zwei, corrected"}]' >"$app/history.json"
+said=$(keep); status=$?
+check "a run after the app dropped its oldest finishes quietly" "0 " "$status $said"
+check "...with every recording in the archive, the dropped one included" "one three two" \
+    "$(cd "$archive/recordings" && cat -- * | sort | xargs)"
+check "...and every transcript, once each, as the app last had it" \
+    $'1 eins\n2 zwei, corrected\n3 drei' "$(transcripts)"
+
+echo four >"$app/recordings/four.wav"
+echo '[{"ts": 4, "te' >"$app/history.json"
+keep >/dev/null; status=$?
+check "a list the app has only half written fails the run" "yes" "$([ "$status" -ne 0 ] && echo yes)"
+check "...with the new recording kept and no transcript lost" $'four\n1 eins\n2 zwei, corrected\n3 drei' \
+    "$(cat "$archive/recordings/four.wav"; transcripts)"
+check "...and the job run log saying it failed, and on what" "fail yes" \
+    "$(logged '"\(.outcome) \(if .reason | test("parse error") then "yes" else .reason end)"')"
+
+mkdir "$app/moved" && echo five >"$app/moved/five.wav"
+echo '[{"ts": 6, "text": "sechs", "audioFile": null}, {"ts": 5, "text": "fünf", "audioFile": "five"},
+    {"ts": 4, "text": "vier", "audioFile": "four"}]' >"$app/history.json"
+keep >/dev/null; status=$?
+check "a recording that is not where the app keeps them, the newest any entry names, fails the run by name" "yes fail yes" \
+    "$([ "$status" -ne 0 ] && echo yes) $(logged '"\(.outcome) \(if (.reason // "") | test("^five,") then "yes" else .reason end)"')"
+check "...with its transcript kept" $'5 fünf\n6 sechs' "$(transcripts | tail -n 2)"
+
+echo '[{"ts": 6, "text": "sechs", "audioFile": null}, {"ts": 4, "text": "vier", "audioFile": "four"},
+    {"ts": 3, "text": "drei", "audioFile": "gone"}]' >"$app/history.json"
+keep >/dev/null
+check "...and one in the archive finishes it, whatever older one is missing" "ok" "$(logged .outcome)"
+
+rm -r "$archive" && touch "$archive"
+keep >/dev/null
+check "an archive that cannot be written to is in the job run log as a failure" "fail" "$(logged .outcome)"
+check "...one line for each run" 6 "$(wc -l <"$RUN_LOG_DIR/vibe-typer-keep.jsonl")"
 
 finish

@@ -28,6 +28,7 @@ if [ -z "$playlist_file" ] || [ -z "$output_dir" ]; then
     echo "Example: https://youtube.com/playlist?list=XXX|audio|MusicPlaylist"
     exit 1
 fi
+[ -n "${RUN_LOG_OUTPUT:-}" ] || exec "$run_log_bin" exec youtube-download -- "$0" "$@"
 
 if [ ! -f "$playlist_file" ]; then
     echo "Playlist file not found: $playlist_file"
@@ -42,14 +43,12 @@ if ! command -v yt-dlp &> /dev/null; then
     exit 1
 fi
 
-# Create log directory and per-run summary log
-log_dir="$HOME/logs/youtube"
-mkdir -p "$log_dir"
-summary_log="$log_dir/run_$(date +%Y%m%d_%H%M%S).log"
+playlist_output=$(mktemp)
+trap 'rm -f "$playlist_output"' EXIT
 
-echo "=== YouTube Download - $(date) ===" | tee -a "$summary_log"
-echo "Output dir: $output_dir" | tee -a "$summary_log"
-echo "" | tee -a "$summary_log"
+echo "=== YouTube Download - $(date) ==="
+echo "Output dir: $output_dir"
+echo ""
 
 # Process each playlist
 all_downloaded_titles=()
@@ -92,13 +91,11 @@ while IFS='|' read -r url format name; do
     fi
     cmd+=("$url")
 
-    log_file="$log_dir/${name}_$(date +%Y%m%d_%H%M%S).log"
+    echo "Downloading $name..."
+    "${cmd[@]}" 2>&1 | tee "$playlist_output" >> "$RUN_LOG_OUTPUT"
+    exit_code=${PIPESTATUS[0]}
 
-    echo "Downloading $name..." | tee -a "$summary_log"
-    "${cmd[@]}" > "$log_file" 2>&1
-    exit_code=$?
-
-    # Parse log for downloaded videos and errors
+    # Parse its output for downloaded videos and errors
     downloaded_titles=()
     pl_error_unavailable=0
     pl_error_copyright=0
@@ -130,7 +127,7 @@ while IFS='|' read -r url format name; do
         elif [[ "$line" =~ ^ERROR: ]]; then
             ((pl_error_other++))
         fi
-    done < "$log_file"
+    done < "$playlist_output"
 
     # Cross-reference error video IDs with archive.txt
     pl_errors_archived=0
@@ -163,16 +160,16 @@ while IFS='|' read -r url format name; do
 
     if [ "$is_failure" = true ]; then
         failed_playlists+=("$name")
-        echo "  Failed (exit code: $exit_code)" | tee -a "$summary_log"
+        echo "  Failed (exit code: $exit_code)"
     else
         if [ ${#downloaded_titles[@]} -gt 0 ]; then
-            echo "  Downloaded ${#downloaded_titles[@]} video(s)" | tee -a "$summary_log"
+            echo "  Downloaded ${#downloaded_titles[@]} video(s)"
             all_downloaded_titles+=("${downloaded_titles[@]}")
         else
-            echo "  No new videos" | tee -a "$summary_log"
+            echo "  No new videos"
         fi
         if [ ${#pl_error_ids[@]} -gt 0 ]; then
-            echo "  Errors: ${#pl_error_ids[@]} videos (${pl_errors_archived} archived, ${pl_errors_lost} never captured)" | tee -a "$summary_log"
+            echo "  Errors: ${#pl_error_ids[@]} videos (${pl_errors_archived} archived, ${pl_errors_lost} never captured)"
         fi
     fi
 
@@ -186,28 +183,27 @@ while IFS='|' read -r url format name; do
 done < "$playlist_file"
 
 # Write the run summary
-echo "" | tee -a "$summary_log"
-echo "=== Summary ===" | tee -a "$summary_log"
-echo "Total downloaded: ${#all_downloaded_titles[@]}" | tee -a "$summary_log"
+echo ""
+echo "=== Summary ==="
+echo "Total downloaded: ${#all_downloaded_titles[@]}"
 if [ ${#all_downloaded_titles[@]} -gt 0 ]; then
-    echo "Downloaded videos:" | tee -a "$summary_log"
-    printf '  - %s\n' "${all_downloaded_titles[@]}" | tee -a "$summary_log"
+    echo "Downloaded videos:"
+    printf '  - %s\n' "${all_downloaded_titles[@]}"
 fi
 
 error_count=$((total_error_unavailable + total_error_copyright + total_error_deleted + total_error_other))
 if [ $error_count -gt 0 ]; then
-    echo "Errors encountered:" | tee -a "$summary_log"
-    [ $total_error_unavailable -gt 0 ] && echo "  - Unavailable: $total_error_unavailable" | tee -a "$summary_log"
-    [ $total_error_copyright -gt 0 ] && echo "  - Copyright: $total_error_copyright" | tee -a "$summary_log"
-    [ $total_error_deleted -gt 0 ] && echo "  - Deleted/Removed: $total_error_deleted" | tee -a "$summary_log"
-    [ $total_error_other -gt 0 ] && echo "  - Other: $total_error_other" | tee -a "$summary_log"
-    echo "  Never captured: ${total_errors_lost}" | tee -a "$summary_log"
+    echo "Errors encountered:"
+    [ $total_error_unavailable -gt 0 ] && echo "  - Unavailable: $total_error_unavailable"
+    [ $total_error_copyright -gt 0 ] && echo "  - Copyright: $total_error_copyright"
+    [ $total_error_deleted -gt 0 ] && echo "  - Deleted/Removed: $total_error_deleted"
+    [ $total_error_other -gt 0 ] && echo "  - Other: $total_error_other"
+    echo "  Never captured: ${total_errors_lost}"
 fi
 
 if [ ${#failed_playlists[@]} -gt 0 ]; then
-    echo "Failed playlists: ${failed_playlists[*]}" | tee -a "$summary_log"
+    echo "Failed playlists: ${failed_playlists[*]}"
 fi
-echo "Log: $summary_log" | tee -a "$summary_log"
 
 # "gone" is the expected attrition — videos YouTube no longer serves. Whether
 # that cost us anything is `never_captured`: the ones we never had a copy of.
@@ -217,7 +213,6 @@ stats=$(jq -n \
     --argjson errors_other "$total_error_other" \
     --argjson already_archived "$total_errors_archived" \
     --argjson never_captured "$total_errors_lost" \
-    --arg log "$summary_log" \
     --args '$ARGS.named + {playlists_failed: $ARGS.positional}' \
     -- "${failed_playlists[@]}")
 

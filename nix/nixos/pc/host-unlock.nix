@@ -2,7 +2,7 @@
 # secrets `hosts unlock pc` (mx's) sends from zephylux, one per ssh call, on
 # stdin: the age key (decrypted to tmpfs), the SSH key's passphrase (the key
 # goes into the agent), the passphrases of the encrypted ZFS datasets, and the
-# key of Jarvis's disk (./jarvis-vm.nix).
+# keys of lifelog's volume (./lifelog.nix) and of Jarvis's disk (./jarvis-vm.nix).
 # Without it they wait for max's first login (secrets/zshrc) and `zfs-unlock`,
 # and the backups that need them skip until then.
 { config, pkgs, lib, ... }:
@@ -55,6 +55,9 @@ let
         zfs)
           sudo /run/current-system/sw/bin/host-unlock-zfs "''${2:-}"
           ;;
+        lifelog)
+          sudo /run/current-system/sw/bin/lifelog-volume unlock
+          ;;
         jarvis)
           sudo /run/current-system/sw/bin/jarvis-vm unlock
           ;;
@@ -63,7 +66,7 @@ let
           echo "pc: unlocked, sessions resuming, backups catching up"
           ;;
         *)
-          echo "usage: host-unlock-receive age-key|ssh-key|zfs <dataset>|jarvis|finish, the secret on stdin" >&2
+          echo "usage: host-unlock-receive age-key|ssh-key|zfs <dataset>|lifelog|jarvis|finish, the secret on stdin" >&2
           exit 2
           ;;
       esac

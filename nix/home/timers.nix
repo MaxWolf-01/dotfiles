@@ -7,20 +7,11 @@ let
   secrets = "${dotfiles}/secrets";
 
   backupPath = lib.makeBinPath (with pkgs; [
-    bash coreutils gnused gnugrep restic openssh sops curl jq age
+    bash coreutils gnused gnugrep restic openssh sops curl jq zstd age
   ]);
 
   ytCookiePath = lib.makeBinPath (with pkgs; [
-    bash coreutils yt-dlp openssh
-  ]);
-
-  # uv runs lifelog for the collectors' last runs jarvis-sync ships, and the
-  # `clawd quota` report it ships; jq because bin/run-log builds its line with it;
-  # antigravity-cli for agy's plan in that report;
-  # sops and gnugrep for with-secrets, which it reads its org keys through;
-  # util-linux for the flock it copies the lifelog folder under, google-health-collect's lock.
-  syncPath = lib.makeBinPath (with pkgs; [
-    bash coreutils rsync openssh uv jq curl sops gnugrep util-linux antigravity-cli
+    bash coreutils yt-dlp openssh jq # jq: bin/run-log builds its line with it
   ]);
 
   mirrorPath = lib.makeBinPath (with pkgs; [
@@ -43,25 +34,14 @@ let
     bash coreutils uv jq
   ]);
 
+  # nodejs for npm, which clears its own index; jq for bin/run-log.
+  staleCachesPath = lib.makeBinPath (with pkgs; [
+    bash coreutils findutils gawk gnugrep gnused jq nodejs
+  ]);
+
   # In a unit that runs claude: its profile's own login, whichever account `clawd use`
   # switched the personal profile's sessions to (nix/home/claude-token.sh).
   ownLogin = "CLAUDE_ACCOUNT_SWITCH=ignore";
-
-  # The retros' units: claude for the retro's stages, uv for its scripts, jq for both run logs.
-  retroPath = "${home}/.nix-profile/bin:${home}/.claude/local:${home}/.local/bin:/usr/local/bin:/usr/bin:/bin";
-
-  # Whether the retros' stages run on a free worker host of the personal account, reached with the ssh
-  # agent's key, instead of on this laptop (`retro --help`, --place).
-  placeRetros = false;
-  retroEnv = [ "PATH=${retroPath}${lib.optionalString placeRetros ":${agents}/mx/bin"}" ownLogin ] # `hosts`
-    ++ lib.optional placeRetros "SSH_AUTH_SOCK=${sshAuthSock}";
-  placed = lib.optionalString placeRetros " --place personal";
-
-  # The repos ./repo-retros lists, read when this module is built, so a change to the list reaches
-  # the timeout on the next switch; workflow-retro reads the list itself at each run.
-  repoRetros = builtins.filter (line: line != "")
-    (map (line: lib.trim (builtins.head (lib.splitString "#" line)))
-      (lib.splitString "\n" (builtins.readFile ./repo-retros)));
 
   # bin/slack-archive is a uv script that drives slackdump; jq for bin/run-log.
   slackPath = lib.makeBinPath (with pkgs; [
@@ -82,71 +62,11 @@ let
     bash coreutils uv jq git fd
   ]);
 
-  # with-secrets runs sops exec-env for the feeds, and the collector sops for the
-  # service account's key; jq for bin/run-log.
-  calendarPath = lib.makeBinPath (with pkgs; [
-    bash coreutils uv sops jq
-  ]);
-
-  # with-secrets runs sops exec-env for the JKU login; kusss and moodle are uv
-  # scripts; jq for bin/run-log.
-  jkuPath = lib.makeBinPath (with pkgs; [
-    bash coreutils uv sops jq
-  ]);
-
-  # with-secrets runs sops exec-env for the Enable Banking application's id, and
-  # the collector sops for its private key; jq for bin/run-log.
-  erstePath = lib.makeBinPath (with pkgs; [
-    bash coreutils uv sops jq
-  ]);
-
-  # google-health-collect sops-decrypts its OAuth client and refresh token, and is
-  # a uv script; jq for bin/run-log.
-  googleHealthPath = lib.makeBinPath (with pkgs; [
-    bash coreutils uv sops jq
-  ]);
-
-  # with-secrets runs sops exec-env for the WakaTime app's id and secret, which
-  # renew wakatime-sync's token; jq for bin/run-log.
-  wakatimePath = lib.makeBinPath (with pkgs; [
-    bash coreutils uv sops jq
-  ]);
-
-  # bin/whatsapp-chat is a uv script; ssh and rsync reach the phone, sops opens the
-  # backup key; jq for bin/run-log.
-  whatsappPath = lib.makeBinPath (with pkgs; [
-    bash coreutils uv openssh rsync sops jq
-  ]);
-
-  # phone-usage-collect and qingping-pull are uv scripts, picture-index-pull a
-  # bash one; ssh and rsync reach the phone and pc; jq for bin/run-log.
-  phoneUsagePath = lib.makeBinPath (with pkgs; [
-    bash coreutils uv openssh rsync jq
-  ]);
-
-  # locations-collect is a uv script; with-secrets runs sops exec-env for the endpoint's
-  # read token; jq for bin/run-log.
-  locationsPath = lib.makeBinPath (with pkgs; [
-    bash coreutils uv sops jq
-  ]);
-
-  # sops for the Bridge password, uv for lifelog's header index, jq for bin/run-log.
-  mailPath = lib.makeBinPath (with pkgs; [
-    bash coreutils isync notmuch sops uv jq
-  ]);
-
-  # bin/officebuddy-invoice is a uv script reading the mail with notmuch and the
-  # PDF with pdftotext; bin/alert-send sends with curl, its token from sops, and
-  # sed escapes the HTML body; jq for bin/run-log.
-  invoicePath = lib.makeBinPath (with pkgs; [
-    bash coreutils gnused uv notmuch poppler-utils curl sops jq
-  ]);
-
-  # The instagram-saves unit: ssh and rsync carry its store to and from pc, uv
-  # runs the script, jq builds bin/run-log's line, sops, curl and sed are what
-  # bin/alert-send needs.
+  # The instagram-saves unit: ssh and rsync carry its store to and from pc, grep
+  # picks the ledger lines pc lacks, uv runs the script, jq builds bin/run-log's
+  # line, sops, curl and sed are what bin/alert-send needs.
   instagramPath = lib.makeBinPath (with pkgs; [
-    bash coreutils openssh rsync uv jq sops curl gnused
+    bash coreutils gnugrep openssh rsync uv jq sops curl gnused
   ]);
 
   # hv fetch is node running the hypervisor's own TypeScript, and ssh with the
@@ -176,7 +96,6 @@ in
   systemd.user.services.working-rsyncnet = {
     Unit = {
       Description = "Restic backup to rsync.net (working data)";
-      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
       Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
@@ -201,7 +120,6 @@ in
   systemd.user.services.working-pc = {
     Unit = {
       Description = "Restic backup to PC (working data)";
-      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
       Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
@@ -226,7 +144,6 @@ in
   systemd.user.services.working-xmg19 = {
     Unit = {
       Description = "Restic backup to xmg19 (working data)";
-      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
       Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
@@ -264,7 +181,8 @@ in
   # 63 hours of the one before, inside the shortest bound, yapit's three days.
   # TimeoutStartSec is the backstop on a wait that never returns, past the
   # hold's 36 hours, which counts suspended time and so outlasts any awake
-  # stretch inside it. keep-old as on the backups, so a switch never waits on it.
+  # stretch inside it. It sets keep-old itself, because timer-keep-old.nix
+  # covers only units a timer starts directly.
   systemd.user.services.backup-wait-idle = {
     Unit = {
       Description = "Wait until the laptop is idle, for the backups";
@@ -283,7 +201,6 @@ in
   systemd.user.services.yapit-rsyncnet = {
     Unit = {
       Description = "Restic backup to rsync.net (yapit prod via SSHFS)";
-      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
       Wants = [ "network-online.target" "ssh-agent.service" "backup-wait-idle.service" ];
     };
@@ -319,9 +236,9 @@ in
   # This target becomes active only once every backup it pulled in has ended,
   # as a target waits on what it wants, and StopWhenUnneeded stops it then (no
   # unit wants it), so a switch never finds it active. Each backup it lists
-  # carries X-SwitchMethod=keep-old, so a switch lets a running one finish
-  # rather than stop it, start it again and wait on it; a changed backup applies
-  # from its next run.
+  # gets X-SwitchMethod=keep-old from ./timer-keep-old.nix, so a switch lets a
+  # running one finish rather than stop it, start it again and wait on it; a
+  # changed backup applies from its next run.
 
   systemd.user.targets.backup-catchup = {
     Unit = {
@@ -334,6 +251,29 @@ in
         "yapit-rsyncnet.service"
       ];
     };
+  };
+
+  # --- uv's and npm's caches ---
+
+  systemd.user.services.stale-caches = {
+    Unit.Description = "Clear what nothing used lately from uv's and npm's caches";
+    Service = {
+      Type = "oneshot";
+      # oneshot has no start timeout of its own, and a hung run would make every later firing a silent no-op.
+      TimeoutStartSec = "2h";
+      Environment = [ "PATH=${staleCachesPath}" ];
+      ExecStart = "${dotfiles}/bin/stale-caches --record";
+      # Nice ranks a process only inside its own unit; CPUWeight ranks the unit among the others.
+      Nice = 19;
+      CPUWeight = "idle";
+      IOSchedulingClass = "idle";
+    };
+  };
+
+  systemd.user.timers.stale-caches = {
+    Unit.Description = "Clear uv's and npm's caches, weekly";
+    Timer = { OnCalendar = "weekly"; Persistent = true; };
+    Install.WantedBy = [ "timers.target" ];
   };
 
   # --- YouTube cookie export → PC ---
@@ -354,6 +294,7 @@ in
         set -uo pipefail
         tmp=$(mktemp)
         trap "rm -f $tmp" EXIT
+        log() { ${dotfiles}/bin/run-log youtube-cookies-export "$@"; }
 
         # Seed with Netscape header (yt-dlp reads before writing)
         echo "# Netscape HTTP Cookie File" > "$tmp"
@@ -364,12 +305,16 @@ in
           --skip-download "https://www.youtube.com/watch?v=jNQXAC9IVRw" >/dev/null 2>&1 || true
 
         # Verify cookies were written, then push to PC
-        if [ "$(wc -l < "$tmp")" -gt 10 ]; then
-          scp -q "$tmp" pc:/home/max/.local/secrets/youtube-cookies.txt
-        else
+        if [ "$(wc -l < "$tmp")" -le 10 ]; then
           echo "Cookie export produced no data" >&2
+          log fail --reason "yt-dlp exported no cookies from Firefox"
           exit 1
         fi
+        if ! scp -q "$tmp" pc:/home/max/.local/secrets/youtube-cookies.txt; then
+          log fail --reason "copying the cookies to pc failed"
+          exit 1
+        fi
+        log ok
       '';
     };
   };
@@ -523,41 +468,6 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
-  # --- Retros ---
-  # mx's retros, run from the agents repo's checkout and checked every night: the workflow retro,
-  # of the agents repo and every Claude Code session, then the repo retro of each repo on
-  # ./repo-retros, one after another, each only when `retro --help`'s --after-merges says it is due.
-  # `workflow-retro --help`, in mx's services/, says what each records. Persistent: a laptop asleep at 02:00 checks on
-  # waking. The repo retros wait for the workflow retro to end.
-  # Both are oneshots, which have no start timeout by default, so a wedged run would leave the unit
-  # activating and every later night a silent no-op. On TERM the retro gives its stage a minute to
-  # end and then logs. The default 90s stop timeout would cut that short and lose the job run log
-  # line, hence 3min.
-
-  systemd.user.services.workflow-retro = {
-    Unit = {
-      Description = "Workflow retro, when it is due";
-      After = [ "network-online.target" ];
-      Wants = [ "network-online.target" ];
-    };
-    Service = {
-      Type = "oneshot";
-      TimeoutStartSec = "12h"; # a real run takes an hour or two
-      TimeoutStopSec = "3min";
-      Environment = retroEnv;
-      ExecStart = "${agents}/mx/services/workflow-retro --run-log ${dotfiles}/bin/run-log ${agents}${placed}";
-    };
-  };
-
-  systemd.user.timers.workflow-retro = {
-    Unit.Description = "Workflow retro check (nightly 02:00)";
-    Timer = {
-      OnCalendar = "*-*-* 02:00:00";
-      Persistent = true;
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
   # The weekly flake lock bump: bin/update-review builds every host with it and
   # has Claude rate it; the update dot shows the rating, and max applies it.
   # nix from the system profile, the claude wrapper from ~/.nix-profile (ownLogin),
@@ -590,25 +500,31 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
-  systemd.user.services.repo-retros = {
+  # What the agents' hours were for: Sonnet sorts a sample (`sort-purposes --help`), here because this host holds every
+  # machine's transcripts (sessionCopies.workerHosts). The hub's homepage starts the same unit at a press, and systemd
+  # starts no unit twice at once.
+  systemd.user.services.sort-purposes = {
     Unit = {
-      Description = "Repo retros, each when it is due";
-      After = [ "network-online.target" "workflow-retro.service" ];
+      Description = "Sort a sample of the agents' hours by purpose";
+      After = [ "network-online.target" ];
       Wants = [ "network-online.target" ];
     };
     Service = {
       Type = "oneshot";
-      TimeoutStartSec = "${toString ((if placeRetros then 4 else 2) * builtins.length repoRetros)}h"; # up to two hours a repo, and two more waiting for a worker host
-      TimeoutStopSec = "3min";
-      Environment = retroEnv;
-      ExecStart = "${agents}/mx/services/workflow-retro --run-log ${dotfiles}/bin/run-log --repos ${dotfiles}/nix/home/repo-retros ${agents}${placed}";
+      TimeoutStartSec = "30min"; # a oneshot has none of its own, and a hung one would hold the button
+      Nice = 10;
+      Environment = [
+        "PATH=${home}/.nix-profile/bin:${home}/repos/github/MaxWolf-01/agents/mx/bin:${home}/.local/bin:/run/current-system/sw/bin:/usr/bin:/bin"
+        ownLogin
+      ];
+      ExecStart = "${dotfiles}/bin/sort-purposes --record";
     };
   };
 
-  systemd.user.timers.repo-retros = {
-    Unit.Description = "Repo retro checks (nightly 02:00)";
+  systemd.user.timers.sort-purposes = {
+    Unit.Description = "Sort a sample of the agents' hours by purpose (Mondays 06:00)";
     Timer = {
-      OnCalendar = "*-*-* 02:00:00";
+      OnCalendar = "Mon *-*-* 06:00:00";
       Persistent = true;
     };
     Install.WantedBy = [ "timers.target" ];
@@ -717,157 +633,6 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
-  # --- Calendars → the lifelog record ---
-  # What it reads and records: secrets/scripts/calendar-collect --help. with-secrets
-  # puts the three feeds' addresses into its environment; the collector decrypts the
-  # service account's key itself.
-
-  systemd.user.services.calendar-collect = {
-    Unit = {
-      Description = "Record the events of max's calendar feeds and Jarvis's calendars";
-      After = [ "network-online.target" ];
-      Wants = [ "network-online.target" ];
-    };
-    Service = {
-      Type = "oneshot";
-      Environment = [
-        "PATH=${calendarPath}"
-      ];
-      ExecStart = "${dotfiles}/bin/with-secrets gcal,kusss,moodle ${secrets}/scripts/calendar-collect --record";
-      # oneshot has no start timeout of its own; a hung run would leave every later
-      # firing a silent no-op.
-      TimeoutStartSec = "10min";
-    };
-  };
-
-  systemd.user.timers.calendar-collect = {
-    Unit.Description = "Calendars collection (every 3 hours)";
-    Timer = {
-      # Ten to: the hourly uv jobs have the hour, ten and twenty past, twenty to
-      # and quarter to, and each resolves a uv environment on a laptop that has
-      # just woken up.
-      OnCalendar = "00/3:50:00";
-      Persistent = true;
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
-  # --- KUSSS and Moodle → the lifelog record ---
-  # What it reads, records and counts as a failed run: secrets/scripts/jku-collect --help.
-
-  systemd.user.services.jku-collect = {
-    Unit = {
-      Description = "Read max's KUSSS and Moodle into the lifelog record";
-      After = [ "network-online.target" ];
-      Wants = [ "network-online.target" ];
-    };
-    Service = {
-      Type = "oneshot";
-      Environment = [
-        "PATH=${jkuPath}"
-      ];
-      ExecStart = "${dotfiles}/bin/with-secrets jku ${secrets}/scripts/jku-collect --record";
-      # jku-collect's own budgets add up to 155 min (KUSSS_BUDGET 5, MOODLE_FIRST_BUDGET
-      # 150); the rest is for the collector itself hanging.
-      TimeoutStartSec = "165min";
-    };
-  };
-
-  systemd.user.timers.jku-collect = {
-    Unit.Description = "KUSSS and Moodle collection (every 3 hours)";
-    Timer = {
-      # Ten to, in the hours between calendar-collect's, which signs in to neither
-      # but reads the KUSSS and Moodle feeds.
-      OnCalendar = "01/3:50:00";
-      Persistent = true;
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
-  # --- Erste bookings → the lifelog record ---
-  # What it reads, records and counts as a failed run: secrets/scripts/erste-collect --help.
-
-  systemd.user.services.erste-collect = {
-    Unit = {
-      Description = "Read max's Erste account through Enable Banking into the lifelog record";
-      After = [ "network-online.target" ];
-      Wants = [ "network-online.target" ];
-    };
-    Service = {
-      Type = "oneshot";
-      Environment = [
-        "PATH=${erstePath}"
-      ];
-      ExecStart = "${dotfiles}/bin/with-secrets enable-banking ${secrets}/scripts/erste-collect fetch";
-      # A read is a few pages, each answered in seconds; a run this long has hung.
-      TimeoutStartSec = "10min";
-    };
-  };
-
-  systemd.user.timers.erste-collect = {
-    # Twice leaves two of the bank's four daily reads without max present for a
-    # read by hand; erste-collect itself refuses a fifth.
-    Unit.Description = "Erste collection (twice a day)";
-    Timer = {
-      # Ten to, in hours neither calendar-collect nor jku-collect takes.
-      OnCalendar = "08,20:50:00";
-      Persistent = true;
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
-  # --- Google Health → google-health.duckdb ---
-  # The watch's data from the Google Health API, every type at native grain. What a
-  # run reads and replaces: secrets/scripts/google-health-collect --help.
-
-  systemd.user.services.google-health-collect = {
-    Unit = {
-      Description = "Read the watch's data from the Google Health API into the lifelog store";
-      After = [ "network-online.target" ];
-      Wants = [ "network-online.target" ];
-    };
-    Service = {
-      Type = "oneshot";
-      Environment = [
-        "PATH=${googleHealthPath}"
-      ];
-      ExecStart = "${secrets}/scripts/google-health-collect fetch";
-      # Three days are about 140 requests, a minute at the API's pace; a fetch after
-      # the laptop was off for weeks reads every day since, some minutes more.
-      TimeoutStartSec = "1h";
-      Nice = 10;
-    };
-  };
-
-  systemd.user.timers.google-health-collect = {
-    Unit.Description = "Google Health collection (hourly)";
-    Timer = {
-      # Done ahead of jarvis-sync's :35, which ships the store. When both start at once
-      # after a wake, jarvis-sync waits for the collector's lock between two days' writes.
-      OnCalendar = "*:32:00";
-      Persistent = true;
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
-  # --- Browsing-time dashboard (localhost + tailnet, port 8930) ---
-
-  systemd.user.services.browsing-dash = {
-    Unit = {
-      Description = "Live browsing-time dashboard";
-      After = [ "network-online.target" ];
-      Wants = [ "network-online.target" ];
-    };
-    Service = {
-      # uv via nix-profile; tailscale is the Ubuntu system package in /usr/bin
-      Environment = [ "PATH=${home}/.nix-profile/bin:${home}/.local/bin:/usr/bin:/bin" ];
-      ExecStart = "${secrets}/scripts/browsing-dash";
-      Restart = "on-failure";
-      RestartSec = "30s";
-    };
-    Install.WantedBy = [ "default.target" ];
-  };
-
   # --- YouTube watch history → browsing archive ---
 
   systemd.user.services.yt-watch-collect = {
@@ -887,275 +652,6 @@ in
     Unit.Description = "Daily YouTube watch history collection";
     Timer = {
       OnCalendar = "*-*-* 12:30:00";
-      Persistent = true;
-      RandomizedDelaySec = "10m";
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
-  # --- WakaTime heartbeats → ~/data/wakatime ---
-  # The local copy of every heartbeat; why it exists is in bin/wakatime-sync.
-  # Early morning so the day just ended is complete, and the run re-fetches the
-  # last three days for heartbeats plugins delivered late.
-
-  systemd.user.services.wakatime-sync = {
-    Unit = {
-      Description = "Mirror WakaTime heartbeats into per-day files";
-      After = [ "network-online.target" ];
-      Wants = [ "network-online.target" ];
-    };
-    Service = {
-      Type = "oneshot";
-      Environment = [
-        "PATH=${wakatimePath}"
-      ];
-      ExecStart = "${dotfiles}/bin/with-secrets wakatime-lifelog-sync-oauth-app ${dotfiles}/bin/wakatime-sync --record";
-      TimeoutStartSec = "30min";
-    };
-  };
-
-  systemd.user.timers.wakatime-sync = {
-    Unit.Description = "Daily WakaTime heartbeat mirror";
-    Timer = {
-      OnCalendar = "*-*-* 03:30:00";
-      Persistent = true;
-      RandomizedDelaySec = "10m";
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
-  # --- Proton mailbox → ~/data/proton-mail ---
-  # What it pulls and how: nix/home/proton-mail.nix. Every 15 minutes because
-  # agents read the local copy, and a run with nothing new takes seconds.
-
-  systemd.user.services.proton-mail-mirror = {
-    Unit = {
-      Description = "Pull the Proton mailbox into a local Maildir";
-      After = [ "protonmail-bridge.service" ];
-    };
-    Service = {
-      Type = "oneshot";
-      # /usr/bin for systemctl, which asks whether Bridge is up
-      Environment = [ "PATH=${mailPath}:/usr/bin:/bin" ];
-      ExecStart = "${dotfiles}/bin/proton-mail-mirror";
-      # The first run pulls the whole mailbox; later ones take seconds. oneshot
-      # has no start timeout of its own, and a hung run would make every later
-      # firing a silent no-op.
-      TimeoutStartSec = "2h";
-      Nice = 10;
-      IOSchedulingClass = "idle";
-    };
-  };
-
-  systemd.user.timers.proton-mail-mirror = {
-    Unit.Description = "Proton mail mirror (every 15 min)";
-    Timer = {
-      OnCalendar = "*:07/15";
-      Persistent = true;
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
-  # --- WhatsApp backup → ~/data/whatsapp ---
-  # The phone's newest full backup and the daily increments since, decrypted and
-  # merged on the laptop, for whatsapp-chat and lifelog's whatsapp view; jarvis-sync
-  # ships it. What a run does: `whatsapp-chat --help`.
-  # Hourly, ahead of jarvis-sync's :05: WhatsApp backs up once a day, and a run with
-  # nothing new copies and writes nothing.
-
-  systemd.user.services.whatsapp-mirror = {
-    Unit = {
-      Description = "Mirror the phone's WhatsApp backup, decrypted, into ~/data/whatsapp";
-      After = [ "network-online.target" ];
-      Wants = [ "network-online.target" ];
-    };
-    Service = {
-      Type = "oneshot";
-      Environment = [
-        "PATH=${whatsappPath}"
-        "SSH_AUTH_SOCK=${sshAuthSock}"
-      ];
-      ExecStart = "${dotfiles}/bin/whatsapp-chat mirror --record";
-      # Copying 100 MB from the phone over a slow link can take minutes; a hung
-      # oneshot would make every later firing a silent no-op.
-      TimeoutStartSec = "30m";
-      Nice = 10;
-      IOSchedulingClass = "idle";
-    };
-  };
-
-  systemd.user.timers.whatsapp-mirror = {
-    Unit.Description = "WhatsApp backup mirror (hourly)";
-    Timer = {
-      OnCalendar = "*:00";
-      Persistent = true;
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
-  # --- Phone app usage → the lifelog record ---
-  # ActivityWatch's sync folder, pulled from the phone the way whatsapp-mirror
-  # pulls its backup. What a run records, and what counts as a skip or a fail:
-  # `phone-usage-collect --help`.
-  # Five to the hour: ahead of jarvis-sync's :05, and clear of the other hourly
-  # jobs' minutes.
-
-  systemd.user.services.phone-usage-collect = {
-    Unit = {
-      Description = "Record the phone's app sessions and unlocks from ActivityWatch";
-      After = [ "network-online.target" ];
-      Wants = [ "network-online.target" ];
-    };
-    Service = {
-      Type = "oneshot";
-      Environment = [
-        "PATH=${phoneUsagePath}"
-        "SSH_AUTH_SOCK=${sshAuthSock}"
-      ];
-      ExecStart = "${secrets}/scripts/phone-usage-collect pull --record";
-      # A hung oneshot would make every later firing a silent no-op.
-      TimeoutStartSec = "10min";
-      Nice = 10;
-      IOSchedulingClass = "idle";
-    };
-  };
-
-  systemd.user.timers.phone-usage-collect = {
-    Unit.Description = "Phone usage collection (hourly)";
-    Timer = {
-      OnCalendar = "*:55:00";
-      Persistent = true;
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
-  # --- Location fixes → the lifelog record ---
-  # Every fix the location endpoint (secrets/location-endpoint) stored since the last
-  # pull. What a run records, and what counts as a skip or a fail:
-  # `locations-collect --help`. Fifty-two past: ahead of jarvis-sync's :05, and on a
-  # minute no other job takes.
-
-  systemd.user.services.locations-collect = {
-    Unit = {
-      Description = "Record the location endpoint's new fixes into the lifelog store";
-      After = [ "network-online.target" ];
-      Wants = [ "network-online.target" ];
-    };
-    Service = {
-      Type = "oneshot";
-      Environment = [ "PATH=${locationsPath}" ];
-      ExecStart = "${dotfiles}/bin/with-secrets location ${secrets}/scripts/locations-collect pull --record";
-      # A pull is a page per thousand fixes, each answered in seconds; a run this long has hung.
-      TimeoutStartSec = "10min";
-      Nice = 10;
-      IOSchedulingClass = "idle";
-    };
-  };
-
-  systemd.user.timers.locations-collect = {
-    Unit.Description = "Location fixes collection (hourly)";
-    Timer = {
-      OnCalendar = "*:52:00";
-      Persistent = true;
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
-  # --- The flat's air → the lifelog record ---
-  # The air monitor's readings pc holds, the broker's frames (../nixos/pc/qingping.nix)
-  # and what qingping-cloud-collect read from Qingping's cloud (qingping-cloud.nix),
-  # copied whole; what a run records, and what counts as a skip or a fail:
-  # `qingping-pull --help`. Forty-eight past: ahead of jarvis-sync's :05, and on a
-  # minute no other job takes.
-
-  systemd.user.services.qingping-pull = {
-    Unit = {
-      Description = "Copy the air monitor's readings from pc";
-      After = [ "network-online.target" ];
-      Wants = [ "network-online.target" ];
-    };
-    Service = {
-      Type = "oneshot";
-      Environment = [
-        "PATH=${phoneUsagePath}"
-        "SSH_AUTH_SOCK=${sshAuthSock}"
-      ];
-      ExecStart = "${secrets}/scripts/qingping-pull --record";
-      # A hung oneshot would make every later firing a silent no-op.
-      TimeoutStartSec = "10min";
-      Nice = 10;
-      IOSchedulingClass = "idle";
-    };
-  };
-
-  systemd.user.timers.qingping-pull = {
-    Unit.Description = "Air monitor readings from pc (hourly)";
-    Timer = {
-      OnCalendar = "*:48:00";
-      Persistent = true;
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
-  # --- The pictures lifelog source, from pc ---
-  # The copy of the picture store picture-index-ship takes on pc, copied whole;
-  # what a run records, and what counts as a skip or a fail: the head of
-  # secrets/scripts/picture-index-pull. Twenty-eight past, ten minutes after
-  # pc's :18 ship, on a minute no other job takes.
-
-  systemd.user.services.picture-index-pull = {
-    Unit = {
-      Description = "Copy the picture store's copy from pc";
-      After = [ "network-online.target" ];
-      Wants = [ "network-online.target" ];
-    };
-    Service = {
-      Type = "oneshot";
-      Environment = [
-        "PATH=${phoneUsagePath}"
-        "SSH_AUTH_SOCK=${sshAuthSock}"
-      ];
-      ExecStart = "${secrets}/scripts/picture-index-pull --record";
-      # A hung oneshot would make every later firing a silent no-op.
-      TimeoutStartSec = "30min";
-      Nice = 10;
-      IOSchedulingClass = "idle";
-    };
-  };
-
-  systemd.user.timers.picture-index-pull = {
-    Unit.Description = "Picture store's copy from pc (hourly)";
-    Timer = {
-      OnCalendar = "*:28:00";
-      Persistent = true;
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
-  # --- Officebuddy invoices → a scan-to-pay mail each ---
-  # Reads the mirror's copy (above); what it mails and when: bin/officebuddy-invoice.
-  # Daily is plenty against a 14-day payment term.
-
-  systemd.user.services.officebuddy-invoice = {
-    Unit = {
-      Description = "Mail a scan-to-pay QR code for each new Officebuddy invoice";
-      After = [ "proton-mail-mirror.service" "network-online.target" ];
-      Wants = [ "network-online.target" ];
-    };
-    Service = {
-      Type = "oneshot";
-      Environment = [ "PATH=${invoicePath}:/usr/bin:/bin" ];
-      ExecStart = "${dotfiles}/bin/officebuddy-invoice";
-      # oneshot has no start timeout of its own; a hung run would make every
-      # later firing a silent no-op.
-      TimeoutStartSec = "15m";
-    };
-  };
-
-  systemd.user.timers.officebuddy-invoice = {
-    Unit.Description = "Daily Officebuddy invoice check";
-    Timer = {
-      OnCalendar = "*-*-* 10:20:00";
       Persistent = true;
       RandomizedDelaySec = "10m";
     };
@@ -1203,6 +699,8 @@ in
   systemd.user.services.slack-archive-push = {
     Unit = {
       Description = "Copy the Slack archive to pc";
+      # timer-keep-old.nix covers only units a timer starts directly.
+      X-SwitchMethod = "keep-old";
       After = [ "network-online.target" ];
       Wants = [ "network-online.target" ];
     };
@@ -1228,33 +726,6 @@ in
     };
   };
 
-  # --- Documents → jarvis (read-only mirror for the agent) ---
-
-  systemd.user.services.jarvis-sync = {
-    Unit = {
-      Description = "Sync selected dirs to Jarvis (read-only mirror)";
-      After = [ "network-online.target" ];
-      Wants = [ "network-online.target" ];
-    };
-    Service = {
-      Type = "oneshot";
-      Environment = [
-        "PATH=${syncPath}"
-        "SSH_AUTH_SOCK=${sshAuthSock}"
-      ];
-      ExecStart = "${secrets}/scripts/jarvis-sync --record";
-    };
-  };
-
-  systemd.user.timers.jarvis-sync = {
-    Unit.Description = "jarvis sync (every 30 min, offset 5 min behind browsing-archive)";
-    Timer = {
-      OnCalendar = "*:05/30";
-      Persistent = true;
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
   # --- Jarvis → hypervisor ---
   # Jarvis's machine cannot open a connection to the laptop, so he leaves the
   # hypervisor's messages in an outbox there, and this pulls them into the
@@ -1277,6 +748,40 @@ in
   systemd.user.timers.hv-fetch = {
     Unit.Description = "Jarvis's messages to the hypervisor (every 5 min)";
     Timer.OnCalendar = "*:0/5";
+    Install.WantedBy = [ "timers.target" ];
+  };
+
+  # --- Idle session prompt caches ---
+  # Keeps the prompt cache of idle sessions alive (`idle-caches --help`). Each
+  # renewal runs in its session's own environment (which already holds the
+  # claude wrapper, claude and what model-runs needs) with
+  # CLAUDE_ACCOUNT_SWITCH=keep, so it stays on the login its session started on
+  # whatever `clawd use` switched new sessions to (nix/home/claude-token.sh).
+  # No run-log: `idle-caches show` reports when passes stop running.
+
+  systemd.user.services.idle-caches = {
+    Unit = {
+      Description = "Keep the prompt cache of idle sessions alive";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      # Renewals run one after another, and a oneshot has no start timeout by
+      # default, so a wedged pass would otherwise leave every later firing a
+      # silent no-op.
+      TimeoutStartSec = "30min";
+      Environment = [ "PATH=${uvScriptPath}" ];
+      ExecStart = "${agents}/mx/bin/idle-caches renew --env CLAUDE_ACCOUNT_SWITCH=keep";
+    };
+  };
+
+  systemd.user.timers.idle-caches = {
+    Unit.Description = "Renew idle session prompt caches (every 5 min)";
+    Timer = {
+      OnCalendar = "*:0/5";
+      AccuracySec = "10s";
+    };
     Install.WantedBy = [ "timers.target" ];
   };
 
@@ -1410,69 +915,6 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
-  # The odd one out: it reports on no job, only on when this machine was in use.
-  # It re-reads lifelog's views over every source in full, so it runs once a day
-  # rather than hourly. The page is a record of years; the last hour of it is not
-  # what anyone opens it for, and `systemctl --user start` covers wanting today.
-
-  systemd.user.services.dashboard-activity = {
-    Unit.Description = "Rebuild the activity dashboard from lifelog's views";
-    Service = {
-      Type = "oneshot";
-      Environment = [ "PATH=${uvScriptPath}" ];
-      ExecStart = "${secrets}/scripts/dashboard-activity --record";
-      TimeoutStartSec = "10min";
-      # Nothing waits on this page, and it competes with whatever max is doing.
-      Nice = 10;
-      IOSchedulingClass = "idle";
-    };
-  };
-
-  systemd.user.timers.dashboard-activity = {
-    Unit.Description = "Daily activity dashboard refresh";
-    Timer = {
-      # Late morning: yesterday is complete by then, and the laptop is usually up,
-      # so Persistent rarely has to catch the run up after a suspend.
-      OnCalendar = "*-*-* 11:40:00";
-      Persistent = true;
-      RandomizedDelaySec = "20m";
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
-  # Like the activity page, it reads lifelog's views, here the finance ones,
-  # which take a few CPU-seconds each. It runs after each Erste fetch, so the
-  # page shows each fetch within the hour. After= orders it behind a fetch that
-  # fires in the same wake, as both timers do after a suspend; it pulls nothing
-  # in. The exports max makes by hand land whenever, and `systemctl --user
-  # start` covers wanting one now. curl fetches trellis and the fonts the page
-  # carries, once, into the cache.
-
-  systemd.user.services.dashboard-finance = {
-    Unit = {
-      Description = "Rebuild the finance dashboard from lifelog's views";
-      After = [ "erste-collect.service" ];
-    };
-    Service = {
-      Type = "oneshot";
-      Environment = [ "PATH=${uvScriptPath}:${lib.makeBinPath [ pkgs.curl ]}" ];
-      ExecStart = "${secrets}/scripts/dashboard-finance --record";
-      TimeoutStartSec = "10min";
-      Nice = 10;
-      IOSchedulingClass = "idle";
-    };
-  };
-
-  systemd.user.timers.dashboard-finance = {
-    Unit.Description = "Finance dashboard refresh (twice a day)";
-    Timer = {
-      OnCalendar = "09,21:20:00";
-      Persistent = true;
-      RandomizedDelaySec = "10m";
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
   # --- Host recorder ---
   # Runs continuously rather than on a timer: the point is the seconds before a
   # hang or a hard power cut, which a timer's granularity would miss.
@@ -1485,6 +927,18 @@ in
       Restart = "always";
       RestartSec = 10;
       Nice = 19;
+    };
+    Install.WantedBy = [ "default.target" ];
+  };
+
+  # The sessions the hub lists as closed unexpectedly. It looks for this unit by its name.
+  systemd.user.services.killed-sessions = {
+    Unit.Description = "Write down each session that closed unexpectedly";
+    Service = {
+      ExecStart = "${agents}/mx/services/killed-sessions";
+      Environment = [ "PATH=${lib.makeBinPath [ pkgs.python3 pkgs.coreutils ]}:/usr/bin:/bin" ]; # journalctl is Ubuntu's
+      Restart = "always";
+      RestartSec = 5;
     };
     Install.WantedBy = [ "default.target" ];
   };
@@ -1518,10 +972,19 @@ Don't hibernate or suspend until then. The kernel logged: $line"
     Install.WantedBy = [ "default.target" ];
   };
 
+  systemd.user.services.close-on-battery = {
+    Unit.Description = "Close the laptop for agents' work as it goes on battery";
+    Service.Environment = "PATH=${pkgs.glib.bin}/bin:${home}/.nix-profile/bin:/usr/bin:/bin"; # room, and the uv it runs by
+    Service.ExecStart = "${dotfiles}/bin/close-on-battery";
+    Service.Restart = "always";
+    Service.RestartSec = 5;
+    Install.WantedBy = [ "default.target" ];
+  };
+
   # --- Tailnet Lock: keep Mullvad exit nodes signed ---
   # A user timer suffices here: zephylux grants max the tailscale operator role,
-  # which carries the write access `lock sign` needs. pc has no operator, so its
-  # equivalent is a root service in nix/nixos/pc/tailnet-lock.nix.
+  # which carries the write access `lock sign` needs. pc's equivalent is a system
+  # service running as max, in nix/nixos/pc/tailnet-lock.nix.
 
   systemd.user.services.tailnet-lock-sign = {
     Unit = {

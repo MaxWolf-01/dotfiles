@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+# tier: full-path (a dictation in real time, against a made-up microphone and a transcription service on localhost)
+"""Dictate with bin/dictate, from the microphone tests/rec stands rec on. Run it directly; no framework.
+
+The promises here: a start says it listens once sound is kept, a second start is refused and toggle does the one or
+the other; a stop prints the text, which lies beside the sound the service got; the names go along; a program that
+follows a dictation is told of each change; a failed request loses nothing and is sent again; silence is sent to nobody;
+a cancelled dictation is sent to nobody and kept; the microphone going away and a kill lose nothing of what was said; the
+next dictation starts while the last still waits for its text; the switch decides whether the "um"s stay, --style whatever
+it says, and the other style is had from the kept sound; and none is among rec's recordings.
+"""
+
+import email.parser
+import fcntl
+import http.server
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import termios
+import threading
+from pathlib import Path
+
+sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parents[1] / "rec")]
+from check import BIN, check, finish, free_port, needs, until  # noqa: E402
+from stage import AT_HOME, RODE, Stage, samples  # noqa: E402
+
+needs("ffmpeg", "ffprobe")
+
+
+class Service(http.server.ThreadingHTTPServer):
+    """MAI-Transcribe: answers each request with `text`, once `goes` is set, or with `refuses`."""
+
+    def __init__(self):
+        self.text, self.refuses, self.goes, self.requests = "", None, threading.Event(), []
+        self.goes.set()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(handler) -> None:
+                body = handler.rfile.read(int(handler.headers["Content-Length"]))
+                form = email.parser.BytesParser().parsebytes(f"Content-Type: {handler.headers['Content-Type']}\r\n\r\n".encode() + body)
+                parts = {p.get_param("name", header="content-disposition"): p.get_payload(decode=True) for p in form.get_payload()}
+                text, refuses = self.text, self.refuses
+                self.requests.append({"key": handler.headers["Ocp-Apim-Subscription-Key"], "audio": parts["audio"],
+                                      "definition": json.loads(parts["definition"])})
+                self.goes.wait(30)
+                answer = {"combinedPhrases": [{"text": text}] if text else [], "phrases": []}
+                handler.send_response(refuses or 200)
+                handler.end_headers()
+                handler.wfile.write(b"quota  used up" if refuses else json.dumps(answer).encode())
+
+            def log_message(self, *_) -> None:
+                pass
+
+        super().__init__(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+
+service = Service()
+stage = Stage(AT_HOME + RODE)
+home = stage.root / "home"
+folder = home / "Documents/dictation/dictate"
+folder.mkdir(parents=True)
+stage.env |= {"HOME": str(home), "AZURE_SPEECH_KEY": "k", "SCRIBE_AZURE_URL": f"http://127.0.0.1:{service.server_port}"}
+
+
+def dictate(*args: str) -> tuple[int, str, str]:
+    r = subprocess.run([str(BIN / "dictate"), *args], env=stage.env, capture_output=True, text=True, timeout=60)
+    return r.returncode, r.stdout.strip(), r.stderr.strip().removeprefix("dictate: ")
+
+
+def listed() -> list[dict]:
+    return json.loads(dictate("ls", "--json")[1])
+
+
+def latest() -> tuple[str, str | None, str | None]:
+    d = listed()[0]
+    return d["state"], d["text"], d["why"]
+
+
+started = Path(stage.env["XDG_RUNTIME_DIR"]) / "dictate-started"
+
+
+def ask(what: str) -> socket.socket:
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    conn.connect(f"\0dictate:{stage.env['XDG_RUNTIME_DIR']}")
+    conn.sendall(f"{what}\n".encode())
+    return conn
+
+
+def follow() -> list[dict]:
+    """What a program is told, as it comes."""
+    conn, told = ask("watch"), []
+    threading.Thread(target=lambda: told.extend(json.loads(line) for line in conn.makefile()), daemon=True).start()
+    until(lambda: told, "the first line for a follower")
+    return told
+
+
+names = folder.parent / "names.txt"
+stage.mute(RODE)
+check("a start says that it listens, and that there are no names", (0, "listening; dictate stop ends it", f"no names in {names}, so rare ones may come out misspelt"), dictate("start"))
+check("it tells whoever waits for one", "", started.read_text())
+names.write_text("Zephylux\n\nJosé Müller\n")
+check("a second start is refused", (1, "", "a dictation listens already; dictate stop ends it"), dictate("start"))
+told = follow()
+service.text = "Das ist easy, oder?\nYes."
+check("a toggle ends it and prints the text", (0, service.text, ""), dictate("toggle"))
+check("and whoever follows it was told of each change", ["listening", "waiting", "done"], until(lambda: len(told) == 3 and [t["state"] for t in told], "the end"))
+[done], [asked] = listed(), service.requests
+sound = Path(done["sound"])
+check("the text lies beside its sound", ("done", service.text, sound.with_suffix(".txt")),
+      (done["state"], done["text"], next(folder.glob("*.txt"))))
+check("the service got that sound, with the names", (sound.read_bytes(), ["Zephylux", "José Müller"], "k"),
+      (asked["audio"], asked["definition"]["phraseList"]["phrases"], asked["key"]))
+check("which holds what the microphone heard, muted as it was", True, len(samples(sound)) > 1600 and any(samples(sound)))
+
+stage.sends("rush")
+dictate("start")
+until(lambda: Path(listed()[0]["sound"]).stat().st_size and len(samples(Path(listed()[0]["sound"]))) > 300 * 16000, "five minutes of sound")
+stage.sends("clock")
+check("one of five minutes comes whole", (0, service.text), dictate("stop")[:2])
+check("in one request", (2, Path(listed()[0]["sound"]).read_bytes()), (len(service.requests), service.requests[-1]["audio"]))
+
+service.refuses = 429
+dictate("toggle")
+check("a refused request says why", (1, "", "Microsoft answered 429: quota used up"), dictate("toggle"))
+check("and so does the list", ("failed", None, "Microsoft answered 429: quota used up"), latest())
+service.refuses, service.text = None, "Now."
+again = listed()[0]
+azure, stage.env["SCRIBE_AZURE_URL"] = stage.env["SCRIBE_AZURE_URL"], f"http://127.0.0.1:{free_port()}"
+offline = (1, "", "no answer from Microsoft (ConnectError): is the network up?")
+check("sent again with no network, it says so", offline, dictate("send", again["id"]))
+check("and is still there to send", ("failed", None, offline[2]), latest())
+stage.env["SCRIBE_AZURE_URL"] = azure
+check("sent again, it has its text", (0, "Now.", ""), dictate("send", again["id"]))
+check("as the list says", ("done", "Now.", None), latest())
+check("the same sound went both times", service.requests[-2]["audio"], service.requests[-1]["audio"])
+
+
+
+def style() -> str:
+    return service.requests[-1]["definition"]["enhancedMode"]["modelOptions"]["transcribeStyle"]
+
+
+check("every word was asked for", "verbatim", style())
+service.text = "Cleaned."
+check("the other style comes from the kept sound", (0, "Cleaned.", ""), dictate("send", again["id"], "--style", "clean"))
+check("asked for without the ums", ("clean", service.requests[-2]["audio"]), (style(), service.requests[-1]["audio"]))
+switch = Path(stage.env["XDG_STATE_HOME"]) / "dictate/clean"
+dictate("start")
+switch.touch()
+dictate("stop")
+check("with the switch on as it is sent, a dictation goes without them", ("clean", "clean"), (style(), listed()[0]["style"]))
+dictate("start", "--style", "verbatim")
+dictate("stop")
+check("unless its start asked for every word", ("verbatim", "verbatim"), (style(), listed()[0]["style"]))
+switch.unlink()
+service.text = ""
+dictate("start", "--style", "clean")
+check("one of nothing but ums is told apart from a dead microphone", (1, "", 'nothing was heard, or nothing but "um"s'), dictate("stop"))
+
+requests = len(service.requests)
+stage.sends("zeros")
+dictate("start")
+code, text, why = dictate("stop")
+check("with no sound, nothing was heard", (1, "", "nothing was heard: RØDE Wireless MICRO sent no sound"), (code, text, why))
+stage.sends("hiss")
+dictate("start")
+check("a cancelled one is kept", (0, "cancelled; its sound is kept"), dictate("cancel")[:2])
+check("and says so", ("failed", None, "cancelled"), latest())
+check("with its sound", True, any(samples(Path(listed()[0]["sound"]))))
+check("neither was sent", requests, len(service.requests))
+stage.sends("nothing")
+check("a microphone that sends nothing at all starts nothing", (1, "", "RØDE Wireless MICRO sent nothing"), dictate("start"))
+check("and leaves nothing", "cancelled", latest()[2])
+check("and tells whoever waits for one why", "RØDE Wireless MICRO sent nothing", started.read_text())
+starting = subprocess.Popen([str(BIN / "dictate"), "start"], env=stage.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def cancel_early() -> socket.socket | None:
+    try:
+        return ask("cancel")
+    except ConnectionRefusedError:
+        return None
+
+
+early = until(cancel_early, "the start to take a cancel")
+until(lambda: fcntl.ioctl(early, termios.TIOCOUTQ, bytes(4)) == bytes(4), "the cancel to be read")
+stage.sends("clock")
+check("a cancel before the first sound is a cancel, no dead microphone", ["listening", "cancelled"], [json.loads(line)["state"] for line in early.makefile()])
+check("and the start went well", 0, starting.wait(10))
+
+service.text = "First."
+service.goes.clear()
+dictate("start")
+first = subprocess.Popen([str(BIN / "dictate"), "stop"], env=stage.env, stdout=subprocess.PIPE, text=True)
+until(lambda: len(service.requests) == requests + 1, "the first one's request")
+check("while one waits for its text, it is listed as running", "running", latest()[0])
+service.text = "Second."
+check("and the next one starts", 0, dictate("start")[0])
+second = subprocess.Popen([str(BIN / "dictate"), "stop"], env=stage.env, stdout=subprocess.PIPE, text=True)
+until(lambda: len(service.requests) == requests + 2, "the second one's request")
+service.goes.set()
+check("each gets its own text", ("First.\n", "Second.\n"), (first.communicate(timeout=30)[0], second.communicate(timeout=30)[0]))
+
+dictate("start")
+told = follow()
+stage.gone.touch()
+until(lambda: told and told[-1]["state"] == "done", "the end of the one whose microphone went away")
+check("a microphone that goes away ends it, and whoever follows is told", ("Second.", "RØDE Wireless MICRO went away, so the text ends there"),
+      (told[-1]["text"], told[-1]["why"]))
+check("with the text so far", ("done", "Second.", None), latest())
+stage.gone.unlink()
+
+dictate("start")
+until(lambda: Path(listed()[0]["sound"]).stat().st_size > 10_000, "some sound to be kept")
+before = len(samples(Path(listed()[0]["sound"])))
+[listener] = [pid for pid in stage.running("dictate") if b"start" in Path(f"/proc/{pid}/cmdline").read_bytes()]
+os.kill(listener, signal.SIGKILL)
+until(lambda: latest()[0] == "failed", "the killed one to be free")
+check("a killed one says it was cut off", ("failed", None, "it was cut off before its text came"), latest())
+service.text = "What was said."
+check("and what it heard can still be sent", (0, "What was said.", ""), dictate("send", listed()[0]["id"]))
+killed = Path(listed()[0]["sound"])
+check("whole", (True, killed.read_bytes()), (len(samples(killed)) >= before > 0, service.requests[-1]["audio"]))
+check("no dictation listens, and a stop says so", (1, "", "no dictation listens; dictate start starts one"), dictate("stop"))
+check("none of them is a recording of rec's", [], stage.recordings())
+check("and no process is left", [], stage.running("dictate") + stage.running("pw-record"))
+
+service.shutdown()
+finish()

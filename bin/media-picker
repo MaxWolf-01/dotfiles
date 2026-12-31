@@ -114,7 +114,8 @@ class Job:
             for line in proc.stdout:
                 with self.lock:
                     self.lines.append(line.rstrip())
-                    del self.lines[:-200]        # the page shows the tail, not the history
+                    if parse is None:
+                        del self.lines[:-200]        # the page shows the tail, not the history
             proc.wait()
             if parse is not None:
                 self.result = parse(self.lines)
@@ -131,7 +132,7 @@ class Job:
     def state(self) -> dict:
         with self.lock:
             return {"n": self.n, "kind": self.kind, "running": self.running,
-                    "lines": list(self.lines), "result": self.result, "error": self.error}
+                    "lines": self.lines[-200:], "result": self.result, "error": self.error}
 
 
 DEFAULT_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "media-picker"
@@ -234,8 +235,17 @@ def resolve_sources(specs: list[str], remembered: dict[str, dict], out: Path) ->
                          f"`media-picker sources` lists the ones there are")
             wanted[label] = remembered[label]
         else:
-            wanted[label] = parse_target(target, label)
+            wanted[label] = anchored(parse_target(target, label))
     return wanted
+
+
+def anchored(src: dict) -> dict:
+    """The source with its paths on this machine absolute: a later command may run anywhere, and the server does."""
+    if src["host"]:
+        return src
+    full = lambda p: str(Path(p).expanduser().absolute())  # noqa: E731
+    return {**src, "root": src["root"] and full(src["root"]), "paths": src["paths"] and [full(p) for p in src["paths"]],
+            **({"list_file": full(src["list_file"]), "base": str(Path.cwd())} if "list_file" in src else {})}
 
 
 stdin_taken = ""
@@ -307,7 +317,7 @@ def source_files(src: dict, args: IndexArgs) -> list[Path]:
     if src.get("list_file"):
         src = dict(src, paths=Path(src["list_file"]).expanduser().read_text().split("\n"))
     if src.get("paths") is not None:
-        candidates = (Path(p).expanduser() for p in src["paths"] if p.strip())
+        candidates = (Path(src.get("base", "")) / Path(p).expanduser() for p in src["paths"] if p.strip())
     else:
         root = Path(src["root"]).expanduser()
         if not root.is_dir():
@@ -342,6 +352,10 @@ def prune_thumbs(out: Path, entries: list[dict]) -> None:
             f.unlink()
 
 
+DESCRIBED = 2
+"""What an entry says of its file, counted up with each change to it: an older entry is described again, its thumbnail kept."""
+
+
 def local_thumbs(label: str, src: dict, thumb_dir: Path, args: IndexArgs,
                  known: dict[str, dict]) -> list[dict]:
     """Thumbnail a source on this machine, returning one manifest entry per file.
@@ -357,7 +371,7 @@ def local_thumbs(label: str, src: dict, thumb_dir: Path, args: IndexArgs,
     for p in files:
         tid = thumb_id(label, src, p)
         cached = known.get(tid)
-        if cached is not None and (thumb_dir / f"{tid}.jpg").exists():
+        if cached is not None and cached.get("described") == DESCRIBED and (thumb_dir / f"{tid}.jpg").exists():
             entries.append(cached)
         else:
             work.append((str(p), str(thumb_dir / f"{tid}.jpg"), args.size, args.quality))
@@ -385,7 +399,7 @@ def thumb_id(label: str, src: dict, path: Path) -> str:
     """
     root = src.get("root")
     key = str(path.relative_to(Path(root).expanduser())) if root else str(path)
-    return hashlib.sha1(f"{label}\0{key}".encode()).hexdigest()[:20]
+    return hashlib.sha1(os.fsencode(f"{label}\0{key}")).hexdigest()[:20]
 
 
 def make_thumb(job: tuple[str, str, int, int]) -> dict | None:
@@ -404,11 +418,18 @@ def make_thumb(job: tuple[str, str, int, int]) -> dict | None:
         return None
     return {
         "id": dest_path.stem,
-        "path": src,
+        "described": DESCRIBED,
+        "path": os.path.abspath(src),  # a remote root is relative to that home, where fetch starts from /
         "name": src_path.name,
         "ts": described.pop("ts", None) or name_time(src_path.name) or int(src_path.stat().st_mtime),
         **described,
     }
+
+
+def partial(dest: Path) -> Path:
+    """Where a thumbnail is written before it takes its name, so an index stopped halfway leaves no half one to be
+    taken for whole by the next. What stays there is pruned, as no entry's."""
+    return dest.with_suffix(".partial.jpg")
 
 
 def image_thumb(src: Path, dest: Path, size: int, quality: int) -> dict | None:
@@ -423,7 +444,8 @@ def image_thumb(src: Path, dest: Path, size: int, quality: int) -> dict | None:
             im.draft("RGB", (size, size))
             im = ImageOps.exif_transpose(im)
             im.thumbnail((size, size), Image.Resampling.BILINEAR)
-            im.convert("RGB").save(dest, "JPEG", quality=quality)
+            im.convert("RGB").save(partial(dest), "JPEG", quality=quality)
+        partial(dest).replace(dest)
     with Image.open(src) as im:
         return {"w": im.size[0], "h": im.size[1], "ts": shot_time(im)}
 
@@ -440,15 +462,18 @@ def video_thumb(src: Path, dest: Path, size: int, quality: int) -> dict | None:
         return None
     duration, w, h = probe
     if not dest.exists():
+        # No later than the middle, or a clip under half a second has no frame there; 0 is a length ffprobe cannot tell.
+        seek = min(max(duration * 0.1, 0.5), 10, duration / 2 or 10)
         subprocess.run(
-            ["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{min(max(duration * 0.1, 0.5), 10):.2f}",
+            ["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{seek:.2f}",
              "-i", str(src), "-frames:v", "1",
              "-vf", f"scale={size}:{size}:force_original_aspect_ratio=decrease",
-             "-q:v", str(max(2, min(31, 31 - quality * 29 // 95))), "-y", str(dest)],
+             "-q:v", str(max(2, min(31, 31 - quality * 29 // 95))), "-y", str(partial(dest))],
             capture_output=True, timeout=120, check=True,
         )
-        if not dest.exists():
+        if not partial(dest).exists():
             return None
+        partial(dest).replace(dest)
     return {"w": w, "h": h, "dur": round(duration, 1), "kind": "video"}
 
 
@@ -471,7 +496,8 @@ def ffprobe(src: Path) -> tuple[float, int, int] | None:
 def shot_time(im) -> int | None:
     """When the camera says the photo was taken, as a unix timestamp."""
     try:
-        raw = im.getexif().get(36867) or im.getexif().get(306)  # DateTimeOriginal, DateTime
+        exif = im.getexif()
+        raw = exif.get_ifd(0x8769).get(36867) or exif.get(306)  # DateTimeOriginal, in the Exif block; DateTime, the last edit's
         return int(datetime.strptime(raw, "%Y:%m:%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
     except Exception:
         return None
@@ -504,16 +530,20 @@ def remote_thumbs(label: str, src: dict, out: Path, args: IndexArgs) -> list[dic
     host = src["host"]
     print(f"  {label}: thumbnailing on {host}", file=sys.stderr)
     # Left in place deliberately: it holds that host's thumbnails, which is what
-    # makes a re-index cheap. /tmp clears it whenever the host reboots.
-    scratch = f"/tmp/media-picker-{label}"
+    # makes a re-index cheap. Under the home, which other users of that host
+    # cannot write: Python imports from the directory a script is in, so in /tmp
+    # a json.py of theirs would run.
+    away = ".cache/media-picker"
+    scratch = f"{away}/{label}"
     self_path = Path(__file__).resolve()
     rsh = ["-e", f"ssh -o ControlMaster=auto -o ControlPath={SSH_CONTROL} -o ControlPersist=60"]
-    run(["rsync", "-a", *rsh, str(self_path), str(TEMPLATE), f"{host}:/tmp/"])
+    run(ssh(host, f"mkdir -p {away}"))
+    run(["rsync", "-a", *rsh, str(self_path), str(TEMPLATE), f"{host}:{away}/"])
 
     # A list source was read here, so the far side is handed the paths in a file
     # rather than a directory to walk.
     if src.get("paths"):
-        listing = f"/tmp/media-picker-{label}.paths"
+        listing = f"{scratch}.paths"
         sent = subprocess.run(ssh(host, f"cat > {shlex.quote(listing)}"),
                               input="\n".join(src["paths"]), text=True)
         if sent.returncode:
@@ -525,7 +555,7 @@ def remote_thumbs(label: str, src: dict, out: Path, args: IndexArgs) -> list[dic
         target = src["root"]
 
     remote = shlex.join([
-        "uv", "run", "--script", "--quiet", f"/tmp/{self_path.name}", "index",
+        "uv", "run", "--script", "--quiet", f"{away}/{self_path.name}", "index",
         f"{label}={target}", "--dir", scratch,
         "--size", str(args.size), "--quality", str(args.quality),
         "--min-bytes", str(args.min_bytes), "--jobs", str(args.jobs),
@@ -717,7 +747,8 @@ def shell_path(path: str) -> str:
 SCAN_SCRIPT = r"""
 set -o pipefail
 [ -d {root} ] || {{ echo "not a directory: {root}" >&2; exit 2; }}
-find {root} -mindepth 1 {prune} -type f -regextype posix-extended -iregex '.*\.({suffixes})' -printf '%h\t%s\n' 2>/dev/null |
+# find exits 1 over a single directory it may not read, such as a disk's lost+found
+{{ find {root} -mindepth 1 {prune} -type f -regextype posix-extended -iregex '.*\.({suffixes})' -printf '%h\t%s\n' 2>/dev/null || true; }} |
 awk -F'\t' '{{n[$1]++; b[$1]+=$2}} END {{for (d in n) if (n[d] >= {min_files}) printf "%d\t%d\t%s\n", n[d], b[d], d}}'
 """
 
@@ -832,8 +863,18 @@ def bind_server(root: Path):
              ".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime",
              ".webm": "video/webm", ".mkv": "video/x-matroska", ".avi": "video/x-msvideo",
              ".3gp": "video/3gpp", ".mpg": "video/mpeg", ".mpeg": "video/mpeg"}
-    # id → source, so /orig can only ever reach a file this index already knows
-    sources = {e["id"]: e for e in json.loads((root / "manifest.json").read_text())}
+    known: dict[str, dict] = {}
+    known_at = None
+
+    def original(media_id: str) -> dict | None:
+        """The entry with this id, so /orig can only ever reach a file the index knows; read again once an index
+        has replaced the manifest, as one started from the page does."""
+        nonlocal known, known_at
+        at = (root / "manifest.json").stat().st_mtime_ns
+        if at != known_at:
+            known, known_at = {e["id"]: e for e in previous(root)}, at
+        return known.get(media_id)
+
     job = Job()
     self_path = str(Path(__file__).resolve())
 
@@ -875,7 +916,7 @@ def bind_server(root: Path):
             Only ids in the manifest resolve, so the served directory is still
             the boundary even though the file itself is outside it.
             """
-            entry = sources.get(media_id)
+            entry = original(media_id)
             if entry is None:
                 self.reply(404, b"not found", "text/plain")
                 return
@@ -1212,11 +1253,15 @@ def fetch_cmd(args: FetchArgs) -> None:
         by_host.setdefault(e.get("host", ""), []).append(e)
 
     names = unique_names(entries, args.prefix)
+    missing: list[str] = []
     for host, group in by_host.items():
         paths = {e["path"]: names[e["id"]] for e in group}
         if not host:
             for src, name in paths.items():
-                shutil.copy2(src, out / name)
+                try:
+                    shutil.copy2(src, out / name)
+                except (FileNotFoundError, PermissionError):
+                    missing.append(src)
             continue
         # --files-from implies --relative, so each file lands under its own source
         # path in the staging tree. That is what keeps two photos with the same
@@ -1224,17 +1269,23 @@ def fetch_cmd(args: FetchArgs) -> None:
         listing = "\n".join(p.lstrip("/") for p in paths) + "\n"
         staging = out / f".staging-{host}"
         staging.mkdir(exist_ok=True)
-        subprocess.run(
+        pulled = subprocess.run(
             ["rsync", "-a", "--files-from=-", f"{host}:/", str(staging)],
-            input=listing, text=True, check=True,
+            input=listing, text=True,
         )
+        if pulled.returncode not in (0, 23, 24):  # 23 and 24: all but some files came
+            pulled.check_returncode()
         for src, name in paths.items():
             staged = staging / src.lstrip("/")
             if staged.exists():
                 staged.rename(out / name)
+            else:
+                missing.append(f"{host}:{src}")
         shutil.rmtree(staging, ignore_errors=True)
 
-    print(f"media-picker: {len(entries)} originals in {out}")
+    print(f"media-picker: {len(entries) - len(missing)} originals in {out}")
+    if missing:
+        sys.exit("media-picker: could not copy, moved or deleted since the index:\n" + "\n".join(missing))
 
 
 if __name__ == "__main__":

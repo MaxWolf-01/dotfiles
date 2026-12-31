@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# tier: fast
+# What stale-caches takes from a made-up uv and npm cache and what it leaves, by when each entry was last read.
+
+set -uo pipefail
+
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+. "$repo/tests/check.sh"
+needs jq npm node
+
+work=$(mktemp -d)
+trap 'xargs kill <"$work/programs"; chmod -R u+rwx "$work"; rm -rf "$work"' EXIT
+export HOME=$work/home UV_CACHE_DIR=$work/uv npm_config_cache=$work/npm RUN_LOG_DIR=$work/runs
+envs=$UV_CACHE_DIR/environments-v2 cacache=$npm_config_cache/_cacache
+mkdir -p "$HOME" "$work/bin"
+stale_caches() { "$repo/bin/stale-caches" "$@"; }
+
+# Every environment's name ends in this: stale-caches looks for the bare name in all of /proc, another run of this
+# file included.
+export RUN=${work##*.}
+environment() { # <name> <last opened>
+    mkdir -p "$envs/$1-$RUN"
+    echo "$1" >"$envs/$1-$RUN/pyvenv.cfg"
+    touch -d "$2" "$envs/$1-$RUN/pyvenv.cfg"
+}
+names() { LC_ALL=C ls "$1" | sed "s/-$RUN$//" | xargs; }
+environments() { names "$envs"; }
+# A program that names the environment in a variable or an argument, or only runs a file in it. It has started by the
+# time this returns, and ends with this test.
+cat >"$work/program" <<'PROGRAM'
+#!/usr/bin/env bash
+environment=$UV_CACHE_DIR/environments-v2/$2-$RUN work=$(dirname "$0")
+running="echo \$\$; read -r <>'$work/never'"
+read -r pid < <(case $1 in
+    variable) VIRTUAL_ENV=$environment exec bash -c "$running" ;;
+    argument) exec bash -c "$running" "$environment/bin/python" ;;
+    file) cp "$(readlink -f "$(command -v bash)")" "$environment/bash" && cd "$environment" && exec env -i ./bash -c "$running" ;;
+esac)
+echo "$pid" >>"$work/programs"
+PROGRAM
+chmod +x "$work/program"
+mkfifo "$work/never"
+
+# npm's own cache library writes and reads the downloads, so the index is a real one.
+library=$(dirname "$(readlink -f "$(command -v npm)")")/../node_modules/cacache
+download() { # <name> <last read>
+    local file
+    file=$(node -e 'const [, cacache, dir, name] = process.argv, c = require(cacache)
+        c.put(dir, name, name).then(() => c.get.info(dir, name)).then(entry => console.log(entry.path))' \
+        "$library" "$cacache" "$1")
+    touch -d "$2" "$file"
+    echo "$file"
+}
+indexed() { node -e 'require(process.argv[1]).ls(process.argv[2]).then(l => console.log(Object.keys(l).sort().join(" ")))' "$library" "$cacache"; }
+last_run() { tail -1 "$RUN_LOG_DIR/stale-caches.jsonl" | jq -r "$1"; }
+
+# --- which entries go
+environment stale '-7 days'
+environment recent '-6 days'
+# A locale sorts it behind `stale`, C before it.
+environment Used '-7 days'
+environment open '-7 days'
+environment mapped '-7 days'
+"$work/program" argument Used
+"$work/program" variable open
+"$work/program" file mapped
+download old '-7 days' >/dev/null
+kept=$(download kept '-6 days')
+kept_read=$(stat -c %x "$kept")
+
+stale_caches --dry-run >"$work/dry"
+check "a dry run removes nothing" "Used mapped open recent stale|kept old" "$(environments)|$(indexed)"
+
+LC_ALL=en_US.UTF-8 stale_caches --record >"$work/out"
+check "a run that cleared both succeeds" "0 ok" "$? $(last_run .outcome)"
+check "an environment opened within 7 days or by a running program stays" "Used mapped open recent" "$(environments)"
+check "a download read within 7 days stays, and the index names no other" "yes kept" "$([ -e "$kept" ] && echo yes) $(indexed)"
+check "a download keeps the time npm last read it, so it goes once 7 days are over" "$kept_read" "$(stat -c %x "$kept")"
+check "a run says what it removed" "removed 1 uv environments, SIZE
+removed 1 npm downloads, SIZE" "$(sed -E 's/[0-9.]+([KM]i)?B$/SIZE/' "$work/out")"
+check "the dry run named what then went" "$(sed 's/^removed/would remove/' "$work/out")" "$(cat "$work/dry")"
+
+# --- what it says it freed
+environment linked '-7 days'
+head -c 1M /dev/urandom >"$envs/linked-$RUN/own"
+head -c 8M /dev/urandom >"$UV_CACHE_DIR/archived"
+ln "$UV_CACHE_DIR/archived" "$envs/linked-$RUN/shared"
+sync "$envs/linked-$RUN/own" "$UV_CACHE_DIR/archived" # some filesystems count a file's blocks only once written
+stale_caches --record uv >/dev/null
+freed=$(last_run .stats.environments_bytes)
+check "a file uv's archive still links is not counted as freed" yes "$( ((freed >= 1048576 && freed < 2097152)) && echo yes || echo "$freed")"
+
+# --- programs that start in an environment during the run
+environment raced '-7 days'
+environment renewed '-7 days'
+environment stale '-7 days'
+# The first move comes after the first look at the running programs.
+cat >"$work/bin/mv" <<'MV'
+#!/usr/bin/env bash
+[ ! -e "$WORK/started" ] || exec "$REAL_MV" "$@"
+touch "$WORK/started"
+"$WORK/program" file raced
+"$WORK/program" file renewed
+"$REAL_MV" "$@"
+mkdir -p "$UV_CACHE_DIR/environments-v2/renewed-$RUN/made-anew-by-uv"
+MV
+chmod +x "$work/bin/mv"
+WORK=$work REAL_MV=$(command -v mv) PATH=$work/bin:$PATH stale_caches uv >/dev/null
+check "an environment a program started in during the run is put back" "Used mapped open raced recent renewed" "$(environments)"
+stale_caches uv >/dev/null
+check "one that uv made anew meanwhile stays for its program, over later runs too" renewed "$(names "$UV_CACHE_DIR"/stale-caches-trash.*)"
+
+# --- a cache that cannot be read
+unreadable() { # <what> <directory> [<cache>]
+    chmod 000 "$2"
+    stale_caches --record ${3:-} >/dev/null 2>&1
+    check "$1 that cannot be read fails the run" "1 fail" "$? $(last_run .outcome)"
+    chmod 755 "$2"
+}
+download old '-7 days' >/dev/null
+unreadable "uv's cache" "$UV_CACHE_DIR"
+check "npm's cache is cleared all the same" kept "$(indexed)"
+unreadable "the directory of environments" "$envs" uv
+unreadable "one environment" "$envs/recent-$RUN" uv
+unreadable "npm's cache" "$npm_config_cache" npm
+unreadable "npm's downloads" "$cacache/content-v2" npm
+
+TMPDIR=$work/none stale_caches --record >/dev/null 2>&1
+check "a run that ends early is recorded as a failure" "1 aborted with exit 1" "$? $(last_run .reason)"
+
+finish

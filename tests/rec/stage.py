@@ -80,13 +80,16 @@ class Stage:
             "FAKE_NOTIFY_LOG": str(self.notified),
             "FAKE_MIC_GONE": str(self.gone),
             "FAKE_MIC_SENDS": str(self.root / "mic-sends"),
+            "FAKE_COMPUTER_SENDS": str(self.root / "computer-sends"),
+            "FAKE_COMPUTER_GONE": str(self.root / "computer-gone"),
             "REC_FILE_SECONDS": str(file_seconds),
             "TZ": "Europe/Berlin",
         }
+        self.env.pop("TMUX_PANE", None)  # the pane the tests themselves run in
         atexit.register(self.clear)
 
     def sends(self, what: str) -> None:
-        """What the microphone sends from now on: "nothing", "zeros", "hiss" (a quiet room), or "clock"."""
+        """What the microphone sends from now on: "nothing", "zeros", "hiss" (a quiet room), "rush" (audio faster than time), or "clock"."""
         (self.root / "mic-sends").write_text(what)
 
     def plug(self, nodes: list[dict]) -> None:

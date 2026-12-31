@@ -52,7 +52,7 @@ in
     # the chain had no root and remote play over PSN failed; this one names
     # nixpkgs' own bundle.
     (chiaki-ng.override {
-      curlFull = curlFull.overrideAttrs (old: {
+      curl = curl.overrideAttrs (old: {
         configureFlags = (old.configureFlags or [ ]) ++ [ "--with-ca-bundle=${cacert}/etc/ssl/certs/ca-bundle.crt" ];
       });
     })

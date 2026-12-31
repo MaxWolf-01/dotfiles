@@ -25,18 +25,24 @@ let
   # without the key it was made on.
   handles = map (key: "${config.home.homeDirectory}/.ssh/id_ed25519_sk_${key}") [ "keychain" "backup" ];
 
-  # mx's `notify`, run from the agents checkout, with what it runs beside it: the
-  # unit's PATH holds only what the askpass names. It reaches the desktop through
-  # the session bus the user manager gives every unit.
+  # mx's `notify` and `job`, run from the agents checkout, with what they run
+  # beside them: the unit's PATH holds only what the askpass names. notify reaches
+  # the desktop through the session bus the user manager gives every unit.
   notify = pkgs.writeShellApplication {
     name = "notify";
     runtimeInputs = with pkgs; [ bash coreutils util-linux libnotify glib gnused ];
     bashOptions = [ "nounset" "pipefail" ];
     text = ''exec "$HOME"/repos/github/MaxWolf-01/agents/mx/bin/notify "$@"'';
   };
+  job = pkgs.writeShellApplication {
+    name = "job";
+    runtimeInputs = (with pkgs; [ bash coreutils gnused perl procps ]) ++ [ notify ];
+    bashOptions = [ "nounset" "pipefail" ];
+    text = ''exec "$HOME"/repos/github/MaxWolf-01/agents/mx/bin/job "$@"'';
+  };
   askpass = pkgs.writeShellApplication {
     name = "ssh-sk-askpass";
-    runtimeInputs = (with pkgs; [ coreutils gawk gnused iproute2 procps util-linux ]) ++ [ notify ];
+    runtimeInputs = (with pkgs; [ coreutils gawk gnused iproute2 procps util-linux ]) ++ [ job notify ];
     # No errexit: a host it fails to place is still a prompt to show.
     bashOptions = [ "nounset" "pipefail" ];
     text = builtins.readFile ./ssh-sk-askpass.sh;
@@ -74,7 +80,12 @@ in
   systemd.user.services.ssh-sk-agent = {
     Unit.Description = "SSH agent holding only the YubiKeys' sk keys, forwarded to ${lib.concatStringsSep " and " (lib.attrNames forwarded)}";
     Service = {
-      ExecStartPre = "${pkgs.coreutils}/bin/rm -f %t/ssh-sk-agent";
+      ExecStartPre = [
+        "${pkgs.coreutils}/bin/rm -f %t/ssh-sk-agent"
+        # Has a job wait for max as the askpass says, not from the start of an ssh -t that forwards this agent
+        # (`job --help`, Asks).
+        "${pkgs.coreutils}/bin/touch %t/ssh-sk-agent.tells-job"
+      ];
       ExecStart = "${pkgs.openssh}/bin/ssh-agent -D -a %t/ssh-sk-agent";
       ExecStartPost = "${load}";
       Environment = [

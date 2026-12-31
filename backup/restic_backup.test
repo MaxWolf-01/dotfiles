@@ -30,8 +30,9 @@ trap 'rm -rf "$work"; kill "$agent_pid" 2>/dev/null' EXIT
 ssh-keygen -q -t ed25519 -N "" -C restic-backup-test -f "$work/key"
 ssh-add "$work/key" 2>/dev/null
 
-export HOME="$work/home"          # keeps ~/logs/backup out of the real home
+export HOME="$work/home"          # keeps ~/.cache/restic-check out of the real home
 export RUN_LOG_DIR="$work/runs"
+unset RUN_LOG_OUTPUT
 export SOPS_AGE_KEY_FILE="$work/age-key.txt"
 export PATH="$work/stub:$PATH"    # curl stub, so a test never sends mail
 mkdir -p "$HOME" "$work/stub" "$work/src"
@@ -82,10 +83,10 @@ password_command="cat $work/pw"
 backup_dirs_file="$work/dirs.txt"
 base_path="$work"
 compression="auto"
-keep_last="1"
-keep_daily="1"
-keep_weekly="1"
-keep_monthly="1"
+keep_within="10d"
+keep_within_daily="30d"
+keep_within_weekly="84d"
+keep_within_monthly="12m"
 CONF
 }
 
@@ -98,6 +99,10 @@ run_case() {  # $1 unit dir
 
 last_line() {  # $1 unit
     tail -1 "$RUN_LOG_DIR/$1-case.jsonl" 2>/dev/null
+}
+
+kept() {  # $1 run-log line: what the run printed, as its line names it
+    zstdcat "$(jq -r .output <<<"$1")"
 }
 
 # --- 1. unreachable: nothing listening on the port
@@ -125,6 +130,19 @@ check "a missing repository still runs to a green backup" 0 "$(run_case missing)
 check "it was initialised" "yes" "$([ -f "$work/fresh-repo/config" ] && echo yes || cat "$work/out.txt")"
 check "the run is logged ok" ok "$(jq -r .outcome <<<"$(last_line missing)")"
 check "a green run sends nothing" "" "$(cat "$ALERTS_SENT")"
+
+# --- a copy off rsync.net is pruned after the run, by the config's durations; tests/rsyncnet/logins.test has rsync.net's
+
+write_config pruned "$work/pruned-repo"
+in_pruned() { restic --repo "$work/pruned-repo" --password-file "$work/pw" "$@" 2>/dev/null; }
+in_pruned init >/dev/null
+for when in "400 days ago 12:00" "20 days ago 09:00" "20 days ago 12:00" "3 days ago 09:00" "3 days ago 12:00"; do
+    in_pruned backup --time "$(date -d "$when" '+%F %T')" "$work/src" >/dev/null
+done
+check "a run into it goes through" 0 "$(run_case pruned)"
+check "it keeps every snapshot of the last days, a day's last one after that, and none past every duration" \
+    "$(for when in "20 days ago 12:00" "3 days ago 09:00" "3 days ago 12:00"; do date -d "$when" '+%FT%H:%M'; done)" \
+    "$(in_pruned snapshots --json | jq -r '.[].time[:16]' | head -n -1)"
 
 # --- 4. an existing repository under an exclusive lock left by a dead run
 #
@@ -334,10 +352,26 @@ line=$(last_line damaged)
 check "it is logged fail" fail "$(jq -r .outcome <<<"$line")"
 check "the check is recorded as failed" failed "$(jq -r .stats.check <<<"$line")"
 check "with its output kept" \
-    "yes" "$([ -s "$(jq -r .stats.check_log <<<"$line")" ] && echo yes || echo no)"
+    "yes" "$(kept "$line" | grep -q "Fatal: repository contains errors" && echo yes || kept "$line")"
 check "and it notifies" \
     "yes" \
     "$(grep -q 'damaged-case - Integrity Check Failed' "$ALERTS_SENT" && echo yes || cat "$ALERTS_SENT")"
+
+# --- a file restic may not read, and a backup it gives up on: its words are in the run's output
+
+write_config unread "$work/fresh-repo"
+touch "$work/src/locked"; chmod 000 "$work/src/locked"
+check "a file restic may not read leaves the run green" 0 "$(run_case unread)"
+rm -f "$work/src/locked"
+line=$(last_line unread)
+check "with a warning, and the file named in what is kept" "1 yes" \
+    "$(jq -r .stats.warnings <<<"$line") $(kept "$line" | grep -q 'src/locked.*permission denied' && echo yes || kept "$line")"
+
+: >"$ALERTS_SENT"
+write_config gaveup "$work/fresh-repo"
+echo 'backup_opts="--no-such-flag"' >>"$work/gaveup/case.conf"
+check "a backup restic refuses fails the run" 1 "$(run_case gaveup)"
+check "and restic's reason is kept" yes "$(kept "$(last_line gaveup)" | grep -q 'unknown flag: --no-such-flag' && echo yes || echo no)"
 
 # --- 13. the ssh session dies under the check
 #
@@ -349,6 +383,11 @@ real_restic=$(command -v restic)
 cat >"$work/stub/restic" <<STUB
 #!/usr/bin/env bash
 if [ "\$1" = check ] && [ -e "$work/drop-the-check" ]; then
+    if [ -s "$work/drop-the-check" ]; then
+        cat "$work/drop-the-check" >&2
+        rm "$work/drop-the-check"
+        exit 1
+    fi
     rm "$work/drop-the-check"
     echo "subprocess ssh: Read from remote host backup.example.net: Connection reset by peer" >&2
     echo "Load(<data/e3720a11f6>, 16959570, 0) failed: ssh command exited: exit status 255" >&2
@@ -371,8 +410,21 @@ check "but what dropped it, in ssh's words" \
     "Read from remote host backup.example.net: Connection reset by peer" \
     "$(jq -r .stats.check_interrupted <<<"$line")"
 check "and the output kept" \
-    "yes" "$([ -s "$(jq -r .stats.check_log <<<"$line")" ] && echo yes || echo no)"
+    "yes" "$(kept "$line" | grep -q "Fatal: repository contains errors" && echo yes || kept "$line")"
 check "it sends nothing" "" "$(cat "$ALERTS_SENT")"
+
+# The same over rclone, as restic 0.20.0 printed it with its ssh killed mid-check.
+cat >"$work/drop-the-check" <<'LOG'
+rclone: Timeout, server backup.example.net not responding.
+Load(<data/241106289f>, 18671533, 0) failed: rclone stdio connection already closed
+The repository is damaged and must be repaired.
+Fatal: repository contains errors
+LOG
+check "so does one dropped over rclone" "0 ok null" \
+    "$(run_case dropped) $(jq -r '.outcome + " " + (.stats.check | tostring)' <<<"$(last_line dropped)")"
+check "in ssh's words too" "Timeout, server backup.example.net not responding." \
+    "$(jq -r .stats.check_interrupted <<<"$(last_line dropped)")"
+check "and sends nothing either" "" "$(cat "$ALERTS_SENT")"
 check "a check that passes carries no interruption" \
     null "$(jq -r .stats.check_interrupted <<<"$(last_line missing)")"
 rm -f "$work/stub/restic"

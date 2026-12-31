@@ -34,6 +34,7 @@ let
       [[ -n ''${!var-} ]] && env+=(--setenv="$var=''${!var}")
     done
     exec systemd-run --user --collect --quiet --same-dir \
+      --property=OOMScoreAdjust=300 \
       --unit="firefox-$(date +%s)" "''${env[@]}" \
       /usr/bin/firejail ${firefoxBin} "$@"
   '';
@@ -155,6 +156,9 @@ in
       settings = {
         # Session & startup
         "browser.startup.page" = 3;
+        # Closing the windows one by one, or all at once from the desktop, makes each a
+        # closed window, and Firefox forgets the oldest beyond this many (default 5).
+        "browser.sessionstore.max_windows_undo" = 30;
         "browser.newtabpage.enabled" = false;
         "browser.newtabpage.activity-stream.showSponsoredTopSites" = false;
         "browser.aboutConfig.showWarning" = false;

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Append one run outcome to ~/logs/runs/<unit>.jsonl.
+# Append one run outcome to ~/logs/runs/<unit>.jsonl, and keep what a run printed beside it.
 #
 # The run log is where a scheduled job says what it did, in one machine-readable
 # line per run, so a reader can tell "nothing to do" from "never ran" without a
@@ -12,8 +12,9 @@ usage() {
     cat <<'EOF'
 Usage: run-log <unit> <ok|skip|fail> [--reason TEXT] [--stats JSON]
                [--page PATH [--headline JSON]]
+       run-log exec <unit> [--] COMMAND [ARG]...
 
-Appends one line to $RUN_LOG_DIR/<unit>.jsonl (default ~/logs/runs):
+The first form appends one line to $RUN_LOG_DIR/<unit>.jsonl (default ~/logs/runs):
 
   {"ts":"2026-08-17T22:00:01+02:00","unit":"working-rsyncnet",
    "outcome":"ok","reason":null,"stats":{}}
@@ -34,9 +35,80 @@ Appends one line to $RUN_LOG_DIR/<unit>.jsonl (default ~/logs/runs):
             labelled for them and in the order they are read, e.g.
             {"need attention":4}; the page counts as changed when they move
 
-An argument it cannot make sense of exits 2 and writes nothing.
+With exec, run-log runs COMMAND, passes on what it prints, stderr joined to stdout,
+and keeps it in $RUN_LOG_DIR/output/<unit>/<start>-<random>.log, which becomes
+.log.zst once COMMAND has ended. It exits as COMMAND did.
+
+  - A line COMMAND writes with run-log carries "output", the path of the
+    .log.zst (the .log stays where compressing it failed, as on a full disk).
+    Where COMMAND writes none for <unit>, exec writes it: ok for
+    exit 0, else fail with the exit code or the signal.
+  - COMMAND finds the .log in $RUN_LOG_OUTPUT. What it appends there itself is
+    kept and not printed.
+  - Output that cannot be kept is no reason not to run: exec says so on stderr,
+    and COMMAND runs with RUN_LOG_OUTPUT=/dev/null.
+
+An argument it cannot make sense of exits 2, and nothing is written or run.
+
+Examples:
+  run-log phone-sync skip --reason "phone is not reachable"
+  run-log exec phone-sync -- ./phone_sync.sh
+  zstdcat "$(tail -n 1 ~/logs/runs/phone-sync.jsonl | jq -r .output)"
 EOF
 }
+
+log_dir="${RUN_LOG_DIR:-$HOME/logs/runs}"
+
+# The unit name becomes a filename; keep it to something that cannot escape the
+# log directory or collide across case-insensitive tooling.
+check_unit() {
+    [[ "$1" =~ ^[a-z0-9][a-z0-9._-]*$ ]] && return
+    echo "run-log: bad unit name '$1' (lowercase letters, digits, . _ - ; must not start with . _ -)" >&2
+    exit 2
+}
+
+exec_unit() {  # <unit> [--] COMMAND [ARG]...
+    case "${1:-}" in -h|--help) usage; exit 0 ;; esac
+    local unit="${1:-}" status why signal
+    check_unit "$unit"
+    shift
+    [ "${1:-}" != -- ] || shift
+    [ $# -gt 0 ] || { echo "run-log: exec $unit needs a command to run" >&2; exit 2; }
+
+    local dir="$log_dir/output/$unit"
+    if ! { mkdir -p "$dir" && RUN_LOG_OUTPUT=$(mktemp "$dir/$(date +%Y%m%dT%H%M%S)-XXXX.log"); }; then
+        echo "run-log: cannot write in $dir, so the output of this $unit run is not kept" >&2
+        export RUN_LOG_OUTPUT=/dev/null
+        exec "$@"
+    fi
+    export RUN_LOG_OUTPUT
+
+    # systemd and a terminal signal the whole group: COMMAND ends, and this stays to record it. A handler is not
+    # inherited by COMMAND, as an ignored signal would be.
+    trap : HUP INT TERM
+    # tee ignores the signal: it ends once COMMAND, which may still print while it stops, has closed the pipe.
+    "$@" 2>&1 | (trap '' HUP INT TERM; exec tee -a "$RUN_LOG_OUTPUT")
+    status=${PIPESTATUS[0]}
+
+    if ! grep -qsF "$(jq -cn --arg o "$RUN_LOG_OUTPUT.zst" '$o')" "$log_dir/$unit.jsonl"; then
+        if [ "$status" -eq 0 ]; then
+            "${BASH_SOURCE[0]}" "$unit" ok
+        else
+            why="exited $status"
+            if [ "$status" -gt 128 ] && signal=$(kill -l "$status" 2>/dev/null); then
+                why="ended by SIG$signal"
+            fi
+            "${BASH_SOURCE[0]}" "$unit" fail --reason "$why"
+        fi
+    fi
+    zstd -q --rm "$RUN_LOG_OUTPUT" || echo "run-log: not compressed: $RUN_LOG_OUTPUT" >&2
+    exit "$status"
+}
+
+if [ "${1:-}" = exec ]; then
+    shift
+    exec_unit "$@"
+fi
 
 unit=""
 outcome=""
@@ -80,12 +152,7 @@ outcome="${positional[1]}"
 
 # tests/vpn/fakes.py (log_in_process) refuses what the checks below refuse: change both.
 
-# The unit name becomes a filename; keep it to something that cannot escape the
-# log directory or collide across case-insensitive tooling.
-if ! [[ "$unit" =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
-    echo "run-log: bad unit name '$unit' (lowercase letters, digits, . _ - ; must not start with . _ -)" >&2
-    exit 2
-fi
+check_unit "$unit"
 
 case "$outcome" in
     ok|skip|fail) ;;
@@ -118,6 +185,12 @@ if [ -n "$headline" ]; then
     fi
 fi
 
+output=""
+case "${RUN_LOG_OUTPUT:-}" in
+    ""|/dev/null) ;;
+    *) output="$RUN_LOG_OUTPUT.zst" ;;
+esac
+
 # Build the line before opening the file: a jq that dies mid-way then appends
 # nothing instead of half a record.
 if ! line=$(jq -c -n \
@@ -128,8 +201,10 @@ if ! line=$(jq -c -n \
     --argjson stats "$stats" \
     --arg page "$page" \
     --argjson headline "${headline:-null}" \
+    --arg output "$output" \
     '{ts: $ts, unit: $unit, outcome: $outcome,
       reason: (if $reason == "" then null else $reason end), stats: $stats}
+     + (if $output == "" then {} else {output: $output} end)
      + (if $page == "" then {} else {page: $page} end)
      + (if $headline == null then {} else {headline: $headline} end)')
 then
@@ -137,7 +212,6 @@ then
     exit 1
 fi
 
-log_dir="${RUN_LOG_DIR:-$HOME/logs/runs}"
 if ! mkdir -p "$log_dir"; then
     echo "run-log: cannot create $log_dir" >&2
     exit 1
@@ -146,4 +220,7 @@ fi
 # O_APPEND, and the line is far below PIPE_BUF, so concurrent runs of different
 # units — or the same unit on two hosts sharing a synced home — interleave
 # whole lines rather than tearing one.
-printf '%s\n' "$line" >> "$log_dir/$unit.jsonl"
+file="$log_dir/$unit.jsonl"
+# A run cut off by a full disk leaves a line without its end, which this one would become part of.
+[ -z "$(tail -c 1 "$file" 2>/dev/null)" ] || line=$'\n'$line
+printf '%s\n' "$line" >> "$file"

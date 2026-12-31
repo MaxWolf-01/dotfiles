@@ -22,8 +22,12 @@
   xdg.dataFile."gnome-shell/extensions/update-dot@maxwolf-01".source = ../../desktop/update-dot;
   # The quota spender on pc (the agents repo's bin/quota-spender), followed over ssh.
   xdg.dataFile."gnome-shell/extensions/spender-dot@maxwolf-01".source = ../../desktop/spender-dot;
+  # What is blocked on max (mx's `notify`), as a card.
+  xdg.dataFile."gnome-shell/extensions/ask-card@maxwolf-01".source = ../../desktop/ask-card;
   # The laptop mode switch (bin/mode).
   xdg.dataFile."gnome-shell/extensions/mode-switch@maxwolf-01".source = ../../desktop/mode-switch;
+  # Dictation (bin/dictate) and recording from the bar (bin/rec), and the latest recordings' way to a shared report (bin/scribe).
+  xdg.dataFile."gnome-shell/extensions/record-bar@maxwolf-01".source = ../../desktop/record-bar;
 
   dconf.settings = {
     "org/gnome/shell/keybindings" = {
@@ -53,8 +57,10 @@
         "vpn-dot@maxwolf-01"
         "update-dot@maxwolf-01"
         "spender-dot@maxwolf-01"
-        # Last: each of these goes to the left end of the bar's right side, so the switch stays apart from the dots.
+        "ask-card@maxwolf-01"
+        # Last: each of these goes to the left end of the bar's right side, so the two strips stay apart from the dots.
         "mode-switch@maxwolf-01"
+        "record-bar@maxwolf-01"
       ];
       # The order is what switch-to-application-N counts; Ghostty stays first.
       favorite-apps = [
@@ -165,6 +171,7 @@
         "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/"
         "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom1/"
         "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom2/"
+        "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom3/"
       ];
     };
 
@@ -182,11 +189,19 @@
       binding = "<Primary><Super>n";
     };
 
-    # Custom: what a waiting notification's button does (notify, one of mx's commands). By its path: GNOME's own PATH has no mx on it.
+    # Custom: what "Go to prompt" of the newest ask does (notify, one of mx's commands). By its path: GNOME's own PATH has no mx on it.
     "org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom2" = {
       name = "Go to what waits on me";
       command = "${config.home.homeDirectory}/repos/github/MaxWolf-01/agents/mx/bin/notify go";
       binding = "<Super>g";
+    };
+
+    # Custom: dictate; pressed again, the text goes to the clipboard. GNOME's own PATH lacks what bin/dictate runs.
+    "org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom3" = {
+      name = "Dictate";
+      command = let home = config.home.homeDirectory; in
+        "env PATH=${home}/.nix-profile/bin:${home}/.local/bin:${home}/bin:/usr/local/bin:/usr/bin:/bin ${home}/bin/dictate toggle";
+      binding = "<Primary><Super>space";
     };
 
     # ibus lives under /desktop/ibus/, not /org/freedesktop/ibus/.

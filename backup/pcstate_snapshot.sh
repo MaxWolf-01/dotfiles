@@ -52,6 +52,19 @@ if [ -d "$HOME/data/github-traffic" ]; then
     cp -a "$HOME/data/github-traffic/." "$gh_traffic_stage/"
 fi
 
+# --- job run logs -----------------------------------------------------------
+# One line per run of each of pc's scheduled jobs, and what the ended runs printed.
+# A line is appended to while this copies, so the last one can be cut short, which
+# every reader of them passes over. A running job's .log is left out: it is
+# replaced by its .zst when the job ends, and a copy of it would then fail.
+run_logs_stage="$stage/run-logs"
+rm -rf "$run_logs_stage"
+mkdir -p "$run_logs_stage"
+run_logs=("$HOME/logs/runs"/*.jsonl "$HOME/logs/runs"/output/*/*.zst)
+if [ ${#run_logs[@]} -gt 0 ]; then
+    (cd "$HOME/logs/runs" && cp -a --parents "${run_logs[@]#"$PWD/"}" "$run_logs_stage/")
+fi
+
 # --- sftpgo (file drop) ----------------------------------------------------
 # Accounts, quotas, shares and event rules — none of it reproducible from the
 # Nix config. SFTPGo's own dump is the right unit: it is exactly what `loaddata`

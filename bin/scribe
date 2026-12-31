@@ -7,28 +7,32 @@
 
 Each step runs alone on the files it is given and prints its result, so steps compose in a pipe:
 
-    scribe words AUDIO     words with times, as ElevenLabs Scribe heard them    $0.22 an hour
+    scribe words AUDIO     words with times, as the service heard them          ElevenLabs $0.22 an hour, MAI-Transcribe $0.10
     scribe voices WORDS    the same words, each with who said it                 laptop time; Claude for a voice nobody knows
     scribe clean CONV      the transcript made easy to read                      Claude
     scribe notes CONV      summary, chapters, follow-ups, quotes                 Claude
     scribe slides VIDEO    the slides of a talk and when each was shown          laptop time
     scribe page CONV       the transcript or notes as markdown, or the page      nothing
 
-AUDIO is an audio file or a recording's folder, as `rec path ID` prints it. WORDS and CONV are
+AUDIO is an audio file or a recording's folder, as `rec path ID` prints it; one that took the computer's sound
+too is heard as one mix here, and its two sides apart only by `make`. WORDS and CONV are
 a file, or - for stdin; CONV is conversation.json's shape (`scribe/conversation.py` in dotfiles).
 
 `scribe make PROJECT` runs the steps a project needs, and only those whose input changed: a
 project is a folder whose project.toml lists recordings, or names a talk's url (`scribe make
 --help` says what it holds). Transcriptions paid for are kept in $XDG_DATA_HOME/scribe/,
-whatever runs them, and no second of audio is sent twice. The people known by voice are kept
+whatever runs them, and no second of audio is sent to one service twice. The people known by voice are kept
 there too (`scribe people`); `scribe clips` and `scribe verdicts` have their voices confirmed
 by ear. The Claude steps run through mx's `model-runs`. The
-transcription needs ELEVENLABS_API_KEY; `make` fetches it with `with-secrets elevenlabs`, a
-step run by hand reads it from the environment.
+transcription needs its service's key, ELEVENLABS_API_KEY or AZURE_SPEECH_KEY (with
+AZURE_SPEECH_REGION, westeurope unless set); `make` fetches it with `with-secrets elevenlabs` or
+`with-secrets azure-speech`, a step run by hand reads it from the environment.
 
 Examples:
 
     r=$(rec path 2026-12-18-120659-zephylux); scribe words "$r" | scribe voices - "$r" | scribe clean -
+    scribe recordings --in ~/Documents/scribe
+    scribe make "$(scribe new 2026-12-23-190412-zephylux --in ~/Documents/scribe --me Max)" --background
     scribe make ~/Documents/scribe/2026-12-18-hackathon
     scribe make ~/Documents/library/agent-swarms --audio talk.m4a --video talk.mp4
     scribe make ~/Documents/scribe/2026-12-18-hackathon --again notes
@@ -36,10 +40,12 @@ Examples:
     scribe people alex-ortner --name Alex
     scribe clips ~/voice-clips && ratings serve ~/voice-clips --scale swipe; scribe verdicts ~/voice-clips
     scribe share ~/Documents/scribe/2026-12-18-hackathon
+    with-secrets azure-speech scribe words talk.m4a
     with-secrets elevenlabs scribe usage
 """
 
 import datetime as dt
+import html
 import os
 import re
 import shlex
@@ -55,7 +61,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import tyro  # noqa: E402
 from tyro.extras import SubcommandApp  # noqa: E402
 
-from scribe.common import LOG, Failed, Progress, print_json, read_input, read_json  # noqa: E402
+from scribe.common import LOG, Failed, Progress, hms, print_json, read_input, read_json, run_cmd  # noqa: E402
+from scribe.services import DEFAULT  # noqa: E402
 from scribe.terminal import error  # noqa: E402
 
 app = SubcommandApp()
@@ -72,13 +79,15 @@ class WordsArgs:
     """Language code (en, de, ...) for audio in one language. auto lets the transcription model detect it."""
     keyterms: list[str] = field(default_factory=list)
     """Words the transcription should expect: a rare name, a product, jargon. ElevenLabs charges 20% more for them."""
+    service: Literal["elevenlabs", "mai"] = DEFAULT
+    """Who transcribes: ElevenLabs Scribe v3, or Microsoft's MAI-Transcribe-2.5. A project says it as `service` in its project.toml."""
     again: bool = False
     """Pay for the transcription again, though it was transcribed before."""
 
 
 @app.command(name="words")
 def words(args: WordsArgs) -> None:
-    """Transcribe audio; print its words with times. A second run on the same audio pays nothing.
+    """Transcribe audio; print its words with times. A second run on the same audio with the same service pays nothing.
 
     Prints {"audio": [{"file", "sha256", "seconds", "clock"}], "from", "to", "language", "transcription",
     "words": [{"text", "start", "end", "type", "speaker_id"}]}, times in seconds of the audio given."""
@@ -88,7 +97,7 @@ def words(args: WordsArgs) -> None:
     span = w.span_between(audio, *(dt.datetime.fromisoformat(x).astimezone() for x in args.between)) if args.between else None
     progress = Progress()
     with progress.step("words"):
-        got = w.transcribe(audio, running, span, args.language, args.keyterms, fresh=args.again, progress=progress)
+        got = w.transcribe(audio, running, span, args.language, args.keyterms, fresh=args.again, progress=progress, by=args.service)
     print_json(got)
     progress.summary()
 
@@ -132,7 +141,7 @@ def voices(args: VoicesArgs) -> None:
     progress = Progress()
     before = read_json(Path(args.before).expanduser()) if args.before else None
     with progress.step("voices"):
-        conv = v.hear(got, lambda a, b, to: w.pcm(audio, a, b, to, fmt="wav"), people.every(), args.names + expected, args.context, args.me,
+        conv = v.hear(got, lambda a, b, to, _: w.pcm(audio, a, b, to, fmt="wav"), people.every(), args.names + expected, args.context, args.me,
                       args.model, progress, before)
     print_json(conv)
     progress.summary()
@@ -246,6 +255,11 @@ class MakeArgs:
     """A talk's video, for its slides."""
     model: str = "opus"
     """Claude model for naming voices, the notes and the clean-up."""
+    notify: bool = False
+    """Put up a desktop notification when it is done, or when it failed, saying why."""
+    background: bool = False
+    """Run as a systemd user unit, which outlives this terminal and the desktop's shell, with --notify; returns once the
+    make has begun. It reads no key from the environment, only through with-secrets."""
 
 
 @app.command(name="make")
@@ -256,8 +270,19 @@ def make(args: MakeArgs) -> None:
     guests, with the `scribe rename` command that confirms or names them."""
     from scribe import project
 
+    if args.background:
+        command = [str(Path(__file__).resolve()), *(a for a in sys.argv[1:] if a != "--background"), "--notify"]
+        print(project.in_background(args.project, command))
+        return
     progress = Progress()
-    folder = project.make(args.project, args.again, args.audio, args.video, args.model, progress)
+    try:
+        folder = project.make(args.project, args.again, args.audio, args.video, args.model, progress)
+    except Exception as exc:
+        if args.notify:
+            desktop_says("Transcription failed", f"{args.project.name}: {exc}")
+        raise
+    if args.notify:
+        desktop_says("Transcribed", project.title_of(folder) or folder.name)
     progress.summary()
     for about, names, command in project.who(folder):
         progress.command(about, names, command)
@@ -265,6 +290,82 @@ def make(args: MakeArgs) -> None:
 
 
 make.__doc__ = make.__doc__ + "\n\n" + __import__("scribe.project", fromlist=["x"]).__doc__
+
+
+def desktop_says(summary: str, body: str) -> None:
+    try:
+        run_cmd(["notify-send", "--app-name=scribe", summary, html.escape(body, quote=False)], "putting up the notification")
+    except Failed as exc:
+        LOG.write(str(exc))
+
+
+@dataclass
+class NewArgs:
+    lines: Annotated[list[str], tyro.conf.Positional]
+    """The recordings' ids, as `rec ls` lists them, in any order; a stretch of one as project.toml lists it, ID#23:35-00:25."""
+    in_: Annotated[Path, tyro.conf.arg(name="in")]
+    """The folder the project's folder is made in."""
+    me: str = ""
+    """Your person id or name, for the project's `me`."""
+
+
+@app.command(name="new")
+def new(args: NewArgs) -> None:
+    """Make a project of one or more recordings, for `scribe make`, and print its folder, named by the earliest one's id.
+
+    The project lists the recordings in the order they were made, and takes over what any service heard of them already
+    (`any_service`). One that lists exactly these already is left as it is; where the folder of that name lists others, the new
+    one gets a number: ID-2."""
+    from scribe import recordings
+
+    print(recordings.new(args.lines, args.in_, args.me))
+
+
+@dataclass
+class PaidAgainArgs:
+    projects: Annotated[list[Path], tyro.conf.Positional]
+    """The projects' folders."""
+
+
+@app.command(name="paid-again")
+def paid_again(args: PaidAgainArgs) -> None:
+    """Print how many seconds of audio projects had transcribed that a project `scribe new` makes of their recordings would
+    pay for a second time: what no kept transcription covers, each side of a call counted. Pays nothing and changes nothing."""
+    from scribe import recordings
+
+    print(f"{recordings.paid_again(args.projects):.0f}")
+
+
+@dataclass
+class RecordingsArgs:
+    in_: Annotated[Path, tyro.conf.arg(name="in")]
+    """The folder whose projects are looked through."""
+    last: int = 10
+    """How many recordings."""
+    json: bool = False
+    """Print them as JSON."""
+
+
+@app.command(name="recordings")
+def recordings_(args: RecordingsArgs) -> None:
+    """List the latest recordings, newest first, with what became of each.
+
+    JSON schema (--json): [{"id": "str", "start": "ISO 8601", "end": "ISO 8601|null", "seconds": float, "projects":
+    [{"folder": "path", "recordings": ["str"], "making": bool, "title": "str|null", "report": "path|null",
+    "link": "url|null"}]}]
+
+    `end` is null while it records. `making` says whether a `scribe make` runs on the project, `link` is null once the
+    share was taken down. `projects` are all that hold the recording, the one whose project.toml changed last first."""
+    from scribe import recordings
+
+    got = recordings.latest(args.in_, args.last)
+    if args.json:
+        print_json(got)
+        return
+    for r in got:
+        for p in r["projects"] or [{}]:
+            state = "in no project" if not p else "being made" if p["making"] else p["link"] or p["report"] or f"not made yet, {p['folder']}"
+            print(f"{r['id']}\t{hms(r['seconds'])}\t{p.get('title') or ''}\t{state}")
 
 
 @dataclass

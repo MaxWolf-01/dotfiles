@@ -13,13 +13,16 @@ by the id of someone known by voice or by a plain name, for Claude to name the v
 Every voice is compared with everyone known by voice, listed or not; someone becoming known
 remakes nothing until --again voices.
 `me` is who the notes are written for, `context` what is known about the recording, `date`,
-`language` and `keyterms` what the transcription is told. `want` picks from transcript,
-notes, clean, slides and page; without it a project gets transcript, notes and page, and
-slides where a video is given.
+`language` and `keyterms` what the transcription is told. `service` is who transcribes, elevenlabs
+or mai; without it, mai. `any_service` = true takes over what another service heard already, and has only
+the rest transcribed. `want` picks from transcript, notes, clean, slides and page;
+without it a project gets transcript, notes and page, and slides where a video is given.
 
 A project's time is the clock with the gaps taken out: its recordings and stretches are laid
 where the clock puts them, time in which none ran is cut, and where two overlap their audio
-is mixed. Recordings are found with `rec path`, and nothing else here knows where they are.
+is mixed. A recording that took the computer's sound too has its two sides transcribed apart, each paid
+for by the hour: every word of the microphone's is `me`'s, and the voices of the computer's side are told apart
+like any others. Recordings are found with `rec path`, and nothing else here knows where they are.
 
 Beside project.toml, make writes conversation.json, analysis.json, clean.json, figures.json and
 slides/, <folder>.md, analysis.md, clean.md, report.html and audio.opus, and in cache/ what
@@ -39,12 +42,11 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import tempfile
 import tomllib
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from scribe import clean as clean_step
@@ -53,14 +55,16 @@ from scribe import people as people_store
 from scribe import voices as voices_step
 from scribe import words as words_step
 from scribe.common import LOG, Failed, Progress, encode, hms, read_json, recording_date, run_cmd, sha256_of, slug, write_json
-from scribe.conversation import labels, people, shape_of, with_surnames
+from scribe.conversation import by_utterance, labels, people, shape_of, with_surnames
 from scribe.page import render_folder
+from scribe.sides import MICROPHONE
+from scribe.services import DEFAULT, UNNAMED, fetch_secrets, service
 
 
 STEPS = ["words", "voices", "clean", "notes", "slides", "page"]
 AFTER = {"words": ["voices"], "voices": ["clean", "notes", "page"], "clean": ["page"], "notes": ["page"], "slides": ["page"]}
 """What each step's output is made into."""
-FIELDS = {"title", "recordings", "url", "date", "people", "me", "context", "language", "keyterms", "want"}
+FIELDS = {"title", "recordings", "url", "date", "people", "me", "context", "language", "keyterms", "service", "any_service", "want"}
 WANTS = {"transcript", "notes", "clean", "slides", "page"}
 STRETCH = re.compile(r"^(?P<id>[^#]+)(?:#(?P<a>\d{1,2}:\d{2})-(?P<b>\d{1,2}:\d{2}))?$")
 SLIDES = Path(__file__).resolve().parent / "slides.py"
@@ -70,7 +74,7 @@ SLIDES = Path(__file__).resolve().parent / "slides.py"
 
 
 class Entry:
-    """One line of `recordings`: the recording, its audio, and the clock times it is cut to."""
+    """One line of `recordings`, or one side of it: the recording, its audio, and the clock times it is cut to."""
 
     id: str
     audio: list
@@ -79,6 +83,12 @@ class Entry:
     span: tuple[float, float] | None = None
     pieces: list = field(default_factory=list)
     """(clock from, clock to, file, seconds into the file) for every stretch of a file the entry holds."""
+    side: str | None = None
+    """Which channel its audio is, in a recording that took the computer's sound too."""
+
+    @property
+    def name(self) -> str:
+        return self.id + (f"#{self.clock[0]:%H%M}-{self.clock[1]:%H%M}" if self.clock else "") + (f" {self.side}" if self.side else "")
 
 
 def make(folder: Path, again: list[str] = (), audio: Path | None = None, video: Path | None = None, model: str = "opus",
@@ -93,9 +103,47 @@ def make(folder: Path, again: list[str] = (), audio: Path | None = None, video: 
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise Failed(f"another scribe make is working on {folder}; this one would only repeat it")
+    if "NOTIFY_SOCKET" in os.environ:  # in_background's systemd-run waits for this
+        subprocess.run(["systemd-notify", "--ready"])
+        del os.environ["NOTIFY_SOCKET"]
     m = Make(folder, read_project(folder), again, audio, video, model, progress or Progress())
     m.run()
     return folder
+
+
+def title_of(folder: Path) -> str | None:
+    """The title the notes give, else project.toml's."""
+    notes = folder / "analysis.json"
+    return (read_json(notes).get("title") if notes.exists() else None) or read_project(folder).get("title")
+
+
+def is_making(folder: Path) -> bool:
+    """Whether a make runs on the folder. Read from the kernel's list, since trying the lock would hold it for a
+    moment and turn away a make that starts then. By inode alone: btrfs shows another device there than stat does."""
+    try:
+        inode = str((folder / "cache" / "make.lock").stat().st_ino)
+    except FileNotFoundError:
+        return False
+    locks = (line.split() for line in Path("/proc/locks").read_text().splitlines())
+    return any(f[1] == "FLOCK" and f[5].rsplit(":", 1)[1] == inode for f in locks)
+
+
+def in_background(folder: Path, command: list[str]) -> str:
+    """Starts command, a make of the folder, as a systemd user unit, and returns the unit's name once the make holds its lock."""
+    folder = folder.expanduser().resolve()
+    if not (folder / "project.toml").is_file():
+        raise Failed(f"{folder} has no project.toml. `scribe make --help` says what one holds.")
+    read_project(folder)
+    if is_making(folder):
+        raise Failed(f"another scribe make is working on {folder}")
+    unit = f"scribe-make-{slug(folder.name, 80)}"
+    # The user manager's own environment lacks what the shell adds; what the notes' `claude` logs in with is in nix/home/claude-token.sh.
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "XDG_DATA_HOME")} | {"CLAUDE_ACCOUNT_SWITCH": "ignore"}
+    run_cmd(["systemd-run", "--user", "--collect", "--quiet", "--same-dir", "--expand-environment=no", f"--unit={unit}", f"--description=scribe make {folder.name}",
+             "--service-type=notify", "--property=NotifyAccess=all", "--property=TimeoutStartSec=infinity",
+             *(f"--setenv={k}={v}" for k, v in env.items()), "--", *command],
+            f"starting the make (journalctl --user -u {unit} has its output)")
+    return unit
 
 
 def read_project(folder: Path) -> dict:
@@ -110,6 +158,7 @@ def read_project(folder: Path) -> dict:
         raise Failed("project.toml names `recordings` or a `url`, one of the two")
     if set(p.get("want", [])) - WANTS:
         raise Failed(f"want holds {', '.join(sorted(set(p['want']) - WANTS))}; it can hold {', '.join(sorted(WANTS))}")
+    service(p.get("service", DEFAULT))
     return p
 
 
@@ -203,9 +252,10 @@ class Make:
             self.progress.say("made " + ", ".join(self.ran))
 
     def voices_key(self) -> str:
-        v = read_verdicts(self.folder)
-        return digest(read_json(self.folder / "cache" / "words.json"), self.p.get("people", []), self.p.get("context", ""),
-                      *([v] if v else []))  # a project with none keeps the key it had before verdicts
+        v, words = read_verdicts(self.folder), read_json(self.folder / "cache" / "words.json")
+        two_sided = any(w.get("speaker_id") == MICROPHONE for w in words["words"])
+        return digest(words, self.p.get("people", []), self.p.get("context", ""),
+                      *([v] if v else []), *([self.p.get("me", "")] if two_sided else []))  # what is absent leaves the key as it was before there was such a thing
 
     def reckon(self) -> None:
         """After a rename: the conversation as it is now is what the notes and the clean-up are made from."""
@@ -215,8 +265,7 @@ class Make:
                 self.record(name, digest(shape_of(conv), self.p.get("context", ""), *extra))
 
     def title(self) -> str:
-        an = self.folder / "analysis.json"
-        return (read_json(an)["title"] if an.exists() else "") or self.p.get("title") or self.folder.name
+        return title_of(self.folder) or self.folder.name
 
     # ------------------------------------------------------------ words
 
@@ -229,7 +278,7 @@ class Make:
             merged = {**got, "stretches": []}
         else:
             entries = self.entries()
-            got = [self.words_of(e.id + (f"#{e.clock[0]:%H%M}-{e.clock[1]:%H%M}" if e.clock else ""), e.audio, e.running, e.span) for e in entries]
+            got = [self.words_of(e.name, e.audio, e.running, e.span) for e in entries]
             merged = self.merge(entries, got)
         if not out.exists() or read_json(out) != merged:
             write_json(out, merged)
@@ -238,11 +287,13 @@ class Make:
     def words_of(self, name: str, audio: list, running: bool, span) -> dict:
         terms = self.p.get("keyterms", [])
         lang = self.p.get("language", "auto")
-        out = self.folder / "cache" / "words" / f"{slug(name, 80)}.json"
-        key = digest([a.sha256 for a in audio], span, lang, terms, running)
+        by = self.p.get("service", DEFAULT)
+        out = words_file(self.folder, name)
+        others = self.p.get("any_service", False)
+        key = digest([a.sha256 for a in audio], span, lang, terms, running, *([by] if by != UNNAMED else []), *(["any"] if others else []))
 
         def transcribe() -> str:
-            got = words_step.transcribe(audio, running, span, lang, terms, fresh="words" in self.again, key=fetch_key, progress=self.progress)
+            got = words_step.transcribe(audio, running, span, lang, terms, fresh="words" in self.again, secrets=fetch_secrets, progress=self.progress, by=by, any_service=others)
             write_json(out, got)
             return f"{sum(w['type'] == 'word' for w in got['words']):,} words in {hms(got['to'] - got['from'])}"
 
@@ -272,39 +323,8 @@ class Make:
 
     def entries(self) -> list[Entry]:
         if not hasattr(self, "_entries"):
-            self._entries = [self.entry(x) for x in self.p["recordings"]]
+            self._entries = [e for x in self.p["recordings"] for e in sides_of(entry(x))]
         return self._entries
-
-    def entry(self, line: str) -> Entry:
-        m = STRETCH.match(line.strip())
-        if not m:
-            raise Failed(f"{line!r} in recordings is no recording id, nor one with a stretch such as ID#23:35-00:25")
-        r = subprocess.run(["rec", "path", m["id"]], capture_output=True, text=True)
-        if r.returncode:
-            raise Failed(f"rec path {m['id']} failed: {(r.stderr or r.stdout).strip()[-400:]}")
-        where = Path(r.stdout.strip())
-        audio, running = words_step.inputs([where])
-        if not audio:
-            raise Failed(f"recording {m['id']} holds no finished audio yet")
-        clocks = [(dt.datetime.fromisoformat(a.clock), a) for a in audio]
-        clock = span = None
-        if m["a"]:
-            start = clocks[0][0]
-            frm = start.replace(hour=int(m["a"].split(":")[0]), minute=int(m["a"].split(":")[1]), second=0, microsecond=0)
-            if frm < start - dt.timedelta(hours=1):
-                frm += dt.timedelta(days=1)
-            to = frm.replace(hour=int(m["b"].split(":")[0]), minute=int(m["b"].split(":")[1]))
-            if to <= frm:
-                to += dt.timedelta(days=1)
-            clock = (frm, to)
-            span = words_step.span_between(audio, frm, to)
-        e = Entry(m["id"], audio, running, clock, span)
-        for c0, a in clocks:
-            c1 = c0 + dt.timedelta(seconds=a.seconds)
-            lo, hi = (max(c0, clock[0]), min(c1, clock[1])) if clock else (c0, c1)
-            if lo < hi:
-                e.pieces.append((lo, hi, a, (lo - c0).total_seconds()))
-        return e
 
     def merge(self, entries: list[Entry], got: list[dict]) -> dict:
         """Every entry's words laid on the clock, the gaps in which none ran cut out."""
@@ -320,20 +340,26 @@ class Make:
             stretches.append({"at": round(at, 3), "seconds": round((hi - lo).total_seconds(), 3), "clock": lo.isoformat(timespec="milliseconds")})
             at += (hi - lo).total_seconds()
 
-        words = []
+        spoken = []
         for n, (e, w) in enumerate(zip(entries, got)):
+            words = []
             for x in w["words"]:
                 f = next((a for a in reversed(e.audio) if a.at <= x["start"]), e.audio[0])
                 c = dt.datetime.fromisoformat(f.clock) + dt.timedelta(seconds=x["start"] - f.at)
                 s = project_time(stretches, c)
                 words.append({**x, "start": round(s, 3), "end": round(s + x["end"] - x["start"], 3),
-                              **({"speaker_id": f"r{n + 1}:{x.get('speaker_id')}"} if len(entries) > 1 else {})})
-        words.sort(key=lambda x: x["start"])
+                              **({"speaker_id": MICROPHONE} if e.side == MICROPHONE else
+                                 {"speaker_id": f"r{n + 1}:{x.get('speaker_id')}"} if len(entries) > 1 else {})})
+            spoken.append(words)
+        words = by_utterance(spoken) if any(e.side for e in entries) else sorted((x for one in spoken for x in one), key=lambda x: x["start"])
         for st in stretches:
             st["recording"] = next(e.id for e in entries for lo, hi, *_ in e.pieces if lo <= dt.datetime.fromisoformat(st["clock"]) < hi)
         lang = next((w["language"] for w in got if w.get("language")), None)
+        # Without any_service only the first recording's is named: another text would have the voices heard again in projects made before.
+        named = got if self.p.get("any_service") else got[:1]
+        models = dict.fromkeys(m for w in named for m in w["transcription"].split(", "))
         return {"audio": [{"file": None, "sha256": digest(*(a.sha256 for e in entries for a in e.audio)), "seconds": round(at, 3), "clock": None}],
-                "from": 0.0, "to": round(at, 3), "language": lang, "transcription": got[0]["transcription"] if got else "",
+                "from": 0.0, "to": round(at, 3), "language": lang, "transcription": ", ".join(models),
                 "words": words, "stretches": stretches}
 
     # ------------------------------------------------------------ the audio
@@ -345,12 +371,14 @@ class Make:
             raise Failed("this step has to hear the talk, whose audio is gone: give it again with --audio FILE")
         return audio
 
-    def cut(self, a: float, b: float, to: Path) -> None:
-        """Seconds a to b of the audio the conversation's times refer to, as 16 kHz mono WAV at `to`."""
+    def cut(self, a: float, b: float, to: Path, microphone: bool) -> None:
+        """Seconds a to b of the audio the conversation's times refer to, as 16 kHz mono WAV at `to`: of the
+        microphone's side of calls, or of everything else."""
         if self.p.get("url"):
             words_step.pcm(self.talk_file(), a, b, to, fmt="wav")
         else:
-            build_audio(self.entries(), read_json(self.folder / "cache" / "words.json")["stretches"], to, a, b)
+            build_audio([e for e in self.entries() if (e.side == MICROPHONE) == microphone],
+                        read_json(self.folder / "cache" / "words.json")["stretches"], to, a, b)
 
     def opus(self) -> None:
         """audio.opus, the audio the page plays, made once from the project's audio."""
@@ -520,16 +548,53 @@ def subprocess_in(cwd: Path, cmd: list[str]) -> str:
     return r.stdout
 
 
-def fetch_key() -> str:
-    """The transcription service's key: from the environment, else through with-secrets."""
-    if key := os.environ.get("ELEVENLABS_API_KEY"):
-        return key
-    if not shutil.which("with-secrets"):
-        raise Failed("ELEVENLABS_API_KEY is not set and with-secrets is not on PATH to fetch it")
-    key = run_cmd(["with-secrets", "elevenlabs", "printenv", "ELEVENLABS_API_KEY"], "fetching the ElevenLabs key").strip()
-    if not key:
-        raise Failed("with-secrets elevenlabs gave no ELEVENLABS_API_KEY")
-    return key
+def words_file(folder: Path, name: str) -> Path:
+    """Where a project keeps the words of its entry of this name."""
+    return folder / "cache" / "words" / f"{slug(name, 80)}.json"
+
+
+def entry(line: str) -> Entry:
+    """What a line of `recordings` names."""
+    m = STRETCH.match(line.strip())
+    if not m:
+        raise Failed(f"{line!r} in recordings is no recording id, nor one with a stretch such as ID#23:35-00:25")
+    r = subprocess.run(["rec", "path", m["id"]], capture_output=True, text=True)
+    if r.returncode:
+        raise Failed(f"rec path {m['id']} failed: {(r.stderr or r.stdout).strip()[-400:]}")
+    where = Path(r.stdout.strip())
+    audio, running = words_step.inputs([where])
+    if not audio:
+        raise Failed(f"recording {m['id']} holds no finished audio yet")
+    clocks = [(dt.datetime.fromisoformat(a.clock), a) for a in audio]
+    clock = span = None
+    if m["a"]:
+        clock = clock_of(m, clocks[0][0])
+        span = words_step.span_between(audio, *clock)
+    e = Entry(m["id"], audio, running, clock, span)
+    for c0, a in clocks:
+        c1 = c0 + dt.timedelta(seconds=a.seconds)
+        lo, hi = (max(c0, clock[0]), min(c1, clock[1])) if clock else (c0, c1)
+        if lo < hi:
+            e.pieces.append((lo, hi, a, (lo - c0).total_seconds()))
+    return e
+
+
+def clock_of(m: re.Match, start: dt.datetime) -> tuple[dt.datetime, dt.datetime]:
+    """The clock times of a line's stretch, in a recording that began at start."""
+    (h0, m0), (h1, m1) = (map(int, m[k].split(":")) for k in "ab")
+    frm = start.replace(hour=h0, minute=m0, second=0, microsecond=0)
+    if frm < start - dt.timedelta(hours=1):
+        frm += dt.timedelta(days=1)
+    to = frm.replace(hour=h1, minute=m1)
+    return frm, to if to > frm else to + dt.timedelta(days=1)
+
+
+def sides_of(entry: Entry) -> list[Entry]:
+    """The entry, or where its recording took the computer's sound too, one entry for each side."""
+    channels = read_json(entry.audio[0].path.parent / "recording.json").get("channels", [])
+    return [replace(entry, side=side, audio=[replace(a, channel=n) for a in entry.audio],
+                    pieces=[(lo, hi, replace(a, channel=n), off) for lo, hi, a, off in entry.pieces])
+            for n, side in enumerate(channels)] or [entry]
 
 
 def project_time(stretches: list[dict], clock: dt.datetime) -> float:
@@ -576,7 +641,7 @@ def build_audio(entries: list[Entry], stretches: list[dict], out: Path, frm: flo
                 lst.write_text("".join("file '" + str(a.path).replace("'", "'\\''") + "'\n" for a, _, _ in files))
                 inputs.append(lst)
                 graph.append(f"[{k}:a:0]atrim=start={files[0][1]:.6f}:duration={end - s:.6f},asetpts=N/SR/TB,"
-                             f"aresample=16000,aformat=sample_fmts=fltp:channel_layouts=mono[r{k}]")
+                             f"{'' if e.audio[0].channel is None else words_step.only(e.audio[0].channel) + ','}aresample=16000,aformat=sample_fmts=fltp:channel_layouts=mono[r{k}]")
                 parts.append(f"[r{k}]")
                 at = end
             if parts:

@@ -57,7 +57,7 @@ let
   state = "${config.home.homeDirectory}/.local/state/container-hub";
   socket = "${state}/hub.sock";
   peerSocket = name: "${state}/peers/${name}.sock";
-  scriptPath = lib.makeBinPath ((with pkgs; [ bash coreutils gnused perl uv git curl ]) ++ [ config.programs.tmux.package ] ++ cfg.tools);
+  scriptPath = lib.makeBinPath ((with pkgs; [ bash coreutils gnused perl uv git curl bun ]) ++ [ config.programs.tmux.package ] ++ cfg.tools);
   dotfiles = "${config.home.homeDirectory}/.dotfiles";
   peers = cfg.peers;
 in
@@ -69,14 +69,23 @@ in
       the hub on 127.0.0.1:8377 as well, for a browser on this host. Every
       user of the host can open that port, so it is only for a host where all
       of them are max'';
-    lifelog = lib.mkEnableOption ''
-      the life items in the queue of what waits on max, read from lifelog in
-      secrets/ (the hub's --lifelog). Only on the host that holds lifelog's
-      sources: a hub that relays this one lists them from here'';
+    lifelog = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        The lifelog package the life items in the queue of what waits on max
+        are read with (the hub's --lifelog). ./lifelog.nix sets it on the host
+        that holds lifelog's store: a hub that relays this one lists them from here.'';
+    };
     judgments = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = "The file the queue of what waits on max is ranked by (the hub's --judgments).";
+    };
+    rank = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "The command that has what waits on max ranked now (the hub's --rank).";
     };
     url = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
@@ -198,10 +207,12 @@ in
           ++ lib.optionals cfg.loopback [ "--port" port ]
           ++ lib.optionals (cfg.url != null) [ "--url" cfg.url ]
           ++ lib.optionals (cfg.tailnet != null) [ "--tailnet" cfg.tailnet ]
-          ++ lib.optionals cfg.lifelog [ "--lifelog" "${dotfiles}/secrets/lifelog" ]
+          ++ lib.optionals (cfg.lifelog != null) [ "--lifelog" cfg.lifelog ]
           ++ lib.optionals (cfg.judgments != null) [ "--judgments" cfg.judgments ]
+          ++ lib.optionals (cfg.rank != null) [ "--rank" cfg.rank ]
           ++ lib.optionals (peers != { }) ([ "--peer" ] ++ lib.mapAttrsToList (name: _: "${name}=${peerSocket name}") peers)
-          ++ lib.optionals (peers != { }) [ "--pull" "${config.systemd.user.systemctlPath} --user start session-copies.service" ]);
+          ++ lib.optionals (peers != { }) [ "--pull" "${config.systemd.user.systemctlPath} --user start session-copies.service" ]
+          ++ lib.optionals config.sessionCopies.workerHosts [ "--sort-purposes" "${config.systemd.user.systemctlPath} --user start --no-block sort-purposes.service" ]);
         # "-": the hub never waits on tailscale, so a laptop offline or with
         # tailscaled stopped keeps its hub. tailscale is the Ubuntu system
         # package in /usr/bin. max is its operator, which lets him proxy a port

@@ -23,9 +23,9 @@ make.
 
 ## Weigh before a long run here
 
-Placement puts a worker here only when every other host on its account is
-full or down. Finishing is not the question — `nosleep` holds a job through a closed lid and
-an idle timeout. Conditions are: whether the machine is on mains, whether it can
+The queue starts a worker here only while no other machine answers, or one at a
+time while max has opened this one (`room --help`). Finishing is not the
+question — `nosleep` holds a job through a closed lid and an idle timeout. Conditions are: whether the machine is on mains, whether it can
 shed heat where it happens to be sitting, and what hours at full load cost the
 parts. Where another host is up and the work needs nothing only this machine
 has, that host is the kinder place to run it.
