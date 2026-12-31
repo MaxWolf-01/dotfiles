@@ -59,13 +59,15 @@ ones; without them, delete the handles' lines from `sudo-sk-keys.pub` first.
 
 The password still works, so sudo is not locked; the touch is just not taken.
 
-- **No blink at all on pc or xmg19.** sudo there reads the forwarded agent
-  from `~/.ssh/sk-agent.sock`, which each login from the laptop links
-  (`nix/nixos/sudo-touch-login.zsh`), while `SSH_AUTH_SOCK` stays on the
-  host's own agent for git. `SSH_AUTH_SOCK=~/.ssh/sk-agent.sock ssh-add -L` on
-  the host: an error or no sk keys means the link points at a connection that
-  is gone, or no login has linked it since the switch. Open a new `ssh pc`; a
-  tmux started earlier finds the new link too.
+- **No blink at all on pc or xmg19.** sudo there asks `/run/sudo-touch/max`,
+  where a relay (`nix/nixos/sudo-touch-relay.py`) passes it to the agent of the
+  login sudo runs in, or of the newest login still open, while `SSH_AUTH_SOCK`
+  stays on the host's own agent for git. `SSH_AUTH_SOCK=/run/sudo-touch/max
+  ssh-add -L` on the host asks the same agent a sudo in that shell would. An
+  error means that no login that forwards the agent is open, or that the agent
+  is stopped: `systemctl --user status ssh-sk-agent` on zephylux, then a new
+  `ssh pc`. No sk keys means that the agent holds none. The relay's errors are in
+  `journalctl -b -u 'sudo-touch-relay@*'`.
 - **A blink, a touch, and still the password prompt.** pam_rssh refused the
   signature. `journalctl -b _COMM=sudo` on that host says why; for more, set
   `security.pam.rssh.settings.loglevel = "debug";` in `nix/nixos/sudo-touch.nix`
