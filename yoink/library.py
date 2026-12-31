@@ -63,6 +63,12 @@ def split_frontmatter(text: str) -> tuple[list[str], str]:
     return lines[1:close], "\n".join(lines[close + 1:]).lstrip("\n")
 
 
+def source_of(markdown: str) -> str | None:
+    """The link the markdown's frontmatter names as its source."""
+    lines, _ = split_frontmatter(markdown)
+    return next((line.removeprefix("source:").strip().strip("\"'") for line in lines if line.startswith("source:")), None)
+
+
 def prefix_media(entry_dir: Path, book: str) -> None:
     """Each media file in entry_dir renamed to start with `<book>-`, and its embeds with it.
 
