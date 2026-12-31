@@ -37,13 +37,6 @@ let
   # mx's `hosts`, which says which host runs each backup.
   watchdogPath = "${backupPath}:${lib.makeBinPath [ pkgs.systemd pkgs.uv ]}";
 
-  # picture-index-ship: util-linux's mountpoint tells a locked phone dataset,
-  # uv runs picture-store, rsync and ssh push its copy to the VPS with the
-  # ship's own key (no agent), jq builds bin/run-log's line.
-  pictureShipPath = lib.makeBinPath (with pkgs; [
-    bash coreutils util-linux uv rsync openssh jq
-  ]);
-
   # ssh-agent socket (managed by services.ssh-agent in common.nix)
   sshAuthSock = "/run/user/1000/ssh-agent";
 
@@ -683,96 +676,5 @@ in
       RestartSec = "30s";
     };
     Install.WantedBy = [ "default.target" ];
-  };
-
-  # --- Pictures Jarvis asks for ---
-  # Always on: it follows Jarvis's requests over one ssh connection and ends with it, so any exit (jarvis rebooted,
-  # the tailnet gone, pc's data still locked) is one to come back from. uv runs it (PEP 723 shebang), ssh reaches
-  # jarvis.
-
-  systemd.user.services.picture-feed = {
-    Unit = {
-      Description = "Send Jarvis the original pictures he asks for";
-      After = [ "network-online.target" ];
-      Wants = [ "network-online.target" ];
-    };
-    Service = {
-      Environment = [ "PATH=${lib.makeBinPath (with pkgs; [ coreutils uv openssh ])}" ];
-      ExecStart = "${secrets}/scripts/picture-feed";
-      Restart = "always";
-      RestartSec = "30s";
-    };
-    Install.WantedBy = [ "default.target" ];
-  };
-
-  # --- The phone's files → the pictures lifelog source ---
-  # Walks the phone's mirror into the picture store and pushes a copy of it to
-  # Jarvis's container; picture-index-pull on the laptop copies the same copy.
-  # What a run records, and what counts as a skip or a fail: the head of
-  # secrets/scripts/picture-index-ship. Eighteen past, on a minute no other job
-  # takes; idle IO, since the first walk reads the whole mirror.
-
-  systemd.user.services.picture-index-ship = {
-    Unit = {
-      Description = "Walk the phone's mirror into the picture store and ship a copy to Jarvis";
-      After = [ "network-online.target" ];
-      Wants = [ "network-online.target" ];
-    };
-    Service = {
-      Type = "oneshot";
-      Environment = [ "PATH=${pictureShipPath}" ];
-      ExecStart = "${secrets}/scripts/picture-index-ship --record";
-      # The first walk hashes the whole mirror; every later one stats it and
-      # hashes what is new. A run this long has hung.
-      TimeoutStartSec = "12h";
-      Nice = 10;
-      IOSchedulingClass = "idle";
-    };
-  };
-
-  systemd.user.timers.picture-index-ship = {
-    Unit.Description = "Picture store to Jarvis (hourly)";
-    Timer = {
-      OnCalendar = "*:18:00";
-      Persistent = true;
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
-  # --- What the phone's pictures show, described by Haiku ---
-  # The filter first, on the GPU in its queue: a filter that fails ends the run
-  # with nothing sent. What goes and what it may spend are the flags of
-  # `picture-describe run --help`. It runs once phone-sync has brought the day's
-  # pictures and picture-index-ship's next walk has stored them.
-
-  systemd.user.services.picture-describe = {
-    Unit = {
-      Description = "Describe the phone's new pictures, then the backlog";
-      X-SwitchMethod = "keep-old";
-      After = [ "network-online.target" ];
-      Wants = [ "network-online.target" ];
-    };
-    Service = {
-      Type = "oneshot";
-      # The wait for the GPU counts: another user's training run may hold it for hours.
-      TimeoutStartSec = "12h";
-      Environment = [
-        # The profile's bin comes before ~/.local/bin, so that claude is the wrapper in front of the real one.
-        "PATH=${config.home.profileDirectory}/bin:${home}/.local/bin:/run/current-system/sw/bin:${lib.makeBinPath (with pkgs; [ bash coreutils gnugrep jq uv ])}"
-        "CLAUDE_ACCOUNT_SWITCH=ignore"
-      ];
-      ExecStartPre = "/run/current-system/sw/bin/gpu-run --eta 15m --name picture-filter -- ${secrets}/scripts/picture-filter hold";
-      ExecStart = "${secrets}/scripts/picture-describe run --record";
-      Nice = 10;
-    };
-  };
-
-  systemd.user.timers.picture-describe = {
-    Unit.Description = "Daily description of the phone's pictures";
-    Timer = {
-      OnCalendar = "*-*-* 02:40:00";
-      Persistent = true;
-    };
-    Install.WantedBy = [ "timers.target" ];
   };
 }
