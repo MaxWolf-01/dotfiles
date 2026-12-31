@@ -251,8 +251,11 @@ class AskCard extends PanelMenu.Button {
     _button(label, hint, style, act, again = false) {
         const button = new St.Button({label, style_class: `ask-button ${style}`});
         let gone = false;
-        button.connect('destroy', () => (gone = true));
-        button.connect('notify::hover', () => this._hint(button.hover && button, hint));
+        button.connect('destroy', () => {
+            gone = true;
+            this._hint(null);
+        });
+        button.connect('notify::hover', () => this._hint(!gone && button.hover && button, hint));
         button.connect('notify::mapped', () => this._hint(null));
         button.connect('clicked', async () => {
             button.reactive = false;
