@@ -163,8 +163,8 @@ in
       "video/x-msvideo" = "mpv.desktop";
       "video/mpeg" = "mpv.desktop";
       "x-scheme-handler/obsidian" = "obsidian.desktop";
-      "x-scheme-handler/http" = "firefox.desktop";
-      "x-scheme-handler/https" = "firefox.desktop";
+      "x-scheme-handler/http" = "web-link.desktop";
+      "x-scheme-handler/https" = "web-link.desktop";
     };
   };
 }

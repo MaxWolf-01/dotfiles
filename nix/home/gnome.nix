@@ -194,7 +194,7 @@
       binding = "<Primary><Super>n";
     };
 
-    # Custom: what "Go to prompt" of the newest ask does (notify, one of mx's commands). By its path: GNOME's own PATH has no mx on it.
+    # Custom: what "Go to job" of the newest ask does (notify, one of mx's commands). By its path: GNOME's own PATH has no mx on it.
     "org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom2" = {
       name = "Go to what waits on me";
       command = "${config.home.homeDirectory}/repos/github/MaxWolf-01/agents/mx/bin/notify go";

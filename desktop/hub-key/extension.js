@@ -1,6 +1,7 @@
 // The container hub's list of what waits on max, from any window: Press shows it in the hub's tab, a new one only where no
 // browser has any, and in front of it puts it away. Put away, by the key or in the page, the window and the tab he was in
 // come back. A window he turned to meanwhile, or something he went on to from the list, keeps him there.
+// Open brings the same tab forward at a page of the hub's, for good (desktop/ask-card).
 //
 // It finds the tab over the sockets of bin/tabs, and hears from the hub how the list was closed (`container-hub --help`,
 // POST /api/queue/away). A browser on Wayland may not raise its own window, so the shell does that.
@@ -18,6 +19,8 @@ const BUS_NAME = 'dev.mwolf.HubKey';
 const INTERFACE = `<node><interface name="${BUS_NAME}">
     <!-- Where the hub's tab may be, each an origin; a new one opens at the first. -->
     <method name="Press"><arg name="origins" type="as" direction="in"/></method>
+    <!-- path: the page's address after the origin, as /u/<session>. -->
+    <method name="Open"><arg name="origins" type="as" direction="in"/><arg name="path" type="s" direction="in"/></method>
 </interface></node>`;
 // The <title> of the hub's tab, which a browser puts before its own name in the window's.
 const TITLE = 'hub';
@@ -51,21 +54,30 @@ class HubKey {
         }, this);
     }
 
-    async press(origins) {
-        if (this._pressing)
+    press(origins) {
+        return this._alone(() => this._press(origins));
+    }
+
+    open(origins, path) {
+        return this._alone(() => this._open(origins, path));
+    }
+
+    // A key or a click that comes while one is under way does nothing: it would find no tab yet, and open a second.
+    async _alone(act) {
+        if (this._acting)
             return;
-        this._pressing = true;
+        this._acting = true;
         try {
-            await this._press(origins);
+            await act();
         } finally {
-            this._pressing = false;
+            this._acting = false;
         }
     }
 
     async _press(origins) {
         const from = global.display.focus_window;
         const tabs = await openTabs(this._ended);
-        const hub = tabs.filter(tab => isHub(tab, origins)).sort(lastUsed)[0];
+        const hub = hubTab(tabs, origins);
         if (hub?.selected && from && showsHub(from)) {
             await ask(hub.browser, {cmd: 'focus', ids: [hub.id], url: at(hub.url, '#waiting-toggle')}, this._ended);
             return;
@@ -77,16 +89,27 @@ class HubKey {
             : isBrowser(from) && from.title.startsWith(tab.title))).sort(lastUsed)[0];
         const before = this._before = {window: from, tab: hidden === hub ? null : hidden, hub: null, heard};
         this._listen(before).catch(logUnlessCancelled);
+        before.hub = await this._raise(hub, hub ? at(hub.url, '#waiting') : `${origins[0]}/#waiting`);
+    }
+
+    async _open(origins, path) {
+        const hub = hubTab(await openTabs(this._ended), origins);
+        this._forget();
+        await this._raise(hub, `${hub ? originOf(hub, origins) : origins[0]}${path}`);
+    }
+
+    // The hub's tab at this address, in front; a new one where there is none. Gives its window.
+    async _raise(hub, url) {
         // The tab comes to the front of its window before that has the title waited for.
         const raised = this._shown();
         raised.catch(() => {}); // thrown where it is waited for, unless the browser refused first
         if (hub)
-            await ask(hub.browser, {cmd: 'focus', ids: [hub.id], url: at(hub.url, '#waiting')}, this._ended);
+            await ask(hub.browser, {cmd: 'focus', ids: [hub.id], url}, this._ended);
         else
-            Gio.AppInfo.launch_default_for_uri(`${origins[0]}/#waiting`, global.create_app_launch_context(0, -1));
+            Gio.AppInfo.launch_default_for_uri(url, global.create_app_launch_context(0, -1));
         const window = await raised;
         Main.activateWindow(window);
-        before.hub = window;
+        return window;
     }
 
     // What the hub says of the list, until it says how it was closed.
@@ -160,8 +183,13 @@ class HubKey {
     }
 }
 
+const originOf = (tab, origins) => origins.find(o => tab.url.startsWith(`${o}/`));
+
+// The hub's tab he used last, if there is any.
+const hubTab = (tabs, origins) => tabs.filter(tab => isHub(tab, origins)).sort(lastUsed)[0];
+
 function isHub(tab, origins) {
-    const origin = origins.find(o => tab.url.startsWith(`${o}/`));
+    const origin = originOf(tab, origins);
     return origin !== undefined && /^\/(u\/[^?#]*)?([?#]|$)/.test(tab.url.slice(origin.length));
 }
 
@@ -208,15 +236,15 @@ function logUnlessCancelled(e) {
 export default class HubKeyExtension extends Extension {
     enable() {
         this._key = new HubKey();
+        const told = e => {
+            if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                return;
+            logError(e, 'hub-key');
+            Main.notify('The hub did not come forward', e.message);
+        };
         this._bus = Gio.DBusExportedObject.wrapJSObject(INTERFACE, {
-            Press: origins => {
-                this._key.press(origins).catch(e => {
-                    if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
-                        return;
-                    logError(e, 'hub-key');
-                    Main.notify('The hub did not come forward', e.message);
-                });
-            },
+            Press: origins => { this._key.press(origins).catch(told); },
+            Open: (origins, path) => { this._key.open(origins, path).catch(told); },
         });
         this._bus.export(Gio.DBus.session, '/dev/mwolf/HubKey');
         this._name = Gio.bus_own_name_on_connection(Gio.DBus.session, BUS_NAME, Gio.BusNameOwnerFlags.NONE, null, null);
