@@ -70,9 +70,10 @@ let
   ]);
 
   # hv fetch is node running the hypervisor's own TypeScript, and ssh with the
-  # hypervisor's mailbox key, so it needs no ssh agent.
+  # hypervisor's mailbox key, so it needs no ssh agent; it leaves each message
+  # through mx's `sessions`, which uv runs.
   hvFetchPath = lib.makeBinPath (with pkgs; [
-    bash coreutils nodejs openssh
+    bash coreutils nodejs openssh uv
   ]);
 
   sshAuthSock = "/run/user/1000/ssh-agent";
