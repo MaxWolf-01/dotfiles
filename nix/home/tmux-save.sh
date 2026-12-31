@@ -246,10 +246,9 @@ panes_tar() { tar cf - --sort=name --mtime=@0 -C "$dir/save" ./pane_contents/; }
 newest=$dir/pane_contents.tar.gz
 cmp -s <(gzip -dc "$newest" 2>/dev/null) <(panes_tar) && exit 0
 set -o pipefail
-if ! panes_tar | gzip >"$newest.tmp"; then
+# The archive under its time first: a save cut off between the two leaves $newest old, and the next one writes both.
+if ! { panes_tar | gzip >"$newest.tmp" && ln -f "$newest.tmp" "$dir/pane_contents_$ts.tar.gz" && mv "$newest.tmp" "$newest"; }; then
     rm -f "$newest.tmp"
     echo "tmux-save: the panes' text could not be archived; $newest stays as the save before left it, and the next save tries again. Check the space left: df -h $dir" >&2
     exit 1
 fi
-mv "$newest.tmp" "$newest"
-ln -f "$newest" "$dir/pane_contents_$ts.tar.gz"

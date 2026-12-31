@@ -44,8 +44,13 @@ if ! has_panes "$last"; then
         ln -sfn "${f##*/}" "$last"
         ts=${f##*/tmux_resurrect_}
         ts=${ts%.txt}
+        # The panes' text at that save: the last archive by then, since a save in which no text changed has none.
+        text=''
+        for archive in "$dir"/pane_contents_*T*.tar.gz; do
+            [[ -s $archive && ! $archive > $dir/pane_contents_$ts.tar.gz ]] && text=$archive
+        done
         # A link, not a copy: tmux-save hardlinks the two, and cp refuses one file under two names.
-        [ -s "$dir/pane_contents_$ts.tar.gz" ] && ln -f "$dir/pane_contents_$ts.tar.gz" "$dir/pane_contents.tar.gz"
+        [ -n "$text" ] && ln -f "$text" "$dir/pane_contents.tar.gz"
         echo "tmux-restore: 'last' save had no panes, restored from $ts" >&2
         break
     done

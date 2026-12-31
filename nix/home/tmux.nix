@@ -133,7 +133,9 @@ in
         # long as one snapshot a week survives retention. Further back the
         # survivors are a month apart and no window worth keeping on disk bridges
         # that.
-        ${pkgs.findutils}/bin/find "$resurrect_dir" -maxdepth 1 '(' -name 'pane_contents_*.tar.gz' -o -name 'pane_contents_*.tar.zst' ')' -mtime +8 -delete
+        # The newest stays whatever its age: it is the text of every minute since.
+        newest_text=$(${pkgs.coreutils}/bin/ls -t "$resurrect_dir"/pane_contents_*.tar.{gz,zst} 2>/dev/null | ${pkgs.coreutils}/bin/head -n 1)
+        ${pkgs.findutils}/bin/find "$resurrect_dir" -maxdepth 1 '(' -name 'pane_contents_*.tar.gz' -o -name 'pane_contents_*.tar.zst' ')' -mtime +8 ! -path "$newest_text" -delete
 
         # Resurrect dedupes identical consecutive state files but never deletes
         # old distinct ones. The newest is always kept: dedupe means it can
