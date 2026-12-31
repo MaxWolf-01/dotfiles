@@ -2,9 +2,10 @@
 """Keep each past day's tmux pane archives as one file, and bring back the panes of a past minute from it.
 
 tmux-save (nix/home/tmux-save.sh) keeps the text of all panes as pane_contents_<day>T<time>.tar.gz whenever a
-pane changed, up to one a minute. `pack` turns those of a day into pane_contents_<day>.tar.zst, which holds each
-archive unpacked, as <time>.tar with the archive's own mtime. An archive gzip cannot read is held as it was, as
-<time>.tar.gz. Days and times are local.
+pane's text changed, up to one a minute. `pack` turns those of a day into pane_contents_<day>.tar.zst, which holds each
+archive as a directory <time>/ with the archive's own mtime and a file per pane, a hard link where the pane's text is
+that of the archive before. An archive that does not unpack is held as it was, as <time>.tar.gz. Days and times are
+local.
 
 Examples:
 
@@ -33,8 +34,9 @@ from typing import NamedTuple
 
 ARCHIVE = re.compile(r"pane_contents_(\d{8})T(\d{6})\.tar\.gz")
 DAY_FILE = re.compile(r"pane_contents_(\d{8})\.tar\.zst")
-# The window that reaches back over many archives, so that each costs only what it does not share with the ones
-# before it. 27 is the longest zstd unpacks without being told to.
+# The window that reaches back to a changed pane's text in the archives before. 27 is the longest zstd unpacks without
+# being told to. No window makes a repeated text free: zstd's long-distance matcher indexes only a text's first copy,
+# and compresses the next one anew once that has left the window (ZSTD_ldm_generateSequences_internal).
 COMPRESS = ["zstd", "-q", "-10", "--long=27"]
 
 
@@ -43,8 +45,11 @@ class Held(NamedTuple):
 
     time: str
     mtime: int
-    whole: bool
-    data: bytes
+    content: dict[str, bytes] | bytes  # each pane's text by its file's name, or an archive that does not unpack, as it was
+
+    @property
+    def whole(self) -> bool:
+        return isinstance(self.content, dict)
 
 
 def main() -> int:
@@ -83,7 +88,7 @@ def arguments() -> argparse.Namespace:
         "unpack",
         help="bring back the panes of a past minute",
         description="Write the panes as they were at TIME to OUT/pane_contents/, a file per pane, and print which archive they are from: "
-        "the last whole one of that day saved by then, since a minute in which no pane changed has none of its own.",
+        "the last whole one saved by then, of an earlier day where need be, since a minute in which no pane changed has none of its own.",
     )
     unpacking.add_argument("time", type=moment, metavar="TIME", help="as 2026-12-19T14:03, which means the end of that minute, or 2026-12-19T14:03:20")
     unpacking.add_argument("out", type=Path, metavar="OUT", help="a directory, made if missing; it may not have a pane_contents yet")
@@ -107,11 +112,9 @@ def pack(args: argparse.Namespace) -> int:
         for left_by_a_killed_run in args.dir.glob("pane_contents_*.tar.zst.tmp"):
             left_by_a_killed_run.unlink()
         today = f"{date.today():%Y%m%d}"
-        days: dict[str, dict[str, Path]] = {}
-        for path in args.dir.iterdir():
-            if (m := ARCHIVE.fullmatch(path.name)) and m[1] < today:
-                days.setdefault(m[1], {})[m[2]] = path
-        for day, archives in sorted(days.items()):
+        for day, archives in sorted(loose_archives(args.dir).items()):
+            if day >= today:
+                continue
             try:
                 pack_day(day_file(args.dir, day), archives, args.dir)
             except (OSError, subprocess.SubprocessError, tarfile.TarError) as e:
@@ -146,22 +149,42 @@ def show(args: argparse.Namespace) -> int:
 
 
 def unpack(args: argparse.Namespace) -> int:
-    file = existing(args.dir, args.time.date())
-    until, found = f"{args.time:%H%M%S}", None
-    for h in read(file):
-        if h.time > until:
-            break
-        if h.whole:
-            found = h
-    if not found:
-        raise LookupError(f"{file} holds no whole archive from {args.time:%H:%M:%S} or before; `list {args.time.date()}` prints its times")
-    if (args.out / "pane_contents").exists():
-        raise FileExistsError(f"{args.out / 'pane_contents'} exists; name another OUT")
-    args.out.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(fileobj=io.BytesIO(found.data)) as panes:
-        panes.extractall(args.out, filter="data")
-    print(f"{args.out / 'pane_contents'}: the panes as saved at {clock(found.time)}")
+    day, found = last_by(args.dir, args.time)
+    out = args.out / "pane_contents"
+    if out.exists():
+        raise FileExistsError(f"{out} exists; name another OUT")
+    out.mkdir(parents=True)
+    for name, text in found.content.items():
+        (out / name).write_bytes(text)
+    print(f"{out}: the panes as saved at {date.fromisoformat(day)} {clock(found.time)}")
     return 0
+
+
+def last_by(directory: Path, at: datetime) -> tuple[str, Held]:
+    """The last whole archive saved by then, packed or not, and its day."""
+    on, until = f"{at:%Y%m%d}", f"{at:%H%M%S}"
+    loose = loose_archives(directory)
+    days = {m[1] for f in directory.iterdir() if (m := DAY_FILE.fullmatch(f.name))} | set(loose)
+    for day in sorted((d for d in days if d <= on), reverse=True):
+        latest = until if day == on else "235959"
+        found = None
+        for h in read(day_file(directory, day)):
+            if h.time > latest:
+                break
+            if h.whole:
+                found = h
+        # Newest first: a day that is not packed yet has hundreds.
+        for time, path in sorted(loose.get(day, {}).items(), reverse=True):
+            if time > latest:
+                continue
+            if found and time <= found.time:
+                break
+            if (h := load(time, path)).whole:
+                found = h
+                break
+        if found:
+            return day, found
+    raise LookupError(f"{directory} holds no whole archive from {at:%Y-%m-%d %H:%M:%S} or before; `list` prints the days that have a file")
 
 
 # --- a day's file
@@ -182,14 +205,30 @@ def read(file: Path) -> Iterator[Held]:
     """What the file holds, by time; nothing when there is no file."""
     if not file.exists():
         return
+    held, before = None, {}
     with subprocess.Popen(["zstd", "-dcq", file], stdout=subprocess.PIPE) as zstd:
         with tarfile.open(fileobj=zstd.stdout, mode="r|") as tar:
             for member in tar:
+                time, inside, pane = member.name.partition("/")
+                if inside:
+                    held.content[pane] = before[pane] if member.islnk() else tar.extractfile(member).read()
+                    continue
+                if held:
+                    yield held
+                    before, held = held.content, None
+                if member.isdir():
+                    held = Held(time, int(member.mtime), {})
+                    continue
                 time, _, kind = member.name.partition(".")
-                yield Held(time, int(member.mtime), kind == "tar", tar.extractfile(member).read())
+                data = tar.extractfile(member).read()
+                # The files packed until 2026-12-31, which the backups keep for longer than the disk, hold an archive gzip
+                # could read as <time>.tar.
+                yield Held(time, int(member.mtime), content(gzip.compress(data, 1) if kind == "tar" else data))
         zstd.stdout.read()
     if zstd.returncode:
         raise subprocess.CalledProcessError(zstd.returncode, zstd.args)
+    if held:
+        yield held
 
 
 def times(file: Path) -> dict[str, int]:
@@ -197,12 +236,19 @@ def times(file: Path) -> dict[str, int]:
 
 
 def load(time: str, path: Path) -> Held:
-    data, mtime = path.read_bytes(), int(path.stat().st_mtime)
+    return Held(time, int(path.stat().st_mtime), content(path.read_bytes()))
+
+
+def content(archive: bytes) -> dict[str, bytes] | bytes:
+    """What Held holds of an archive. An empty one, as a full disk leaves, does not unpack."""
     try:
-        # A full disk leaves empty archives, which gzip reads as nothing.
-        return Held(time, mtime, True, gzip.decompress(data)) if data else Held(time, mtime, False, data)
-    except (EOFError, gzip.BadGzipFile, zlib.error):
-        return Held(time, mtime, False, data)
+        tar_bytes = gzip.decompress(archive)
+        if not tar_bytes.endswith(bytes(1024)):  # a tar's end, which tarfile does not miss where it is cut off at a header
+            return archive
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tar:
+            return {Path(m.name).name: tar.extractfile(m).read() for m in tar if m.isfile()}
+    except (EOFError, gzip.BadGzipFile, zlib.error, tarfile.TarError):
+        return archive
 
 
 def write(file: Path, archives: Iterable[Held]) -> None:
@@ -214,11 +260,19 @@ def write(file: Path, archives: Iterable[Held]) -> None:
             with subprocess.Popen(COMPRESS, stdin=subprocess.PIPE, stdout=out) as zstd:
                 try:
                     with tarfile.open(fileobj=zstd.stdin, mode="w|") as tar:
+                        before = Held("", 0, {})  # the last whole one
                         for h in archives:
-                            member = tarfile.TarInfo(f"{h.time}.tar" if h.whole else f"{h.time}.tar.gz")
-                            member.size, member.mtime = len(h.data), h.mtime
-                            tar.addfile(member, io.BytesIO(h.data))
                             newest = max(newest, h.mtime)
+                            if not h.whole:
+                                add(tar, f"{h.time}.tar.gz", h.mtime, h.content)
+                                continue
+                            directory = tarfile.TarInfo(h.time)
+                            directory.type, directory.mode, directory.mtime = tarfile.DIRTYPE, 0o755, h.mtime
+                            tar.addfile(directory)
+                            for name, text in h.content.items():
+                                same = before.content.get(name) == text
+                                add(tar, f"{h.time}/{name}", h.mtime, text, f"{before.time}/{name}" if same else "")
+                            before = h
                     zstd.stdin.close()
                 except BrokenPipeError:
                     pass  # zstd ended early; its exit status says so
@@ -235,20 +289,42 @@ def write(file: Path, archives: Iterable[Held]) -> None:
         os.fsync(directory)
 
 
+def add(tar: tarfile.TarFile, name: str, mtime: int, data: bytes, link: str = "") -> None:
+    """A file of that name, or a hard link to the one `link` names, which holds the same data."""
+    member = tarfile.TarInfo(name)
+    member.mtime = mtime
+    if link:
+        member.type, member.linkname = tarfile.LNKTYPE, link
+    else:
+        member.size = len(data)
+    tar.addfile(member, None if link else io.BytesIO(data))
+
+
 # --- the directory
 
 
+def loose_archives(directory: Path) -> dict[str, dict[str, Path]]:
+    """The archives not in a day's file yet, or still beside it, by day and time."""
+    days: dict[str, dict[str, Path]] = {}
+    for path in directory.iterdir():
+        if m := ARCHIVE.fullmatch(path.name):
+            days.setdefault(m[1], {})[m[2]] = path
+    return days
+
+
 def restorable(directory: Path) -> set[int]:
-    """The inodes of the archives tmux-restore.sh may start from: pane_contents.tar.gz, the one of the state `last`
-    names, and the one of the newest other state, which it goes back to where `last`'s has no pane."""
+    """The inodes of the archives tmux-restore.sh may start from: pane_contents.tar.gz, and the last one by the
+    state `last` names and by the newest other state, which it goes back to where `last`'s has no pane."""
     last = directory / "last"
     named = Path(os.readlink(last)).name if last.is_symlink() else ""
     others = sorted((s for s in directory.glob("tmux_resurrect_*.txt") if s.name != named), key=lambda s: s.stat().st_mtime, reverse=True)
     fallback = next((s.name for s in others if b"\npane\t" in b"\n" + s.read_bytes()), named)
-    names = {named, fallback}
-    archives = [directory / "pane_contents.tar.gz"]
-    archives += [directory / f"pane_contents_{n.removeprefix('tmux_resurrect_').removesuffix('.txt')}.tar.gz" for n in names]
-    return {a.stat().st_ino for a in archives if a.exists()}
+    timed = sorted(a for a in directory.iterdir() if ARCHIVE.fullmatch(a.name) and a.stat().st_size)
+    archives = [a for a in [directory / "pane_contents.tar.gz"] if a.exists()]
+    for state in {named, fallback}:
+        own = f"pane_contents_{state.removeprefix('tmux_resurrect_').removesuffix('.txt')}.tar.gz"
+        archives += [a for a in timed if a.name <= own][-1:]
+    return {a.stat().st_ino for a in archives}
 
 
 @contextmanager
