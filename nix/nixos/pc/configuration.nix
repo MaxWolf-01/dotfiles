@@ -5,7 +5,6 @@
     ./hardware-configuration.nix
     ./youtube-download.nix
     ./copyparty.nix
-    ./pihole.nix
     ./sftpgo.nix
     ./tailscale-serve.nix
     ./tailnet-lock.nix
