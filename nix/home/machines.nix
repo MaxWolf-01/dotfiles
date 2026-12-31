@@ -113,7 +113,7 @@ let
       queue = mkOption {
         type = types.nullOr types.str;
         default = null;
-        description = "The path of `queue` there, on the one machine that keeps the order of the workers that wait (./queue.nix).";
+        description = "The path of `queue` there, on each machine that may lead (`leader --help`), which has ./queue.nix and ./drain.nix; the first leads until the lead has moved.";
       };
       workers = mkOption {
         type = types.listOf worker;
@@ -203,6 +203,7 @@ in
         trust = 2;
         sessions = true;
         timers = "nix/home/timers.nix";
+        queue = "/home/max/repos/github/MaxWolf-01/agents/mx/bin/queue";
         # The laptop's GPU overheats under load.
         workers = [ { user = "max"; isolated = false; placement = "last"; has = [ "claude-shell" "agy-login" ]; withholds = [ "gpu" ]; } ];
       }

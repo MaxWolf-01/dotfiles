@@ -8,6 +8,7 @@
     ../claude-token.nix
     ../common.nix
     ../container-hub.nix
+    ../drain.nix
     ../helferline-mirror.nix
     ../journal-days.nix
     ../lifelog.nix
@@ -22,6 +23,8 @@
   # (nix/nixos/pc/container-hub.nix).
   containerHub.url = "https://pc.tail710178.ts.net:8377";
   containerHub.host = "pc";
+  # the hypervisor's, for while it runs here
+  containerHub.judgments = "/home/max/.local/share/hypervisor/judgments.json";
 
   tmuxServer.atBoot = true;
 

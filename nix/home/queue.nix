@@ -1,5 +1,5 @@
 # What starts the workers asked for on this machine (`queue --help`, of the mx plugin).
-# The keeper, the machine whose entry in ./machines.nix has a `queue`, holds the order of every machine's workers; the others go on without it while it is away.
+# The machine that leads (`leader --help`), one of those whose entry in ./machines.nix has a `queue`, holds the order of every machine's workers; the others go on without it while it is away.
 # The path unit starts `queue run` once there is something to do, and again after a boot; it ends by itself once there is nothing.
 { config, pkgs, lib, ... }:
 {
