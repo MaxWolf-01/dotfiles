@@ -209,13 +209,13 @@
       binding = "<Primary><Super>space";
     };
 
-    # Custom: what waits on max, in the hub's tab (desktop/hub-key), and away again. The hub tab's own key for that list, which GNOME
-    # takes before the browser sees it, so the extension answers it in the tab too.
+    # Custom: what waits on max, in the hub's tab (desktop/hub-key), and away again. Not the hub tab's own Ctrl+Alt+Space,
+    # with which Vibe Typer cancels a recording.
     "org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom4" = {
       name = "What waits on me";
       command = lib.escapeShellArgs [ "/usr/bin/gdbus" "call" "--session" "--dest" "dev.mwolf.HubKey" "--object-path" "/dev/mwolf/HubKey"
         "--method" "dev.mwolf.HubKey.Press" (builtins.toJSON config.containerHub.origins) ];
-      binding = "<Primary><Alt>space";
+      binding = "<Super>w";
     };
 
     # ibus lives under /desktop/ibus/, not /org/freedesktop/ibus/.
