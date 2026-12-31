@@ -10,7 +10,7 @@ Five layers carry the rest:
 | --- | --- | --- |
 | Job run log | one JSON line per run: outcome, why, the run's own numbers | `~/logs/runs/<unit>.jsonl`, appended by `bin/run-log` |
 | Run output | what a run printed, for 90 days | `~/logs/runs/output/<unit>/`, kept by `bin/run-log exec` |
-| Past days' journals | each day's journal of the laptop, pc and xmg19, for a year, where journald's own reaches back days or weeks | `~/logs/journal/<machine>/`, kept by `bin/journal-days` on the laptop and on pc, which keeps xmg19's too |
+| Past days' journals | the journal of the laptop, pc and xmg19, one file a day, for a year | `~/logs/journal/<machine>/`, kept by `bin/journal-days`; xmg19's is on the laptop |
 | Overdue watchdog | the one job whose purpose is to alert: one email naming every unit that stopped succeeding | `bin/overdue-check`, daily on both hosts |
 | Dashboards | one static HTML page per topic, rebuilt on a timer, read when there is time | `~/Documents/dashboards/` |
 

@@ -66,7 +66,7 @@ if [ ${#run_logs[@]} -gt 0 ]; then
 fi
 
 # --- the journal's past days -------------------------------------------------
-# pc's and xmg19's, a year of them (bin/journal-days). Linked, not copied: a file
+# A year of them (bin/journal-days). Linked, not copied: a file
 # there is never changed once it has its name, and three staging trees hold them.
 journal_stage="$stage/journal"
 rm -rf "$journal_stage"

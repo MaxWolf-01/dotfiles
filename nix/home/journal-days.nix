@@ -25,10 +25,10 @@ let
     };
   };
 
-  timer = what: {
-    Unit.Description = "Daily copy of ${what}'s journal";
+  timer = what: calendar: {
+    Unit.Description = "Copy of ${what}'s past days (${calendar})";
     Timer = {
-      OnCalendar = "daily";
+      OnCalendar = calendar;
       Persistent = true;
       # The backups' timers fire from midnight on too, and only a job queued before theirs goes first.
       AccuracySec = "1s";
@@ -47,6 +47,7 @@ in
 
   config.systemd.user = {
     services = units (service "this machine" "") (host: service host "--from ${host}");
-    timers = units (timer "this machine") timer;
+    # Hourly from another machine: a laptop that wakes has no network yet, and a run with nothing to write is one ssh call.
+    timers = units (timer "this machine" "daily") (host: timer host "hourly");
   };
 }
