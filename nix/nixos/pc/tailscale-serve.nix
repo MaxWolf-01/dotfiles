@@ -21,7 +21,11 @@
       RemainAfterExit = true;
       Restart = "on-failure"; # tailscaled may not be logged in yet at boot
       RestartSec = 10;
-      ExecStartPre = "${pkgs.tailscale}/bin/tailscale serve reset";
+      ExecStartPre = [
+        # tailscaled counts as started before it has its network map, and refuses a serve table until then.
+        "${pkgs.tailscale}/bin/tailscale wait --timeout 60s"
+        "${pkgs.tailscale}/bin/tailscale serve reset"
+      ];
     };
   };
 }

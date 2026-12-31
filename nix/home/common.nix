@@ -368,6 +368,8 @@ in
   };
 
   services.ssh-agent.enable = true;
+  # A restarted agent is empty, and nothing here could sign, push or log in until max types the key's passphrase.
+  systemd.user.services.ssh-agent.Unit.X-SwitchMethod = "keep-old";
 
   programs.ssh = {
     enable = true;
