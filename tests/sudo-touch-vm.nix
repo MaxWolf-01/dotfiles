@@ -1,8 +1,9 @@
 # Boots a host with pc's sudo and the laptop in two throwaway VMs, and checks when
 # a `job` on the laptop waits for max while its `ssh -t` works and asks sudo there:
-# from the ask to the password or the touch, and at no other time. Run it by hand
-# when nix/nixos/sudo-touch.nix, nix/home/sudo-touch.nix, nix/home/ssh-sk-askpass.sh
-# or mx's `job` change, from the checkout to test, with an agents checkout that
+# from the ask to the password or the touch, and at no other time. With several
+# logins open at once, the job that waits is the one whose login sudo asked.
+# Run it by hand when nix/nixos/sudo-touch*, nix/home/sudo-touch.nix,
+# nix/home/ssh-sk-askpass.sh or mx's `job` change, from the checkout to test, with an agents checkout that
 # has the `job`:
 #
 #   nix build --impure -L --no-link -f tests/sudo-touch-vm.nix --argstr agents ~/repos/github/MaxWolf-01/agents
@@ -15,9 +16,6 @@
 # YubiKey agent unit. No key is plugged in at first, so ssh-agent's own helper
 # finds none; then OpenSSH's software security key (tests/sudo-touch/rig.nix)
 # stands in for a YubiKey: it signs once /run/touch exists.
-#
-# There is one login to pc at a time. A later one takes pc's sudo to its own agent
-# (nix/nixos/sudo-touch-login.zsh), which nothing here covers.
 { agents }:
 let
   flake = builtins.getFlake "git+file://${toString ./..}";
@@ -45,6 +43,10 @@ pkgs.testers.runNixOSTest {
     imports = [ ../nix/nixos/sudo-touch.nix ];
     services.openssh.enable = true;
     programs.zsh.enable = true;
+    environment.systemPackages = [ pkgs.tmux ];
+    # What a tmux of max's on pc hands on to a new pane.
+    environment.etc."tmux.conf".text = lib.concatLines (lib.filter (lib.hasInfix "update-environment")
+      (lib.splitString "\n" flake.nixosConfigurations.pc.config.home-manager.users.max.programs.tmux.extraConfig));
     users.users.max = {
       isNormalUser = true;
       uid = 1000;
@@ -161,5 +163,58 @@ pkgs.testers.runNixOSTest {
         until_waits("touched", "")
         never_waits("touched", 6)
         logged("touched", "switched")
+
+    def login(job, then="sleep infinity"):
+        """A login to pc that stays open, begun once this returns."""
+        laptop.succeed(on_laptop(f"job run {job} --tty -- ssh -t pc {shlex.quote('echo open; ' + then)}"))
+        logged(job, "open")
+
+    def ends(*jobs, still_open):
+        """The logins of these jobs have ended, which leaves pc with the agent sockets of `still_open` others."""
+        for job in jobs:
+            laptop.succeed(on_laptop(f"job stop {job}"))
+        pc.wait_until_succeeds(f"[ $(ls /home/max/.ssh/agent | wc -l) = {still_open} ]", timeout=30)
+
+    def sudo_once(name):
+        """A sudo that starts once /tmp/{name} is there and leaves /tmp/{name}.through."""
+        return f"until [ -e /tmp/{name} ]; do sleep 0.2; done; sudo -k; sudo touch /tmp/{name}.through"
+
+    def asks_only(name, asked, *others):
+        """The sudo asks through the login of the job `asked`, and a touch there lets it through."""
+        laptop.succeed("rm -f /run/touch")
+        pc.succeed(f"touch /tmp/{name}")
+        until_waits(asked, "touch")
+        for other in others:
+            assert waits(other) == "", f"{other} waits too"
+        pc.fail(f"test -e /tmp/{name}.through")
+        laptop.succeed("touch /run/touch")
+        pc.wait_until_succeeds(f"test -e /tmp/{name}.through", timeout=30)
+        until_waits(asked, "")
+
+    ends("typed", "touched", still_open=0)
+
+    with subtest("a sudo asks its own login's agent, though others began and ended since"):
+        login("early", f"{sudo_once('own')}; sleep infinity")
+        login("late")
+        laptop.succeed(on_laptop("ssh pc true"))
+        asks_only("own", "early", "late")
+
+    with subtest("a sudo in a tmux asks the agent of the login that started it, while that is open"):
+        login("starter", f"tmux new-session -d -s kept {shlex.quote(sudo_once('kept') + '; ' + sudo_once('left') + '; sleep infinity')}; sleep infinity")
+        login("latest")
+        asks_only("kept", "starter", "early", "late", "latest")
+
+    with subtest("a sudo in a new session of that tmux asks the login that opened the session"):
+        login("visitor", f"tmux new-session -d -s visit {shlex.quote(sudo_once('visit') + '; sleep infinity')}; sleep infinity")
+        asks_only("visit", "visitor", "starter", "early", "late", "latest")
+
+    with subtest("once the login that started a tmux has ended, a sudo in it asks the newest one still open"):
+        ends("starter", "latest", "visitor", still_open=2)
+        asks_only("left", "late", "early")
+
+    with subtest("with no login open, sudo goes on to the password at once"):
+        ends("early", "late", still_open=0)
+        pc.succeed("su - max -c 'tmux new-session -d -s alone \"sudo -k; sudo true\"'")
+        pc.wait_until_succeeds("su - max -c 'tmux capture-pane -p -t alone' | grep 'password for max'", timeout=5)
   '';
 }
