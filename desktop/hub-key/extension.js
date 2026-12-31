@@ -54,14 +54,23 @@ class HubKey {
         }, this);
     }
 
-    async press(origins) {
-        if (this._pressing)
+    press(origins) {
+        return this._alone(() => this._press(origins));
+    }
+
+    open(origins, path) {
+        return this._alone(() => this._open(origins, path));
+    }
+
+    // A key or a click that comes while one is under way does nothing: it would find no tab yet, and open a second.
+    async _alone(act) {
+        if (this._acting)
             return;
-        this._pressing = true;
+        this._acting = true;
         try {
-            await this._press(origins);
+            await act();
         } finally {
-            this._pressing = false;
+            this._acting = false;
         }
     }
 
@@ -83,7 +92,7 @@ class HubKey {
         before.hub = await this._raise(hub, hub ? at(hub.url, '#waiting') : `${origins[0]}/#waiting`);
     }
 
-    async open(origins, path) {
+    async _open(origins, path) {
         const hub = hubTab(await openTabs(this._ended), origins);
         this._forget();
         await this._raise(hub, `${hub ? originOf(hub, origins) : origins[0]}${path}`);
