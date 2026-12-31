@@ -100,6 +100,12 @@ in
         port on the tailnet (the hub's --tailnet). A host whose serve table a
         system unit owns (pc) serves the socket from there instead.'';
     };
+    origins = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      readOnly = true;
+      default = lib.optional cfg.loopback "http://127.0.0.1:${port}" ++ lib.filter (o: o != null) [ cfg.url cfg.tailnet ];
+      description = "Every origin a browser on this host may have the hub's tab at, the one to open it at first.";
+    };
     host = lib.mkOption {
       type = lib.types.str;
       description = "This host's name in `hosts`, which the hub tab shows its sessions under (the hub's --host).";

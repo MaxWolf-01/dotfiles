@@ -83,9 +83,10 @@ const commands = {
     await chrome.tabs.remove((await resolve(ids)).map((tab) => tab.id));
     return {};
   },
-  async focus({ ids }) {
+  // With a url, the tab goes there, as a new history entry: Chromium lets an extension replace none.
+  async focus({ ids, url }) {
     const [tab] = await resolve(ids);
-    await chrome.tabs.update(tab.id, { active: true });
+    await chrome.tabs.update(tab.id, { active: true, ...(url && { url }) });
     await chrome.windows.update(tab.windowId, { focused: true });
     return {};
   },

@@ -29,6 +29,9 @@
   # Dictation (bin/dictate) and recording from the bar (bin/rec), and the latest recordings' way to a shared report (bin/scribe).
   xdg.dataFile."gnome-shell/extensions/record-bar@maxwolf-01".source = ../../desktop/record-bar;
 
+  # The hub's list of what waits on max, from any window (the key: custom4 below).
+  xdg.dataFile."gnome-shell/extensions/hub-key@maxwolf-01".source = ../../desktop/hub-key;
+
   dconf.settings = {
     "org/gnome/shell/keybindings" = {
       screenshot = [ "<Primary><Super>s" ];
@@ -58,6 +61,7 @@
         "update-dot@maxwolf-01"
         "spender-dot@maxwolf-01"
         "ask-card@maxwolf-01"
+        "hub-key@maxwolf-01"
         # Last: each of these goes to the left end of the bar's right side, so the two strips stay apart from the dots.
         "mode-switch@maxwolf-01"
         "record-bar@maxwolf-01"
@@ -172,6 +176,7 @@
         "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom1/"
         "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom2/"
         "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom3/"
+        "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom4/"
       ];
     };
 
@@ -202,6 +207,15 @@
       command = let home = config.home.homeDirectory; in
         "env PATH=${home}/.nix-profile/bin:${home}/.local/bin:${home}/bin:/usr/local/bin:/usr/bin:/bin ${home}/bin/dictate toggle";
       binding = "<Primary><Super>space";
+    };
+
+    # Custom: what waits on max, in the hub's tab (desktop/hub-key), and away again. The hub tab's own key for that list, which GNOME
+    # takes before the browser sees it, so the extension answers it in the tab too.
+    "org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom4" = {
+      name = "What waits on me";
+      command = lib.escapeShellArgs [ "/usr/bin/gdbus" "call" "--session" "--dest" "dev.mwolf.HubKey" "--object-path" "/dev/mwolf/HubKey"
+        "--method" "dev.mwolf.HubKey.Press" (builtins.toJSON config.containerHub.origins) ];
+      binding = "<Primary><Alt>space";
     };
 
     # ibus lives under /desktop/ibus/, not /org/freedesktop/ibus/.

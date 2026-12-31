@@ -1,0 +1,235 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: full-path (a headless GNOME Shell, the Firefox Home Manager installs, mx's container hub, a terminal)
+# /// script
+# requires-python = ">=3.12"
+# ///
+"""Drive the hub key (desktop/hub-key) in a headless GNOME Shell of its own, with the real Firefox and a real hub. Run it
+directly; no framework.
+
+What max relies on: from any window the key brings the hub's tab forward with the list open and the keyboard on it; the key
+or Escape puts it away and brings back the window and the tab he was in; and a hub tab that is there is the one used.
+
+A press is the D-Bus call GNOME's key makes, since no settings daemon runs here; Escape is typed at the shell. It goes back
+only where the list heard it, so that he is back also says that it had the keyboard.
+
+With $HUB_KEY_SHOTS naming a directory, a screenshot of the list goes there.
+"""
+
+import ast
+import contextlib
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from check import BIN, check, fail, finish, free_port, hub_fakes, needs, settles, until  # noqa: E402
+
+needs("dbus-daemon", "gdbus", "nix", "bwrap")
+fakes = hub_fakes()
+REPO, UUID, SHOTS = BIN.parent, "hub-key@maxwolf-01", os.environ.get("HUB_KEY_SHOTS")
+NIXPKGS = "github:nixos/nixpkgs/404a3a3e461a61a380b1aea9655c4bf1012e4b01"
+"""One with the GNOME version max runs."""
+
+
+def built(*installables: str) -> list[str]:
+    done = subprocess.run(["nix", "build", "--no-link", "--print-out-paths", *installables], cwd=REPO, capture_output=True, text=True)
+    return done.stdout.split() or fail(f"nix builds {installables[-1][:60]}", done.stderr[-2000:]) or finish()
+
+
+firefox = f"{built('.#homeConfigurations.zephyrus.config.programs.firefox.finalPackage')[0]}/bin/firefox"
+terminal = f"{built(f'{NIXPKGS}#foot')[0]}/bin/foot"
+shell = "/usr/bin/gnome-shell" if Path("/usr/bin/gnome-shell").exists() else f"{built(f'{NIXPKGS}#gnome-shell')[-1]}/bin/gnome-shell"
+mesa = built(f"{NIXPKGS}#mesa")[0]
+fonts = built("--impure", "--expr", f'let p = (builtins.getFlake "{NIXPKGS}").legacyPackages.${{builtins.currentSystem}}; in p.makeFontsConf {{ fontDirectories = [ p.dejavu_fonts ]; }}')[0]
+
+at = Path(fakes.tempfile.mkdtemp(prefix="hubkey.", dir=fakes.RUN))
+port = free_port()
+origin, processes = f"http://127.0.0.1:{port}", []
+hub = fakes.Hub(at, "laptop", "--port", str(port))
+fakes.with_trellis(hub.home)
+extensions, profile = at / "data/gnome-shell/extensions", hub.home / "profile"
+for made in ("run", "config/glib-2.0/settings", "data/applications", "data/gnome-shell/extensions/helper@test"):
+    (at / made).mkdir(parents=True)
+(at / "run").chmod(0o700)
+profile.mkdir()
+(profile / "user.js").write_text('user_pref("browser.shell.checkDefaultBrowser", false);\nuser_pref("datareporting.policy.dataSubmissionEnabled", false);\n')
+launcher = at / "firefox"
+# It exports max's profile directory whatever the environment says.
+launcher.write_text("".join(f"export MOZ_APP_DATA='{at}/mozilla'\n" if line.startswith("export MOZ_APP_DATA=") else line
+                            for line in Path(firefox).read_text().splitlines(keepends=True)))
+launcher.chmod(0o755)
+(at / "data/applications/firefox.desktop").write_text(
+    f"[Desktop Entry]\nType=Application\nName=Firefox\nExec={launcher} --profile {profile} %u\nMimeType=x-scheme-handler/http;\n")
+(at / "config/mimeapps.list").write_text("[Default Applications]\nx-scheme-handler/http=firefox.desktop\n")
+shutil.copytree(REPO / "desktop/hub-key", extensions / UUID)
+(extensions / "helper@test/metadata.json").write_text(json.dumps({"uuid": "helper@test", "name": "helper", "description": "test helper", "shell-version": ["50"]}))
+(extensions / "helper@test/extension.js").write_text("""
+import Clutter from 'gi://Clutter';
+import GLib from 'gi://GLib';
+import Shell from 'gi://Shell';
+export default class Helper {
+    enable() {
+        global.context.unsafe_mode = true;
+        const keyboard = Clutter.get_default_backend().get_default_seat().create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
+        globalThis.type = keyval => [Clutter.KeyState.PRESSED, Clutter.KeyState.RELEASED].forEach(state =>
+            keyboard.notify_keyval(GLib.get_monotonic_time(), keyval, state));
+        // The colour of a point of the hub's empty middle, which the open list darkens.
+        globalThis.colour = null;
+        globalThis.look = () => {
+            globalThis.colour = null;
+            new Shell.Screenshot().pick_color(1000, 700).then(([c]) => { globalThis.colour = c.red; }).catch(logError);
+        };
+        // Each window that had the focus since the test last emptied it.
+        globalThis.fronts = [];
+        global.display.connect('notify::focus-window', () => globalThis.fronts.push(global.display.focus_window?.title.split(' ')[0]));
+        globalThis.wins = () => global.get_window_actors().map(a => a.meta_window);
+    }
+    disable() {}
+}
+""")
+(at / "config/glib-2.0/settings/keyfile").write_text(
+    f"[org/gnome/shell]\nenabled-extensions=['helper@test', '{UUID}']\ndisable-user-extensions=false\nwelcome-dialog-last-shown-version='99'\n")
+(at / "bus.conf").write_text(f"""<busconfig><type>session</type><listen>unix:path={at}/bus</listen><policy context="default">
+<allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>""")
+env = {"PATH": os.environ["PATH"], "HOME": str(hub.home), "XDG_RUNTIME_DIR": str(at / "run"), "DBUS_SESSION_BUS_ADDRESS": f"unix:path={at}/bus",
+       "CONTAINER_HUB_SOCKET": str(hub.socket), "LANG": "C.UTF-8", "GSETTINGS_BACKEND": "keyfile", "XDG_CONFIG_HOME": str(at / "config"),
+       "XDG_DATA_HOME": str(at / "data"), "XDG_CACHE_HOME": str(at / "cache"), "FONTCONFIG_FILE": fonts, "LIBGL_ALWAYS_SOFTWARE": "1",
+       "LIBGL_DRIVERS_PATH": f"{mesa}/lib/dri", "GBM_BACKENDS_PATH": f"{mesa}/lib/gbm", "__EGL_VENDOR_LIBRARY_FILENAMES": f"{mesa}/share/glvnd/egl_vendor.d/50_mesa.json", "MOZ_ENABLE_WAYLAND": "1"}
+
+
+def begin(name: str, *args: str) -> None:
+    with (at / f"{name}.log").open("w") as log:
+        # Drawn in software: a nixpkgs shell cannot load the drivers of a host built from another nixpkgs, and stops where it finds a GPU.
+        processes.append(subprocess.Popen(["bwrap", "--dev-bind", "/", "/", "--tmpfs", "/dev/dri", "--die-with-parent", *map(str, args)], env=env | {"WAYLAND_DISPLAY": "wayland-0"} if name != "shell" else env,
+                                          stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True))
+
+
+def call(name: str, path: str, method: str, *args: str) -> str:
+    return subprocess.run(["gdbus", "call", "--session", "-d", name, "-o", path, "-m", f"{name}.{method}", *args],
+                          env=env, capture_output=True, text=True, timeout=60).stdout.strip()
+
+
+def js(expression: str):
+    said = call("org.gnome.Shell", "/org/gnome/Shell", "Eval", expression)
+    if not said.startswith("(true, "):
+        raise RuntimeError(f"{expression}: {said}")
+    value = ast.literal_eval(said.replace("(true, ", "(True, ", 1))[1]
+    return json.loads(value) if value else None
+
+
+def firefox_does(cmd: str, **args) -> dict:
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(60)
+        s.connect(str(hub.home / ".local/state/tabs/firefox/socket"))
+        s.sendall((json.dumps({"cmd": cmd, **args}) + "\n").encode())
+        return json.loads(s.makefile(encoding="utf-8").readline())
+
+
+press = lambda *origins: call("dev.mwolf.HubKey", "/dev/mwolf/HubKey", "Press", json.dumps(origins or [origin]))
+escape = lambda: js("type(imports.gi.Clutter.KEY_Escape); 0")
+tabs = lambda: firefox_does("list")["tabs"]
+hubs = lambda: [t for t in tabs() if t["url"].startswith(f"{origin}/")]
+focused = lambda: js("global.display.focus_window?.title.split(' ')[0] ?? null")
+shows = lambda title: js(f"wins().map(w => w.title?.split(' ')[0]).includes({title!r})")
+activate = lambda title: js(f"Main.activateWindow(wins().find(w => w.title?.startsWith({title!r}))); 0")
+
+
+def list_open() -> bool:
+    js("look(); 0")
+    return 100 < until(lambda: js("colour"), "the screen's colour") < 200
+
+
+def pressed_from(title: str, *origins: str) -> None:
+    settles(f"(in {title})", title, focused)
+    press(*origins)
+    settles(f"from {title}, the key brings the hub to the front, the list open", ("hub", True), lambda: (focused(), list_open()))
+
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # so that a run stopped at its timeout ends what it started
+try:
+    begin("bus", "dbus-daemon", f"--config-file={at}/bus.conf", "--nofork")
+    until((at / "bus").exists, "the session bus")
+    hub.start()
+    begin("shell", shell, "--headless", "--no-x11", "--virtual-monitor", "1280x800")
+
+    def loaded() -> bool:
+        with contextlib.suppress(RuntimeError):
+            return js("Boolean(globalThis.wins) && !Main.layoutManager._startingUp")
+        return False
+    until(loaded, "the shell", within=60)
+    js("Main.overview.hide(); 0")
+    begin("terminal", terminal, "--title=terminal", "--override=locked-title=yes", "sleep", "600")
+    until(lambda: shows("terminal"), "the terminal")
+    (at / "page.html").write_text("<title>reading</title>a page he reads")
+    begin("firefox", launcher, "--profile", profile, (at / "page.html").as_uri())
+    until(lambda: shows("reading"), "Firefox", within=60)
+
+    activate("reading")
+    pressed_from("reading")
+    settles("...in a tab of its own where there was none", 1, lambda: len(hubs()))
+    escape()
+    settles("Escape goes back to the tab he was in", "reading", focused)
+
+    activate("terminal")
+    pressed_from("terminal", "http://127.0.0.1:9", origin)
+    escape()
+    settles("from another program, Escape goes back there", "terminal", focused)
+    check("...and leaves the browser at the tab it was at", "reading", next(t["title"] for t in tabs() if t["selected"]))
+
+    firefox_does("focus", ids=[hubs()[0]["id"]], url=f"{origin}/u/loose")
+    until(lambda: hubs()[0]["url"] == f"{origin}/u/loose" and shows("hub"), "the hub's tab at a unit")
+    activate("terminal")
+    pressed_from("terminal")
+    if SHOTS:
+        call("org.gnome.Shell.Screenshot", "/org/gnome/Shell/Screenshot", "Screenshot", "false", "false", str(Path(SHOTS).resolve() / "list.png"))
+    press()
+    settles("and so does the key", "terminal", focused)
+
+    reading = next(t for t in tabs() if t["title"] == "reading")
+    firefox_does("focus", ids=[reading["id"]])
+    until(lambda: shows("reading"), "the page in front of the hub's window")
+    activate("reading")
+    pressed_from("reading")
+    escape()
+    settles("from another tab of the hub's own window, back is that tab", "reading", focused)
+    firefox_does("unload", ids=[hubs()[0]["id"]])
+    check("(the browser unloaded the hub's tab)", True, hubs()[0]["unloaded"])
+    pressed_from("reading")
+    escape()
+    settles("...an unloaded hub tab too", "reading", focused)
+
+    activate("terminal")
+    pressed_from("terminal")
+    activate("terminal")
+    settles("(he turns to the terminal himself)", "terminal", focused)
+    activate("hub")
+    settles("(and to the hub)", "hub", focused)
+    with contextlib.closing(fakes.Unix(hub.socket)) as listening:
+        listening.request("GET", "/events/pages")
+        events = listening.getresponse()
+        press()
+        until(lambda: b"queue-away" in events.readline(), "the list he left open to be put away")
+    js("fronts.length = 0; 0")
+    press()
+    settles("in the hub's own tab the key opens the list", True, list_open)
+    escape()
+    settles("...and Escape puts it away", False, list_open)
+    check("...and neither that nor a list he had turned away from himself takes him elsewhere", ("hub", []), (focused(), js("fronts")))
+    check("through all of it there was one hub tab", 1, len(hubs()))
+    check("the shell logged no error of the extension's", [], [line for line in (at / "shell.log").read_text().splitlines() if "hub-key" in line])
+except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+    fail("the scenario runs to its end", f"{e}\n{(at / 'shell.log').read_text()[-3000:]}")
+finally:
+    for process in reversed(processes):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, 9)
+        process.wait()
+    if hub.proc:
+        hub.stop()
+    shutil.rmtree(at, ignore_errors=True)
+finish()
