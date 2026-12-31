@@ -572,6 +572,65 @@ let
     };
   };
 
+  # The jobs on the phone's mirror, which is on pc alone, so they run only while lifelog is there too.
+  pictures = {
+    # --- The phone's files → the picture store, their pictures described by Haiku ---
+    # What a run does, and what counts as a skip or a fail: the head of secrets/scripts/picture-index.
+    # What may go to Haiku and what that may cost: `picture-describe --help`.
+
+    services.picture-index = {
+      Unit = {
+        Description = "Bring the picture store up to date and have Haiku describe its pictures";
+        After = [ "network-online.target" "phone-sync.service" ];
+        Wants = [ "network-online.target" ];
+      };
+      Service = {
+        Type = "oneshot";
+        Environment = [
+          # The profile's bin comes before ~/.local/bin, so that claude is the wrapper in front of the real one.
+          "PATH=${config.home.profileDirectory}/bin:${home}/.local/bin:${lib.makeBinPath (with pkgs; [ gnugrep sqlite ])}"
+          "CLAUDE_ACCOUNT_SWITCH=ignore"
+        ];
+        ExecStart = "${secrets}/scripts/picture-index --record";
+        # The wait for the GPU counts: another user's training run may hold it for hours.
+        TimeoutStartSec = "12h";
+        Nice = 10;
+        IOSchedulingClass = "idle";
+      };
+    };
+
+    timers.picture-index = {
+      Unit.Description = "Picture store and descriptions (daily, from 2027 on)";
+      Timer = {
+        # Not in 2026: max's Claude week is new on 1 January 2027 at 06:00, and the backlog is not to come out of the
+        # one before. The nightly backups are done by then.
+        OnCalendar = "2027..2099-*-* 06:00:00 Europe/Vienna";
+        Persistent = true;
+      };
+      Install.WantedBy = [ "timers.target" ];
+    };
+
+    # --- Pictures Jarvis asks for ---
+    # Always on: it follows Jarvis's requests over one ssh connection and ends with it, so any exit (jarvis rebooted,
+    # the tailnet gone) is one to come back from. ssh reaches jarvis with the
+    # key `picture-feed --help` says how to make; without it the unit does not start.
+
+    services.picture-feed = {
+      Unit = {
+        Description = "Send Jarvis the original pictures he asks for";
+        After = [ "network-online.target" ];
+        Wants = [ "network-online.target" ];
+      };
+      Service = {
+        Environment = [ "PATH=${lib.makeBinPath (with pkgs; [ coreutils uv openssh ])}" ];
+        ExecStart = "${secrets}/scripts/picture-feed";
+        Restart = "always";
+        RestartSec = "30s";
+      };
+      Install.WantedBy = [ "default.target" ];
+    };
+  };
+
   # What a job needs on pc beyond its own PATH: bin/lifelog-home's tools, and
   # tailscale and systemctl, which the laptop has in /usr/bin.
   pcPath = "${lib.makeBinPath (with pkgs; [ bash coreutils util-linux jq uv ])}:/run/current-system/sw/bin";
@@ -659,7 +718,7 @@ in
       # Where pc keeps what the air monitor sends. ~/data is on pc's hard disks, which an hourly read would keep turning.
       qingping = if onPc then "/var/lib/qingping" else "${home}/data/qingping";
       # The units that run where the store is.
-      units = lib.attrNames jobs.services ++ [ "protonmail-bridge" ];
+      units = lib.attrNames jobs.services ++ [ "protonmail-bridge" ] ++ lib.optionals onPc (lib.attrNames pictures.services);
     };
   };
 
@@ -675,20 +734,24 @@ in
     (lib.mkIf (here && onPc) {
       systemd.user = {
         services = lib.mkMerge [
-          (lib.mapAttrs inLifelogHome jobs.services)
-          { browsing-dash = daemon; protonmail-bridge = lib.mkMerge [ daemon bridge ]; }
+          (lib.mapAttrs inLifelogHome (jobs.services // pictures.services))
+          {
+            browsing-dash = daemon;
+            protonmail-bridge = lib.mkMerge [ daemon bridge ];
+            picture-feed = lib.mkMerge [ daemon { Unit.ConditionPathExists = lib.mkForce [ daemon.Unit.ConditionPathExists "${home}/.ssh/picture-feed-jarvis" ]; } ];
+          }
           # The hub runs outside the lifelog home, in max's own. Its package is on the volume, so while
           # that is locked the hub says it lists nothing, rather than that nothing is due.
           { container-hub.Service.Environment = [ "LIFELOG_HOST=${on}" "LIFELOG_ROOT=${lifelogHome}" ]; }
         ];
-        timers = jobs.timers;
+        timers = jobs.timers // pictures.timers;
         # What an unlock starts, beside the backups that waited for it. keep-old
         # and StopWhenUnneeded: for the reason timers.nix gives above its catch-up target.
         targets.lifelog.Unit = {
           Description = "Lifelog's daemons, once its volume is open";
           StopWhenUnneeded = true;
           X-SwitchMethod = "keep-old";
-          Wants = [ "browsing-dash.service" "protonmail-bridge.service" ];
+          Wants = [ "browsing-dash.service" "protonmail-bridge.service" "picture-feed.service" ];
         };
         targets.backup-catchup.Unit.Wants = [ "lifelog.target" ];
       };

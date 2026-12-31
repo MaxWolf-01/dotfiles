@@ -26,6 +26,7 @@
       ];
     })
     ./container-hub.nix
+    ./ratings.nix
     ./host-unlock.nix
     ./jarvis-vm.nix
     ./lifelog.nix
