@@ -102,13 +102,13 @@
         for (const [w, tabs] of byWindow(resolve(ids))) w.gBrowser.removeTabs(tabs, { animate: false, skipGroupCheck: true });
         return {};
       },
-      // With a url, the tab goes there first, its history as it was; the hub key sends one that differs in its fragment alone.
+      // With a url, the tab goes there, replacing its history entry.
       async focus({ ids, url }) {
         const [[w, tab]] = resolve(ids);
         const restored = tab.hasAttribute("pending") && new Promise((done) => tab.addEventListener("SSTabRestored", done, { once: true }));
         w.gBrowser.selectedTab = tab;
         if (url) {
-          await restored; // which would go over an address given before it
+          await restored; // a restore still under way would overwrite the address
           tab.linkedBrowser.loadURI(Services.io.newURI(url), {
             triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
             loadFlags: Ci.nsIWebNavigation.LOAD_FLAGS_REPLACE_HISTORY,

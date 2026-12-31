@@ -23,6 +23,8 @@ const INTERFACE = `<node><interface name="${BUS_NAME}">
 const TITLE = 'hub';
 // A browser that starts, and restores its windows first, takes this long at most.
 const RAISE_S = 30;
+// A browser that hangs is given up on after this long, so that the next press can try again.
+const ANSWER_S = 10;
 
 Gio._promisify(Gio.SocketClient.prototype, 'connect_async');
 Gio._promisify(Gio.OutputStream.prototype, 'write_all_async');
@@ -30,7 +32,9 @@ Gio._promisify(Gio.DataInputStream.prototype, 'read_line_async');
 Gio._promisify(Soup.Session.prototype, 'send_async');
 
 const windows = () => global.get_window_actors().map(actor => actor.meta_window);
-const showsHub = window => window.title?.startsWith(`${TITLE} `) && /firefox|brave|chrom/i.test(window.wm_class ?? '');
+const isBrowser = window => /firefox|brave|chrom/i.test(window?.wm_class ?? '') && window.title;
+const showsHub = window => isBrowser(window) && window.title.startsWith(`${TITLE} `);
+const lastUsed = (a, b) => b.lastAccessed - a.lastAccessed;
 
 class HubKey {
     constructor() {
@@ -38,11 +42,13 @@ class HubKey {
         // What the list goes back to: {window, tab, hub, heard}, `hub` the hub's window and `heard` ending the wait for the
         // hub's word. Null where the key brought nothing forward.
         this._before = null;
-        this._focus = global.display.connect('notify::focus-window', () => {
-            const now = global.display.focus_window;
+        this._endWait = null;
+        global.display.connectObject('notify::focus-window', () => {
+            // A dialog of the hub's window, as its file chooser, is still the hub.
+            const now = global.display.focus_window?.find_root_ancestor();
             if (now && this._before?.hub && now !== this._before.hub)
                 this._forget();
-        });
+        }, this);
     }
 
     async press(origins) {
@@ -59,18 +65,20 @@ class HubKey {
     async _press(origins) {
         const from = global.display.focus_window;
         const tabs = await openTabs(this._ended);
-        const hub = tabs.filter(tab => isHub(tab, origins)).sort((a, b) => b.lastAccessed - a.lastAccessed)[0];
+        const hub = tabs.filter(tab => isHub(tab, origins)).sort(lastUsed)[0];
         if (hub?.selected && from && showsHub(from)) {
             await ask(hub.browser, {cmd: 'focus', ids: [hub.id], url: at(hub.url, '#waiting-toggle')}, this._ended);
             return;
         }
         this._forget();
         const heard = new Gio.Cancellable();
-        const beside = hub && tabs.find(tab => tab.browser === hub.browser && tab.window === hub.window && tab.selected);
-        const before = this._before = {window: from, tab: beside?.id === hub?.id ? null : beside, hub: null, heard};
+        // The tab the hub's will hide: a new one opens in the browser window he is in.
+        const hidden = tabs.filter(tab => tab.selected && (hub ? tab.browser === hub.browser && tab.window === hub.window
+            : isBrowser(from) && from.title.startsWith(tab.title))).sort(lastUsed)[0];
+        const before = this._before = {window: from, tab: hidden === hub ? null : hidden, hub: null, heard};
         this._listen(before).catch(logUnlessCancelled);
         // The tab comes to the front of its window before that has the title waited for.
-        const raised = shown(this._ended);
+        const raised = this._shown();
         raised.catch(() => {}); // thrown where it is waited for, unless the browser refused first
         if (hub)
             await ask(hub.browser, {cmd: 'focus', ids: [hub.id], url: at(hub.url, '#waiting')}, this._ended);
@@ -109,46 +117,47 @@ class HubKey {
             Main.activateWindow(window);
     }
 
+    // The window whose front tab is the hub's, the last used of several, once there is one.
+    _shown() {
+        return new Promise((found, failed) => {
+            const watched = new Set(), owner = {};
+            const end = (settle, what) => {
+                [global.display, ...watched].forEach(object => object.disconnectObject(owner));
+                GLib.source_remove(deadline);
+                this._endWait = null;
+                settle(what);
+            };
+            const look = () => {
+                const [window] = windows().filter(showsHub).sort((a, b) => b.user_time - a.user_time);
+                if (window)
+                    end(found, window);
+            };
+            const watch = window => {
+                watched.add(window);
+                window.connectObject('notify::title', look, 'unmanaged', () => watched.delete(window), owner);
+            };
+            const deadline = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, RAISE_S, () => {
+                end(failed, new Error(`no browser showed the hub's tab within ${RAISE_S} s`));
+                return GLib.SOURCE_REMOVE;
+            });
+            this._endWait = () => end(failed, new Gio.IOErrorEnum({code: Gio.IOErrorEnum.CANCELLED, message: 'disabled'}));
+            global.display.connectObject('window-created', (_, window) => { watch(window); look(); }, owner);
+            windows().forEach(watch);
+            look();
+        });
+    }
+
     _forget() {
         this._before?.heard.cancel();
         this._before = null;
     }
 
     destroy() {
-        global.display.disconnect(this._focus);
+        global.display.disconnectObject(this);
         this._forget();
+        this._endWait?.();
         this._ended.cancel();
     }
-}
-
-// The window whose front tab is the hub's, the last used of several, once there is one.
-function shown(cancellable) {
-    return new Promise((found, failed) => {
-        const watched = new Map();
-        let created = 0, cancelled = 0, deadline = 0;
-        const end = (settle, what) => {
-            watched.forEach((id, window) => window.disconnect(id));
-            global.display.disconnect(created);
-            GLib.source_remove(deadline);
-            // From outside the handler, which disconnecting waits for.
-            GLib.idle_add(GLib.PRIORITY_DEFAULT, () => { cancellable.disconnect(cancelled); return GLib.SOURCE_REMOVE; });
-            settle(what);
-        };
-        const look = () => {
-            const [window] = windows().filter(showsHub).sort((a, b) => b.user_time - a.user_time);
-            if (window)
-                end(found, window);
-        };
-        const watch = window => watched.set(window, window.connect('notify::title', look));
-        created = global.display.connect('window-created', (_, window) => { watch(window); look(); });
-        cancelled = cancellable.connect(() => end(failed, new Gio.IOErrorEnum({code: Gio.IOErrorEnum.CANCELLED, message: 'disabled'})));
-        deadline = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, RAISE_S, () => {
-            end(failed, new Error(`no browser showed the hub's tab within ${RAISE_S} s`));
-            return GLib.SOURCE_REMOVE;
-        });
-        windows().forEach(watch);
-        look();
-    });
 }
 
 function isHub(tab, origins) {
@@ -171,7 +180,7 @@ async function ask(browser, request, cancellable, closed = null) {
     const socket = GLib.build_filenamev([STATE, 'tabs', browser, 'socket']);
     let connection;
     try {
-        connection = await new Gio.SocketClient().connect_async(Gio.UnixSocketAddress.new(socket), cancellable);
+        connection = await new Gio.SocketClient({timeout: ANSWER_S}).connect_async(Gio.UnixSocketAddress.new(socket), cancellable);
     } catch (e) {
         if (closed && !e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
             return closed;
@@ -202,9 +211,10 @@ export default class HubKeyExtension extends Extension {
         this._bus = Gio.DBusExportedObject.wrapJSObject(INTERFACE, {
             Press: origins => {
                 this._key.press(origins).catch(e => {
-                    logUnlessCancelled(e);
-                    if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
-                        Main.notifyError('The hub did not come forward', e.message);
+                    if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                        return;
+                    logError(e, 'hub-key');
+                    Main.notify('The hub did not come forward', e.message);
                 });
             },
         });
