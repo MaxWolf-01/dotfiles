@@ -9,6 +9,7 @@
     ../common.nix
     ../container-hub.nix
     ../helferline-mirror.nix
+    ../journal-days.nix
     ../lifelog.nix
     ../pc-timers.nix
     ../qingping-cloud.nix

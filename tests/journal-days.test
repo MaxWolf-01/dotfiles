@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# tier: fast
+# Drive bin/journal-days over journals made for the test, which the real journalctl reads: what each day's file holds,
+# and what a day the journal holds only in part, or no more, comes to.
+
+set -uo pipefail
+
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+. "$repo/tests/check.sh"
+needs journalctl zstd jq
+[ -x "${SYSTEMD_JOURNAL_REMOTE:-}" ] || skip "SYSTEMD_JOURNAL_REMOTE is not set: run in the dev shell"
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+export HOME="$scratch/home" JOURNAL="$scratch/journal"
+export RUN_LOG_DIR="$scratch/runs"
+# Not Vienna, whose days the files hold wherever the machine is.
+export TZ=America/New_York
+unset RUN_LOG_OUTPUT
+mkdir -p "$HOME" "$scratch/bin"
+
+cat > "$scratch/bin/journalctl" <<SH
+#!/bin/sh
+$(command -v journalctl) --directory="\$JOURNAL" "\$@" || exit
+case "\$*" in *"--since=@\${DELETED_WHILE_READING:-none} "*) cp "\$JOURNAL/later" "\$JOURNAL/system.journal" ;; esac
+SH
+# As ssh does, it hands the host's shell the words joined by spaces.
+cat > "$scratch/bin/ssh" <<'SH'
+#!/bin/sh
+[ -z "${SSH_DOWN:-}" ] || { echo "ssh: connect to host elsewhere port 22: No route to host" >&2; exit 255; }
+while [ "$1" != elsewhere ]; do shift; done
+shift
+JOURNAL="$JOURNAL-elsewhere" exec sh -c "$*"
+SH
+chmod +x "$scratch/bin/"*
+export PATH="$scratch/bin:$PATH"
+
+day() { TZ=Europe/Vienna date -d "$1 days ago" +%F; }
+at() { TZ=Europe/Vienna date -d "$(day "$1") $2" +%s%6N; }  # <days ago> <time>, in microseconds
+
+entry() {  # <days ago> <time> <unit> <message>, in the journal's export format
+    printf '__REALTIME_TIMESTAMP=%s\n__MONOTONIC_TIMESTAMP=%s\n_BOOT_ID=11111111111111111111111111111111\n' "$(at "$1" "$2")" "$(($(at "$1" "$2") - $(at 6 00:00:00)))"
+    printf '_MACHINE_ID=22222222222222222222222222222222\n_HOSTNAME=box\n_PID=7\n_SYSTEMD_UNIT=%s\nMESSAGE\n' "$3"
+    printf "$(printf '\\x%02x' ${#4})\\0\\0\\0\\0\\0\\0\\0%s\n\n" "$4"
+}
+journal() {  # <file>: the journal becomes the entries on stdin
+    mkdir -p "$JOURNAL"
+    rm -f "$JOURNAL/$1.journal"
+    "$SYSTEMD_JOURNAL_REMOTE" --output="$JOURNAL/$1.journal" - 2>/dev/null
+}
+files() { (cd "$HOME/logs/journal/$1" && ls -A); }
+messages() { zstdcat "$HOME/logs/journal/$1/$2" | sed 's/.*\]: //'; }
+last_run() { tail -n 1 "$RUN_LOG_DIR/$1.jsonl"; }
+run() { "$repo/bin/journal-days" "$@"; }
+
+box=$(uname -n)
+
+# --- the first run: every past day the journal holds, today's left for tomorrow
+
+{
+    entry 5 12:00:00 a.service "five days ago"
+    entry 4 00:00:00 a.service "at midnight"
+    entry 4 23:59:59.999999 a.service "the last of its day"
+    entry 2 10:00:00 b.service $'Traceback\n  indented\n\nValueError: no'
+    entry 1 09:00:00 a.service "yesterday"
+    entry 0 00:00:00 a.service "today"
+} | journal system
+entry 1 10:00:00 user@1000.service "a user's" | journal user-1000
+
+run --record >/dev/null 2>&1
+check "a run exits 0" 0 $?
+check "a file for each past day, the first cut where the journal starts, one for the day off, none for today" \
+    "$(day 5).cut.log.zst
+$(day 4).log.zst
+$(day 3).log.zst
+$(day 2).log.zst
+$(day 1).log.zst" "$(files "$box")"
+check "an entry at midnight is in the day it starts, and the day's last is not lost" \
+    "at midnight
+the last of its day" "$(messages "$box" "$(day 4).log.zst")"
+check "a day the machine was off is empty" "" "$(messages "$box" "$(day 3).log.zst")"
+check "the system's and the users' journals are in one file" \
+    "yesterday
+a user's" "$(messages "$box" "$(day 1).log.zst")"
+check "each line of a message has the time and the unit" \
+    "10:00:00 b.service[7]: Traceback
+10:00:00 b.service[7]:   indented
+10:00:00 b.service[7]: 
+10:00:00 b.service[7]: ValueError: no" "$(zstdcat "$HOME/logs/journal/$box/$(day 2).log.zst" | cut -d ' ' -f 3,6-)"
+check "only the owner reads the files and their directory" "600 700" \
+    "$(stat -c %a "$HOME/logs/journal/$box/$(day 1).log.zst" "$HOME/logs/journal/$box" | paste -sd ' ')"
+check "the job run log says what was written" '["ok",5,1,0]' \
+    "$(last_run journal-days | jq -c '[.outcome, .stats.days, .stats.cut, .stats.lost]')"
+
+# --- the next run: a day written is left alone, whatever became of the journal
+
+sums=$(cd "$HOME/logs/journal/$box" && stat -c '%n %i %Y' ./*)
+run >/dev/null 2>&1
+entry 4 12:00:00 a.service "later that day" | journal system
+run >/dev/null 2>&1
+check "a day that has a file is not written again" "$sums" "$(cd "$HOME/logs/journal/$box" && stat -c '%n %i %Y' ./*)"
+
+# --- days the journal lost before a run came
+
+rm "$HOME/logs/journal/$box/$(day 3)"* "$HOME/logs/journal/$box/$(day 2)"* "$HOME/logs/journal/$box/$(day 1)"*
+entry 1 09:00:00 a.service "yesterday" | journal system
+run --record >/dev/null 2>&1
+check "days the journal no longer holds are named" '["ok",1,1,2,"the journal no longer held 2 day(s) after '"$(day 4)"'"]' \
+    "$(last_run journal-days | jq -c '[.outcome, .stats.days, .stats.cut, .stats.lost, .reason]')"
+check "and leave no file" "$(day 5).cut.log.zst $(day 4).log.zst $(day 1).cut.log.zst" "$(files "$box" | paste -sd ' ')"
+
+# --- another machine's
+
+entry 1 08:00:00 a.service "on elsewhere" | JOURNAL="$JOURNAL-elsewhere" journal system
+run --from elsewhere --record >/dev/null 2>&1
+check "another machine's days lie in a directory of its own" "$(day 1).cut.log.zst" "$(files elsewhere)"
+check "and hold what that machine logged" "on elsewhere" "$(messages elsewhere "$(day 1).cut.log.zst")"
+SSH_DOWN=1 run --from elsewhere --record >/dev/null 2>&1
+check "a machine that is away is a skip" "0 skip" "$? $(last_run journal-days-elsewhere | jq -r .outcome)"
+
+# --- journald deletes while a day is read
+
+rm -r "$HOME/logs/journal/$box"
+entry 1 12:00:00 a.service "later" | journal later
+mv "$JOURNAL/later.journal" "$JOURNAL/later"
+{ entry 3 12:00:00 a.service "first"; entry 2 12:00:00 a.service "second"; entry 1 12:00:00 a.service "later"; } | journal system
+DELETED_WHILE_READING=$(($(at 2 00:00:00) / 1000000)) run >/dev/null 2>&1
+check "a day journald deletes from while it is read is cut" "$(day 3).cut.log.zst $(day 2).cut.log.zst $(day 1).cut.log.zst" \
+    "$(files "$box" | paste -sd ' ')"
+
+# --- a run that breaks off
+
+rm -r "$HOME/logs/journal/$box"
+cat > "$scratch/bin/journalctl" <<SH
+#!/bin/sh
+case "\$*" in *--since*) echo "Thu 2026-01-01 00:00:00 CET box a.service[7]: half"; echo "Input/output error" >&2; exit 1 ;; esac
+echo "$(($(at 2 12:00:00) / 1000000)).000000 box a[7]: x"
+SH
+run --record >/dev/null 2>&1
+check "a day read only in part fails the run, and leaves no file" "1 fail " \
+    "$? $(last_run journal-days | jq -r .outcome) $(files "$box")"
+
+finish

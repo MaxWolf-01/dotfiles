@@ -65,6 +65,18 @@ if [ ${#run_logs[@]} -gt 0 ]; then
     (cd "$HOME/logs/runs" && cp -a --parents "${run_logs[@]#"$PWD/"}" "$run_logs_stage/")
 fi
 
+# --- the journal's past days -------------------------------------------------
+# A year of them (bin/journal-days). Linked, not copied: a file
+# there is never changed once it has its name, and three staging trees hold them.
+journal_stage="$stage/journal"
+rm -rf "$journal_stage"
+mkdir -p "$journal_stage"
+chmod 700 "$journal_stage"
+journal_days=("$HOME/logs/journal"/*/*.log.zst)
+if [ ${#journal_days[@]} -gt 0 ]; then
+    (cd "$HOME/logs/journal" && cp -al --parents "${journal_days[@]#"$PWD/"}" "$journal_stage/")
+fi
+
 # --- sftpgo (file drop) ----------------------------------------------------
 # Accounts, quotas, shares and event rules — none of it reproducible from the
 # Nix config. SFTPGo's own dump is the right unit: it is exactly what `loaddata`

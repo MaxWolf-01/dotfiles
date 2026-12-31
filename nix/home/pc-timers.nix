@@ -306,9 +306,9 @@ in
   };
 
   systemd.user.timers.pcstate-rsyncnet = {
-    Unit.Description = "Weekly backup to rsync.net (pc service state)";
+    Unit.Description = "Daily backup to rsync.net (pc service state)";
     Timer = {
-      OnCalendar = "weekly";
+      OnCalendar = "daily";
       Persistent = true;
       RandomizedDelaySec = "30m";
     };
@@ -340,9 +340,9 @@ in
   };
 
   systemd.user.timers.pcstate-xmg19 = {
-    Unit.Description = "Weekly backup to xmg19 (pc service state)";
+    Unit.Description = "Daily backup to xmg19 (pc service state)";
     Timer = {
-      OnCalendar = "weekly";
+      OnCalendar = "daily";
       Persistent = true;
       RandomizedDelaySec = "50m";
     };
@@ -368,9 +368,9 @@ in
   };
 
   systemd.user.timers.pcstate-pc = {
-    Unit.Description = "Weekly local backup (pc service state)";
+    Unit.Description = "Daily local backup (pc service state)";
     Timer = {
-      OnCalendar = "weekly";
+      OnCalendar = "daily";
       Persistent = true;
       RandomizedDelaySec = "40m";
     };

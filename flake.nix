@@ -153,6 +153,8 @@
           packages = with pkgs; [ python3 zstd fzf sops age ffmpeg restic rclone dnsproxy openssl dig zbar notmuch strace dbus libnotify glib util-linux nodejs bubblewrap pipewire wireplumber ];
           # uv's Python reads /etc/ssl/cert.pem, which a NixOS host has only once it runs nix/nixos/uv-python.nix.
           SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+          # Writes the journals tests/journal-days.test reads. Ubuntu has it in a package of its own.
+          SYSTEMD_JOURNAL_REMOTE = "${pkgs.systemd}/lib/systemd/systemd-journal-remote";
           # The Chromium Playwright downloads is linked for a conventional Linux; on NixOS it
           # runs through nix-ld, which finds its libraries here. Elsewhere this is unread.
           shellHook = ''

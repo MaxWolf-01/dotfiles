@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# Keep each past day's journal as one compressed text file, before journald deletes it.
+
+set -uo pipefail
+
+usage() {
+    cat <<'HELP'
+Usage: journal-days [--from HOST] [--record]
+
+Writes ~/logs/journal/<machine>/<YYYY-MM-DD>.log.zst for every past day that the
+journal still holds and that has no file yet, at most 365 days back. A day that has
+a file is never written again. It covers the system's and every user's journal; each
+line starts with its time, machine, unit and process id, a message's further lines too.
+
+  2026-12-29.log.zst      the whole day; empty where the machine was off all day
+  2026-12-29.cut.log.zst  the journal no longer held the start of that day
+  no file                 the journal held nothing of that day any more
+
+The system's journal decides which of these a day is. Where a run comes so late that
+journald has begun to delete from the days it writes, the oldest of them can lack lines
+of a user's journal and not say so.
+
+A day runs from midnight to midnight in Vienna, wherever the machine is.
+
+  --from HOST  read the journal of HOST over ssh, instead of this machine's
+  --record     write the run to the job run log (run-log --help), as journal-days,
+               or journal-days-HOST: a HOST that takes no login now is a skip. Its
+               stats: days written, of them cut, and lost, the days since the last
+               file that the journal no longer held
+
+Reading every user's journal takes a login in the group adm, wheel or systemd-journal.
+
+Examples:
+  journal-days
+  journal-days --from xmg19 --record
+  zstdgrep -h 'oom-kill' ~/logs/journal/*/2026-12-*.log.zst
+  zstdless ~/logs/journal/pc/2026-12-29.log.zst
+HELP
+}
+
+host="" record="" args=("$@")
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --record) record=1; shift ;;
+        --from)
+            [[ "${2:-}" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "journal-days: --from needs a host's name" >&2; exit 2; }
+            host="$2"; shift 2 ;;
+        *) echo "journal-days: unknown argument: $1 (journal-days --help)" >&2; exit 2 ;;
+    esac
+done
+
+run_log="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/run-log"
+unit=journal-days
+[ -z "$host" ] || unit=$unit-$host
+if [ -n "$record" ] && [ -z "${RUN_LOG_OUTPUT:-}" ]; then
+    exec "$run_log" exec "$unit" -- "$0" "${args[@]}"
+fi
+
+# Vienna's rules spelled out: a program from Nix finds no zone by name on Ubuntu, and takes UTC without a word.
+export TZ=CET-1CEST,M3.5.0,M10.5.0/3
+umask 077
+
+finish() {  # ok|skip|fail [reason]
+    local stats
+    [ -z "${2:-}" ] || echo "journal-days: $2" >&2
+    if [ -n "$record" ]; then
+        stats=$(jq -n --argjson days "$written" --argjson cut "$cut" --argjson lost "$lost" '$ARGS.named')
+        "$run_log" "$unit" "$1" ${2:+--reason "$2"} --stats "$stats"
+    fi
+    [ "$1" != fail ] || exit 1
+    exit 0
+}
+
+journal() {  # journalctl's arguments, none of which a remote shell would change
+    local read=(env "TZ=$TZ" journalctl --quiet --no-pager "$@")
+    [ -z "$host" ] || read=(ssh -n -C -o LogLevel=ERROR -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 "$host" "${read[@]}")
+    "${read[@]}"
+}
+
+# The time of the system journal's oldest entry, in whole seconds: journald deletes the file with the oldest start first.
+# A user's journal says nothing here: its current file is never deleted, and a new user's starts late.
+oldest() {
+    local entry
+    entry=$(journal --system --output=short-unix --lines=+1) || return
+    entry=${entry%%.*}
+    [[ "$entry" =~ ^[0-9]+$ ]] || { echo "no entry of the system's journal can be read; is this login in the group adm or wheel?" >&2; return 1; }
+    echo "$entry"
+}
+
+# journalctl indents a message's further lines to below its first one; this puts the first one's prefix there instead.
+prefix_every_line() {
+    LC_ALL=C awk '/^ /  { print prefix substr($0, length(prefix) + 1); next }
+                  /^[^ ]/ { prefix = substr($0, 1, index($0, ": ") + 1) }
+                  { print }'
+}
+
+after() { date -d "$1 + 1 day" +%F; }  # <day>
+
+dir="$HOME/logs/journal/${host:-$(uname -n)}"
+written=0 cut=0 lost=0
+error=$(mkdir -p "$dir" 2>&1) || finish fail "$error"
+work=$(mktemp -d "$dir/.writing-XXXXXX" 2>&1) || finish fail "$work"
+trap 'rm -rf "$work"' EXIT
+
+start=$(oldest 2>"$work/errors")
+status=$?
+if [ "$status" -eq 255 ] && [ -n "$host" ]; then
+    finish skip "could not log in to $host: $(tail -n 1 "$work/errors")"
+elif [ "$status" -ne 0 ]; then
+    finish fail "cannot read the journal: $(tail -n 1 "$work/errors")"
+fi
+
+today=$(date +%F)
+day=$(date -d "@$start" +%F)
+
+last=$(find "$dir" -name '*.log.zst' -printf '%f\n' | sort | tail -n 1)
+if [ -n "$last" ]; then
+    missing=$(after "${last:0:10}")
+    while [[ "$missing" < "$day" ]]; do
+        lost=$((lost + 1)); missing=$(after "$missing")
+    done
+fi
+
+# A single entry stamped by a wrong clock can lie decades back.
+limit=$(date -d "$today - 365 days" +%F)
+[[ "$day" > "$limit" ]] || day=$limit
+
+while [[ "$day" < "$today" ]]; do
+    next=$(after "$day")
+    if [ ! -e "$dir/$day.log.zst" ] && [ ! -e "$dir/$day.cut.log.zst" ]; then
+        from=$(date -d "$day" +%s) to=$(date -d "$next" +%s)
+        # --until takes in the moment it names.
+        {
+            journal --all --output=with-unit "--since=@$from" "--until=@$((to - 1)).999999" \
+                | prefix_every_line | zstd -q -19 -o "$work/day" && sync "$work/day"
+        } 2>>"$work/errors" || finish fail "$day could not be written: $(tail -n 1 "$work/errors")"
+        # Asked after the reading, since journald may delete during it.
+        start=$(oldest 2>>"$work/errors") || finish fail "$day could not be checked: $(tail -n 1 "$work/errors")"
+        name=$day
+        if [ "$start" -gt "$from" ]; then
+            name=$day.cut cut=$((cut + 1))
+        fi
+        error=$(mv "$work/day" "$dir/$name.log.zst" 2>&1) || finish fail "$error"
+        written=$((written + 1))
+        echo "$dir/$name.log.zst"
+    fi
+    day=$next
+done
+
+notes=""
+[ "$lost" -eq 0 ] || notes="the journal no longer held $lost day(s) after ${last:0:10}"
+[ ! -s "$work/errors" ] || notes="${notes:+$notes; }journalctl warned: $(tail -n 1 "$work/errors")"
+finish ok "$notes"

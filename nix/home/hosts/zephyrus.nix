@@ -116,6 +116,9 @@ in
   # transcripts, so the laptop is the host that pulls them.
   sessionCopies.workerHosts = true;
 
+  # The laptop is the one machine with max's login on xmg19 and a backup.
+  journalDays.from = [ "xmg19" ];
+
   imports = [
     ../brave.nix
     ../claude-token.nix
@@ -126,6 +129,7 @@ in
     ../gnome.nix
     ../greyline.nix
     ../helferline-mirror.nix
+    ../journal-days.nix
     ../lifelog.nix
     ../metered-wifi.nix
     ../proc-load.nix
