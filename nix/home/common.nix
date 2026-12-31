@@ -525,6 +525,7 @@ in
     manix
     ncdu
     neovim
+    copilot-language-server
     nerd-fonts.hack
     nodejs
     nvd
