@@ -9,6 +9,7 @@
     ../common.nix
     ../container-hub.nix
     ../helferline-mirror.nix
+    ../journal-days.nix
     ../lifelog.nix
     ../pc-timers.nix
     ../qingping-cloud.nix
@@ -21,6 +22,9 @@
   # (nix/nixos/pc/container-hub.nix).
   containerHub.url = "https://pc.tail710178.ts.net:8377";
   containerHub.host = "pc";
+
+  # pc is always on, and xmg19's journal reaches back about ten days.
+  journalDays.from = [ "xmg19" ];
 
   tmuxServer.atBoot = true;
 

@@ -4,12 +4,13 @@ Every scheduled job here — backups, syncs, the DNS audit, yapit's weekly
 report — writes down what it did. A notification is reserved for something that
 needs a person and will not resolve itself.
 
-Four layers carry the rest:
+Five layers carry the rest:
 
 | Layer | What it holds | Where |
 | --- | --- | --- |
 | Job run log | one JSON line per run: outcome, why, the run's own numbers | `~/logs/runs/<unit>.jsonl`, appended by `bin/run-log` |
 | Run output | what a run printed, for 90 days | `~/logs/runs/output/<unit>/`, kept by `bin/run-log exec` |
+| Past days' journals | each day's journal of the laptop, pc and xmg19, for a year, where journald's own reaches back days or weeks | `~/logs/journal/<machine>/`, kept by `bin/journal-days` on the laptop and on pc, which keeps xmg19's too |
 | Overdue watchdog | the one job whose purpose is to alert: one email naming every unit that stopped succeeding | `bin/overdue-check`, daily on both hosts |
 | Dashboards | one static HTML page per topic, rebuilt on a timer, read when there is time | `~/Documents/dashboards/` |
 
@@ -186,7 +187,8 @@ From there:
 2. `journalctl --user -u <unit>.service` — what the process printed, when the
    job run log line is missing or says nothing useful. On pc, prefix with
    `ssh pc`, and drop `--user` for the YouTube download and the memory test,
-   the watched units that run as system services.
+   the watched units that run as system services. For a day the journal no
+   longer holds, `zstdgrep <unit> ~/logs/journal/<machine>/<day>*.log.zst`.
 3. `/backup-audit [unit|host]` — the deep pass for backups, and the only thing
    here that opens the repositories: are the snapshots the job run logs claim
    really there, is anything damaged, what changed. It costs minutes, so it

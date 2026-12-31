@@ -126,6 +126,7 @@ in
     ../gnome.nix
     ../greyline.nix
     ../helferline-mirror.nix
+    ../journal-days.nix
     ../lifelog.nix
     ../metered-wifi.nix
     ../proc-load.nix
