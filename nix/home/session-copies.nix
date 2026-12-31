@@ -14,6 +14,10 @@
 # a run with nothing new costs a file list per source. While the ssh key is
 # locked after a reboot, every run is a skip. A host with nothing to pull has
 # no unit.
+#
+# After each run a machine that may lead tidies up (`leader --help`): what it
+# led before another took over is moved aside, and deleted after 30 days. The
+# timer is Persistent, so a machine that was off that day does it once it boots.
 { config, pkgs, lib, ... }:
 let
   cfg = config.sessionCopies;
@@ -22,6 +26,8 @@ let
   # session-copies is a uv script driving rsync over ssh, and asks mx's `hosts`,
   # another, for the worker users; jq for bin/run-log.
   path = lib.makeBinPath (with pkgs; [ bash coreutils uv rsync openssh jq ]);
+  agents = "${home}/repos/github/MaxWolf-01/agents";
+  mayLead = lib.any (m: m.name == config.containerHub.host && m.queue != null) config.machines;
   sources = lib.attrNames peers ++ lib.optional cfg.workerHosts "the worker hosts";
 in
 {
@@ -39,7 +45,7 @@ in
       Service = {
         Type = "oneshot";
         Environment = [ "PATH=${path}" "SSH_AUTH_SOCK=%t/ssh-agent" ];
-        ExecStart = lib.escapeShellArgs ([ "${home}/repos/github/MaxWolf-01/agents/mx/services/session-copies" ]
+        ExecStart = lib.escapeShellArgs ([ "${agents}/mx/services/session-copies" ]
           ++ lib.optionals (peers != { }) ([ "--sources" ] ++ lib.mapAttrsToList (name: host: "${name}=${host.ssh}") peers)
           ++ lib.optional cfg.workerHosts "--worker-hosts"
           ++ [ "--run-log" "${home}/.dotfiles/bin/run-log" ]);
@@ -49,6 +55,12 @@ in
         TimeoutStartSec = "2h";
         Nice = 10;
         IOSchedulingClass = "idle";
+      } // lib.optionalAttrs mayLead {
+        # Post-stop, since that runs after a failed pull too: one source that cannot be pulled keeps nothing from its deletion.
+        # What it moves is written by the hypervisor, in the tmux of this login, and by the drain, so both have to be found.
+        ExecStopPost = "${pkgs.coreutils}/bin/env PATH=${path}:${config.home.profileDirectory}/bin:/run/current-system/sw/bin:/usr/bin:/bin TMUX_TMPDIR=%t ${agents}/bin/leader --tidy";
+        # Each of the two has two minutes to end.
+        TimeoutStopSec = "5min";
       };
     };
 

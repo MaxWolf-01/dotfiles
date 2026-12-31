@@ -13,7 +13,7 @@ in
 
   home.sessionVariables.SOPS_AGE_KEY_FILE = "${config.home.homeDirectory}/.local/secrets/age-key.txt";
 
-  # The drain runs on pc; its commands here run there (`drain --help`).
+  # Where the drain runs until the lead has first moved (`drain --help`).
   xdg.configFile."drain/host".text = "pc\n";
 
   # A monitor on a dGPU port gets its frames copied from the iGPU. mutter's
@@ -126,6 +126,7 @@ in
     ../desktop.nix
     ../display-layout.nix
     ../dotnet.nix
+    ../drain.nix
     ../gnome.nix
     ../greyline.nix
     ../helferline-mirror.nix

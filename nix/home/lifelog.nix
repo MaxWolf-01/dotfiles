@@ -493,7 +493,7 @@ let
           "PATH=${syncPath}"
           "SSH_AUTH_SOCK=${sshAuthSock}"
         ]
-        # `clawd quota` asks agy, whose login on pc is a file: pc-timers.nix says at the drain why it takes this to read it.
+        # `clawd quota` asks agy, whose login on pc is a file: drain.nix says why it takes this to read it.
         ++ lib.optional onPc "\"SSH_CONNECTION=127.0.0.1 0 127.0.0.1 22\"";
         ExecStart = "${secrets}/scripts/jarvis-sync --record";
       };
