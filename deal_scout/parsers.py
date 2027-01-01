@@ -80,7 +80,7 @@ class OfferPage:
     text: str
     pictures: list[str]
     ships: bool
-    """The seller ticked that they ship."""
+    """All the site lists is sent. The shipping box a Willhaben seller ticked is no such promise: it stays ticked from their last offer."""
     paylivery: bool = False
     """Willhaben's own paid shipping is on."""
     postcode: str = ""
@@ -246,17 +246,11 @@ def parse_willhaben_offer(page_html: str) -> OfferPage:
 def _willhaben_offer(ad: dict) -> OfferPage:
     attributes = {a["name"]: a["values"] for a in ad["attributes"]["attribute"]}
     texts = [_clean_html(text) for text in attributes.get("DESCRIPTION", [])]
-    handover = {
-        value["code"]
-        for info in ad.get("attributeInformation") or []
-        if info["treeAttributeElement"]["code"] == "Uebergabe"
-        for value in info["values"]
-    }
     address = ad.get("advertAddressDetails") or {}
     return OfferPage(
         text="\n".join([str(ad.get("description") or "").strip(), *texts]),
         pictures=[image["referenceImageUrl"] for image in (ad.get("advertImageList") or {}).get("advertImage") or []],
-        ships="Versand" in handover,
+        ships=False,
         # Every page carries p2ppOptions; only one with PayLivery on lists ways to deliver.
         paylivery=bool((ad.get("p2ppOptions") or {}).get("deliveryOptions")),
         postcode=str(address.get("postCode") or "") if address.get("country") == "Österreich" else "",
