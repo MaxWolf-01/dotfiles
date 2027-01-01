@@ -95,7 +95,10 @@ PHRASE_BOT_CHECKS = (
     ("you've been blocked by network security", "reddit"),
     ("access to this page has been denied", "access denied"),
     ("pardon our interruption", "interruption"),
+    ("klicke auf die schaltfläche unten, um mit dem einkauf fortzufahren", "amazon"),
 )
+GEIZHALS_BAN_RE = re.compile(r"too fast\W*you are temporarily banned", re.IGNORECASE)
+"""What Geizhals answers an address it banned; Olostep passes that page on as HTTP 200."""
 JS_REQUIRED_PHRASES = (
     "enable javascript",
     "javascript is required",
@@ -576,6 +579,8 @@ def inspect_response(status: int, content_type: str, body: bytes) -> str | None:
     visible = parser.visible()
     title = parser.title().lower()
     noscript = parser.noscript().lower()
+    if is_geizhals_ban(title, visible):
+        return "temporarily banned"
     if len(visible) < SHORT_BOT_CHECK_LIMIT:
         lower = text.lower()
         for needle, label in MARKUP_BOT_CHECKS:
@@ -595,12 +600,19 @@ def inspect_response(status: int, content_type: str, body: bytes) -> str | None:
     return None
 
 
+def is_geizhals_ban(*texts: str) -> bool:
+    """Whether one of the texts opens with Geizhals's ban notice, however much follows it."""
+    return any(GEIZHALS_BAN_RE.search(text[:200]) for text in texts)
+
+
 def inspect_markdown(markdown: str) -> str | None:
     """Return a refusal reason if extracted markdown is a bot check or empty shell, else None."""
     _, body = library.split_frontmatter(markdown)
     text = " ".join(body.split())
     if not text:
         return "empty shell (0 chars)"
+    if is_geizhals_ban(text):
+        return "temporarily banned"
     lower = text.lower()
     if len(text) < SHORT_BOT_CHECK_LIMIT:
         for phrase, label in PHRASE_BOT_CHECKS:

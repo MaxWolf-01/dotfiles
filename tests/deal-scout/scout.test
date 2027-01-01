@@ -13,6 +13,7 @@ import io
 import json
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -81,6 +82,44 @@ def make_wh_ad(ad_id: str, heading: str, price: str, body: str = "") -> dict:
     }
 
 
+OFFER_PAGE = (FIXTURES / "deal-scout" / "willhaben-offer.html").read_text(encoding="utf-8")
+"""willhaben:1113540906 as it stood on 2027-01-01, without its seller: 4 sticks or 2, in Salzburg, 330 euros."""
+WEBP = b"RIFF\x00\x00\x00\x00WEBPVP8 "
+
+
+def offer_page(**changes: object) -> str:
+    """The recorded offer's page with parts of its advertDetails replaced."""
+    head, rest = OFFER_PAGE.split('type="application/json">')
+    data, tail = rest.split("</script>")
+    page = json.loads(data)
+    page["props"]["pageProps"]["advertDetails"].update(changes)
+    return f'{head}type="application/json">{json.dumps(page)}</script>{tail}'
+
+
+def no_picture(url: str) -> bytes:
+    raise scout.FetchError("HTTP 404")
+
+
+def with_offers(fetch):
+    """Answers an offer's own page with the recorded one, and every other link as fetch does."""
+    return lambda url, render=False: OFFER_PAGE if "/d/item-" in url else fetch(url, render)
+
+
+def with_look(judge):
+    """Agrees with the first look at every second one, and answers the other prompts as judge does."""
+    def call(system: str, prompt: str, schema: dict, pictures: Path | None = None) -> tuple[dict, float]:
+        if schema["title"] == "DealScoutSecondLook":
+            return {"pieces": 1, "price_is_for": "all", "ships": "yes", "deal": True,
+                    "reason": json.loads(prompt)["first_look"]}, 0.001
+        return judge(system, prompt, schema)
+    return call
+
+
+def run_scout(searches, state, *, fetch, judge, **rest) -> scout.RunReport:
+    return scout.run_scout(searches, state, fetch=with_offers(fetch), judge=with_look(judge),
+                           **({"picture": no_picture, "pickup_postcodes": ("1",)} | rest))
+
+
 class FakeClock:
     # Default past the 2027-01-16 Olostep cutoff so post-cutoff home Geizhals lookups are exercised by default.
     def __init__(self, start: float = dt.datetime(2027, 1, 17, 12, 0, tzinfo=dt.UTC).timestamp()):
@@ -95,6 +134,7 @@ class FakeClock:
 with tempfile.TemporaryDirectory() as tmp:
     p = Path(tmp) / "searches.toml"
     p.write_text(
+        'pickup_postcodes = ["1", "24"]\n'
         '[[search]]\n'
         'site = "willhaben"\n'
         'query = "ssd 2tb"\n'
@@ -109,10 +149,12 @@ with tempfile.TemporaryDirectory() as tmp:
         'max_pages = 2\n',
         encoding="utf-8",
     )
-    searches = scout.read_config(p)
+    config = scout.read_config(p)
+    searches = config.searches
     check("read_config normalizes sites and preserves optional max_pages",
           [("willhaben", "ssd", None), ("amazon", "ssd", 2)],
           [(s.site, s.category, s.max_pages) for s in searches])
+    check("read_config reads the pickup area", ("1", "24"), config.pickup_postcodes)
 
     for label, bad_toml in [
         ("unknown site", '[[search]]\nsite="ebay"\nquery="gpu"\ncategory="gpu"\nnote="cheap"\n'),
@@ -121,13 +163,21 @@ with tempfile.TemporaryDirectory() as tmp:
         ("empty config", '# nothing\n'),
         ("invalid max_pages", '[[search]]\nsite="amazon"\nquery="gpu"\ncategory="gpu"\nnote="x"\nmax_pages=0\n'),
     ]:
-        p.write_text(bad_toml, encoding="utf-8")
+        p.write_text('pickup_postcodes = ["1"]\n' + bad_toml, encoding="utf-8")
         raised = False
         try:
             scout.read_config(p)
         except scout.BadConfig:
             raised = True
         check(f"read_config rejects {label}", True, raised)
+
+    p.write_text('[[search]]\nsite="amazon"\nquery="gpu"\ncategory="gpu"\nnote="x"\n', encoding="utf-8")
+    try:
+        scout.read_config(p)
+        why = ""
+    except scout.BadConfig as e:
+        why = str(e)
+    check("a config without the pickup area is refused, naming the line", True, 'pickup_postcodes = ["' in why)
 
 
 # --- 2. Paging, deduplication, partial page failure (R3), and short Willhaben page detection (R4)
@@ -296,7 +346,7 @@ with tempfile.TemporaryDirectory() as tmp:
         return True
 
     # Run 1 with two overlapping searches (101 appears in both wh_search and wh_overlap)
-    run1 = scout.run_scout(
+    run1 = run_scout(
         [wh_search, wh_overlap], state, fetch=fake_fetch, judge=fake_judge, send=fake_send, now=clock
     )
     check("run 1 deduplicates overlapping searches, skips 1 broken, judges 3 distinct listings, mails 2 deals once",
@@ -345,7 +395,7 @@ with tempfile.TemporaryDirectory() as tmp:
     fetch_log.clear()
     judge_prompts.clear()
     sent_mails.clear()
-    run2 = scout.run_scout([wh_search], state, fetch=fake_fetch, judge=fake_judge, send=fake_send, now=clock)
+    run2 = run_scout([wh_search], state, fetch=fake_fetch, judge=fake_judge, send=fake_send, now=clock)
     check("run 2 sees 0 new listings, calls no Geizhals or model, sends no duplicate emails",
           (4, 0, 0, 0, 0),
           (run2.fetched, run2.new, len([u for u, _ in fetch_log if "geizhals" in u]),
@@ -358,7 +408,7 @@ with tempfile.TemporaryDirectory() as tmp:
     ], rows_requested=2)
     judge_prompts.clear()
     sent_mails.clear()
-    run_small_dip = scout.run_scout([wh_search], state, fetch=fake_fetch, judge=fake_judge, send=fake_send, now=clock)
+    run_small_dip = run_scout([wh_search], state, fetch=fake_fetch, judge=fake_judge, send=fake_send, now=clock)
     check("small price dip (€310 -> €300) does not re-judge a previously seen listing",
           (0, 0, 0),
           (run_small_dip.new, len(judge_prompts), len(sent_mails)))
@@ -370,7 +420,7 @@ with tempfile.TemporaryDirectory() as tmp:
     ], rows_requested=2)
     judge_prompts.clear()
     sent_mails.clear()
-    run_drop = scout.run_scout([wh_search], state, fetch=fake_fetch, judge=fake_judge, send=fake_send, now=clock)
+    run_drop = run_scout([wh_search], state, fetch=fake_fetch, judge=fake_judge, send=fake_send, now=clock)
     drop_payload = json.loads(judge_prompts[-1][1])["listings"][0]
     check("clear price drop (€310 -> €150) re-judges listing with previous_price_eur and mails it",
           (1, 1, 310.0, 1, True),
@@ -380,7 +430,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # Next run at €150 does NOT re-judge or re-mail it
     judge_prompts.clear()
     sent_mails.clear()
-    run_after_drop = scout.run_scout([wh_search], state, fetch=fake_fetch, judge=fake_judge, send=fake_send, now=clock)
+    run_after_drop = run_scout([wh_search], state, fetch=fake_fetch, judge=fake_judge, send=fake_send, now=clock)
     check("subsequent run at the new €150 price does not re-judge or re-mail",
           (0, 0, 0),
           (run_after_drop.new, len(judge_prompts), len(sent_mails)))
@@ -393,7 +443,7 @@ with tempfile.TemporaryDirectory() as tmp:
     ], rows_requested=2)
     fetch_log.clear()
     sent_mails.clear()
-    run3 = scout.run_scout([wh_search], state, fetch=fake_fetch, judge=fake_judge, send=fake_send, now=clock)
+    run3 = run_scout([wh_search], state, fetch=fake_fetch, judge=fake_judge, send=fake_send, now=clock)
     check("after 24h TTL, Geizhals cache refreshes and only the 1 new listing is mailed",
           (1, 3, 1),
           (run3.new, len([u for u, _ in fetch_log if "geizhals" in u]), len(sent_mails)))
@@ -417,14 +467,14 @@ with tempfile.TemporaryDirectory() as tmp:
         return GH_PRODUCT_A
 
     fetch_log.clear()
-    scout.run_scout([wh_search], state / "before", fetch=fetch_cutoff, judge=fake_judge, send=None, now=before_cutoff)
+    run_scout([wh_search], state / "before", fetch=fetch_cutoff, judge=fake_judge, send=None, now=before_cutoff)
     gh_before = [(u, r) for u, r in fetch_log if "geizhals.at" in u]
     check("on 2027-01-16 all Geizhals fetches (search, product, history) go through Olostep (render=True)",
           (3, True),
           (len(gh_before), all(r for _, r in gh_before)))
 
     fetch_log.clear()
-    scout.run_scout([wh_search], state / "after", fetch=fetch_cutoff, judge=fake_judge, send=None, now=after_cutoff)
+    run_scout([wh_search], state / "after", fetch=fetch_cutoff, judge=fake_judge, send=None, now=after_cutoff)
     gh_after = [(u, r) for u, r in fetch_log if "geizhals.at" in u]
     check("from 2027-01-17 Geizhals search and product go through home (render=False) while ?phist= stays Olostep",
           (3, True, True),
@@ -456,9 +506,9 @@ with tempfile.TemporaryDirectory() as tmp:
             mailed.append(subject)
         return ok
 
-    r_fail = scout.run_scout([wh_search], state, fetch=fetch_one, judge=fake_judge, send=flaky_send, now=clock)
+    r_fail = run_scout([wh_search], state, fetch=fetch_one, judge=fake_judge, send=flaky_send, now=clock)
     st1, _, stats1 = scout.outcome(r_fail)
-    r_retry = scout.run_scout([wh_search], state, fetch=fetch_one, judge=fake_judge, send=flaky_send, now=clock)
+    r_retry = run_scout([wh_search], state, fetch=fetch_one, judge=fake_judge, send=flaky_send, now=clock)
     st2, _, stats2 = scout.outcome(r_retry)
     check("failed deal email logs fail and is retried and delivered on the next run",
           ("fail", "1 not delivered", "ok", "delivered", 1),
@@ -476,15 +526,15 @@ with tempfile.TemporaryDirectory() as tmp:
             return {"verdicts": []}, 0.001
         return fake_judge(system, prompt, schema)
 
-    r_omit = scout.run_scout([wh_search], state, fetch=fetch_one, judge=flaky_judge,
+    r_omit = run_scout([wh_search], state, fetch=fetch_one, judge=flaky_judge,
                              send=lambda s, b: (mailed_t7.append(s) or True), now=FakeClock())
-    r_ok = scout.run_scout([wh_search], state, fetch=fetch_one, judge=flaky_judge,
+    r_ok = run_scout([wh_search], state, fetch=fetch_one, judge=flaky_judge,
                            send=lambda s, b: (mailed_t7.append(s) or True), now=FakeClock())
     check("omitted judge verdict fails run 1 and retries cleanly on run 2",
           ("fail", "ok", 1),
           (scout.outcome(r_omit)[0], scout.outcome(r_ok)[0], len(mailed_t7)))
 
-# Geizhals unrendered history or fetch error fails run, is NOT cached, and retries on next run (R1/T2)
+# An undrawn Geizhals history is NOT cached and is looked up again on the next run (R1/T2)
 with tempfile.TemporaryDirectory() as tmp:
     state = Path(tmp) / "state"
     clock = FakeClock()
@@ -496,14 +546,271 @@ with tempfile.TemporaryDirectory() as tmp:
             return "<html><body>unrendered spinner</body></html>"
         return fetch_one(url, render)
 
-    r_gh_fail = scout.run_scout([wh_search], state, fetch=flaky_geizhals_fetch, judge=fake_judge,
+    r_gh_fail = run_scout([wh_search], state, fetch=flaky_geizhals_fetch, judge=fake_judge,
                                 send=lambda s, b: (mailed_r1.append(s) or True), now=clock)
     broken_phist[0] = False
-    r_gh_ok = scout.run_scout([wh_search], state, fetch=flaky_geizhals_fetch, judge=fake_judge,
+    r_gh_ok = run_scout([wh_search], state, fetch=flaky_geizhals_fetch, judge=fake_judge,
                               send=lambda s, b: (mailed_r1.append(s) or True), now=clock)
-    check("unrendered Geizhals history fails run 1 without caching/marking seen, then succeeds on run 2",
-          ("fail", 0, "ok", 1),
-          (scout.outcome(r_gh_fail)[0], r_gh_fail.judged, scout.outcome(r_gh_ok)[0], len(mailed_r1)))
+    check("a history undrawn twice leaves its offer unjudged and the run ok with one lost lookup, and run 2 mails it",
+          ("ok", 1, 0, "ok", 0, 1),
+          (scout.outcome(r_gh_fail)[0], scout.outcome(r_gh_fail)[2]["lost_lookups"], r_gh_fail.judged,
+           scout.outcome(r_gh_ok)[0], scout.outcome(r_gh_ok)[2]["lost_lookups"], len(mailed_r1)))
+
+# A Geizhals page that fails once is asked for again at the end of the run, and only that page
+for page, broken in [("?fs=", "refused"), ("-a3316843.html", "refused"), ("?phist=", "<html><body>undrawn</body></html>")]:
+    asked: list[str] = []
+
+    def fails_once(url: str, render: bool = False) -> str:
+        asked.append(url)
+        if page in url and sum(page in u for u in asked) == 1:
+            if broken == "refused":
+                raise scout.FetchError("olostep: temporarily banned")
+            return broken
+        return p_overlap if "nvme+2tb" in url else fetch_one(url, render)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        r_again = run_scout([wh_search, wh_overlap], Path(tmp), fetch=fails_once, judge=fake_judge,
+                                  send=lambda s, b: True, now=FakeClock())
+    geizhals_asks = [next(k for k in ("?fs=", "?phist=", "-a3316843.html") if k in u) for u in asked if "geizhals" in u]
+    check(f"a {page} page that failed once is asked for once more, after the other searches, and both offers are judged",
+          ("ok", 0, 2, {"?fs=": 1, "-a3316843.html": 1, "?phist=": 1} | {page: 2}, True),
+          (scout.outcome(r_again)[0], len(r_again.lost_lookups), r_again.judged,
+           {k: geizhals_asks.count(k) for k in geizhals_asks},
+           asked.index(next(u for u in asked if "nvme+2tb" in u)) < max(i for i, u in enumerate(asked) if page in u)))
+
+
+# --- 4b. What makes a run fail: a search wholly unread or a large part of its lookups lost
+
+def ads_page(n: int) -> str:
+    return make_wh_html(n, 1, [make_wh_ad(str(i), f"Part {i} 2TB", "120") for i in range(n)])
+
+
+def distinct_triage_judge(system: str, prompt: str, schema: dict) -> tuple[dict, float]:
+    data = json.loads(prompt)
+    if "triage" in schema.get("title", "").lower():
+        return {"items": [
+            {"id": x["id"], "skip": False, "skip_reason": "", "part_name": x["title"],
+             "geizhals_query": f"Distinct Query {x['id']}", "msrp_eur": 200.0}
+            for x in data["listings"]
+        ]}, 0.001
+    return {"verdicts": [
+        {"id": x["id"], "deal": True, "reason": "Cheap.", "msrp_eur": 200.0}
+        for x in data["listings"]
+    ]}, 0.001
+
+
+for offers, lost, expected in [(20, 4, "ok"), (20, 12, "fail"), (30, 6, "ok"), (2, 2, "ok"), (5, 5, "fail")]:
+    def loses(url: str, render: bool = False) -> str:
+        if "willhaben.at" in url:
+            return ads_page(offers)
+        if "?fs=" in url and int(url.rsplit("%3A", 1)[1]) < lost:
+            raise scout.FetchError("olostep: temporarily banned")
+        return fake_fetch(url, render)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        r_lost = run_scout([wh_search], Path(tmp), fetch=loses, judge=distinct_triage_judge,
+                                 send=lambda s, b: True, now=FakeClock())
+    status, reason, stats = scout.outcome(r_lost)
+    check(f"a run that lost {lost} of {offers} lookups is {expected} and counts them",
+          (expected, expected == "fail", lost, offers - lost),
+          (status, reason is not None, stats["lost_lookups"], r_lost.judged))
+
+for label, dead_page, expected in [("first page", "", ("fail", 0)), ("second page", "page=2", ("ok", 1))]:
+    def unread(url: str, render: bool = False) -> str:
+        if "willhaben.at" in url and dead_page in url:
+            raise scout.FetchError("home: HTTP 403")
+        return fake_fetch(url, render)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        r_unread = run_scout([wh_search], Path(tmp), fetch=unread, judge=fake_judge,
+                                   send=lambda s, b: True, now=FakeClock())
+    status, _, stats = scout.outcome(r_unread)
+    check(f"a search whose {label} stays unread makes the run {expected[0]}", expected, (status, stats["lost_pages"]))
+
+page_asks: list[str] = []
+
+
+def page_fails_once(url: str, render: bool = False) -> str:
+    page_asks.append(url)
+    if page_asks.count(url) == 1:
+        raise scout.FetchError("olostep timed out")
+    return fake_fetch(url, render)
+
+
+listed_again, errs_again = scout.fetch_search_listings(wh_search, page_fails_once)
+check("a result page that fails once is asked for once more and nothing is lost",
+      (5, [], 6), (len(listed_again), errs_again, len(page_asks)))
+
+
+# --- 4c. The waits run side by side: one site's pages beside another's, and lookups through Olostep
+
+amazon_paged = threading.Event()
+two_lookups = threading.Barrier(2, timeout=10)
+
+
+def side_by_side(url: str, render: bool = False) -> str:
+    if "amazon.de" in url:
+        amazon_paged.set()
+        return "<html><body>Keine Ergebnisse für ssd</body></html>"
+    if "willhaben.at" in url:
+        if not amazon_paged.wait(10):
+            raise scout.FetchError("Amazon was not paged while Willhaben's page was on its way")
+        return ads_page(2)
+    if "?fs=" in url:
+        try:
+            two_lookups.wait()
+        except threading.BrokenBarrierError:
+            raise scout.FetchError("the second lookup did not start while the first was on its way") from None
+    return fake_fetch(url, render)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    r_beside = run_scout([wh_search, az_search], Path(tmp), fetch=side_by_side, judge=distinct_triage_judge,
+                               send=lambda s, b: True, now=FakeClock(dt.datetime(2027, 1, 10, tzinfo=dt.UTC).timestamp()))
+check("Amazon is paged while Willhaben's page loads, and two Olostep lookups run at once",
+      (2, [], []), (r_beside.judged, r_beside.errors, r_beside.lost_lookups))
+
+
+# --- 4d. The second look: a deal is read on its own page before it is mailed
+
+def second_look(page: str, answer: dict, picture=lambda url: WEBP, price: str = "330"):
+    """One run over one offer the first look calls a deal: the report, the mails, and what the second look was given."""
+    ad = make_wh_ad("1113540906", "Mushkin essential DDR5 RAM 4 Riegel verfügbar", price, "Verkaufe 4 Riegel á 32 GB")
+    mails: list[str] = []
+    given: list[dict] = []
+
+    def fetch(url: str, render: bool = False) -> str:
+        if "/d/item-" in url:
+            return page
+        return make_wh_html(1, 1, [ad]) if "willhaben.at" in url else fake_fetch(url, render)
+
+    def judge(system: str, prompt: str, schema: dict, pictures: Path | None) -> tuple[dict, float]:
+        if schema["title"] != "DealScoutSecondLook":
+            return distinct_triage_judge(system, prompt, schema)
+        given.append(json.loads(prompt) | {"files": sorted(f.name for f in pictures.iterdir()) if pictures else []})
+        return answer, 0.002
+
+    with tempfile.TemporaryDirectory() as tmp:
+        report = scout.run_scout([wh_search], Path(tmp), fetch=fetch, picture=picture, pickup_postcodes=("1", "24"),
+                                 judge=judge, send=lambda s, b: mails.append(b) or True, now=FakeClock())
+        seen = (Path(tmp) / "seen.jsonl").read_text() if (Path(tmp) / "seen.jsonl").exists() else ""
+    return report, mails, given, seen
+
+
+AGREES = {"pieces": 1, "price_is_for": "all", "ships": "yes", "deal": True, "reason": "Cheap."}
+
+# What haiku answered on the recorded page and picture
+r_recorded, mails_recorded, given_recorded, seen_recorded = second_look(OFFER_PAGE, {
+    "pieces": 4, "price_is_for": "unclear", "ships": "unsaid", "deal": False,
+    "reason": "It does not say whether 330 is for all four or one, so it is read as one stick, 8% under new.",
+})
+check("a deal the second look refuses is not mailed, and not looked at again",
+      ([], 0, "ok", True),
+      (mails_recorded, len(r_recorded.deals), scout.outcome(r_recorded)[0], "willhaben:1113540906" in seen_recorded))
+check("the second look gets the whole text, its title of today, and the picture",
+      ("Mushkin essential DDR5 RAM 2 Riegel verfügbar\nVerkaufe 4 Riegel á 32 GB", ["1.webp"], 0),
+      (given_recorded[0]["text"], given_recorded[0]["files"], given_recorded[0]["pictures_not_loaded"]))
+
+for price_is_for, mind in [
+    ("unclear", ["Mind: the price may be for one piece of 4; judged as €90 a piece"]),
+    ("one", ["Mind: the price is for one piece of 4; judged as €90 a piece"]),
+    ("all", []),
+]:
+    _, mails, _, _ = second_look(OFFER_PAGE, AGREES | {"pieces": 4, "price_is_for": price_is_for}, price="90")
+    check(f"the mail on 4 pieces whose price is for {price_is_for} says how it was read",
+          (1, mind), (len(mails), [line for body in mails for line in body.splitlines() if line.startswith("Mind")]))
+
+VIENNA = {"postCode": "1180", "postalName": "Wien, 18. Bezirk, Währing", "country": "Österreich"}
+SALZBURG = {"postCode": "5020", "postalName": "Salzburg", "country": "Österreich"}
+BERLIN = {"postCode": "10115", "postalName": "Berlin", "country": "Deutschland"}
+PAYLIVERY = {"deliveryOptions": [{"optionName": "Post", "price": 3.49}]}
+TICKED = [{"treeAttributeElement": {"code": "Uebergabe"}, "values": [{"code": "PICKUP"}, {"code": "Versand"}]}]
+PICKUP = [{"treeAttributeElement": {"code": "Uebergabe"}, "values": [{"code": "PICKUP"}]}]
+for where, address, paylivery, ticked, text_says, expected in [
+    ("Vienna, pickup only", VIENNA, {}, PICKUP, "no", "fetched in 1180 Wien, 18. Bezirk, Währing"),
+    ("Salzburg, pickup only", SALZBURG, {}, PICKUP, "unsaid", None),
+    ("Berlin, whose postcode starts like Vienna's", BERLIN, {}, PICKUP, "unsaid", None),
+    ("Salzburg with PayLivery", SALZBURG, PAYLIVERY, PICKUP, "unsaid", "PayLivery"),
+    ("Salzburg with PayLivery but pickup only in the text", SALZBURG, PAYLIVERY, TICKED, "no", None),
+    ("Salzburg, shipping in the text", SALZBURG, {}, PICKUP, "yes", "the seller ships"),
+    ("Salzburg, shipping ticked and nothing else said of it", SALZBURG, {}, TICKED, "unsaid", None),
+    ("Salzburg, shipping ticked but denied in the text", SALZBURG, {}, TICKED, "no", None),
+]:
+    page = offer_page(advertAddressDetails=address, p2ppOptions=paylivery, attributeInformation=ticked)
+    _, mails, _, _ = second_look(page, AGREES | {"ships": text_says})
+    check(f"{where}: {'mailed' if expected else 'not mailed'}",
+          [f"Handover: {expected}"] if expected else [],
+          [line for body in mails for line in body.splitlines() if line.startswith("Handover")])
+
+r_gone, mails_gone, _, seen_gone = second_look(offer_page(attributes=None), AGREES)
+check("a deal whose own page cannot be read fails the run unmailed, and the next run tries it again",
+      ([], "fail", ""), (mails_gone, scout.outcome(r_gone)[0], seen_gone))
+_, mails_bare, given_bare, _ = second_look(offer_page(advertImageList=None), AGREES)
+check("an offer without pictures is judged on its text", (1, []), (len(mails_bare), given_bare[0]["files"]))
+_, mails_blind, given_blind, _ = second_look(OFFER_PAGE, AGREES, picture=no_picture)
+check("a picture that does not load is left out and the second look told so",
+      (1, [], 1), (len(mails_blind), given_blind[0]["files"], given_blind[0]["pictures_not_loaded"]))
+
+
+# An Amazon deal, whose page names no place, with a JPEG
+az_pictures: list[str] = []
+az_mails: list[str] = []
+
+
+def amazon_fetch(url: str, render: bool = False) -> str:
+    if "/dp/" in url:
+        return ('<html><body><div id="centerCol"><span id="productTitle">WD Red</span></div>'
+                '<script>{"large":"https://m.media-amazon.com/a.jpg"}</script></body></html>')
+    return AZ_PAGE_HTML if "amazon.de" in url else fake_fetch(url, render)
+
+
+def amazon_judge(system: str, prompt: str, schema: dict, pictures: Path | None) -> tuple[dict, float]:
+    if schema["title"] != "DealScoutSecondLook":
+        return distinct_triage_judge(system, prompt, schema)
+    az_pictures.extend(f.name for f in pictures.iterdir())
+    return AGREES, 0.002
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    scout.run_scout([scout.Search("a", "amazon", "ssd", "ssd", "n", max_pages=1)], Path(tmp), fetch=amazon_fetch,
+                    picture=lambda url: b"\xff\xd8\xff", pickup_postcodes=("1",), judge=amazon_judge,
+                    send=lambda s, b: az_mails.append(b) or True, now=FakeClock())
+check("Amazon deals are mailed as shipped, and their JPEGs are looked at",
+      (3, 3, ["1.jpg"] * 3), (len(az_mails), sum("Handover: the seller ships" in b for b in az_mails), az_pictures))
+
+# The model failing at any of its three questions fails the run, and the next run mails the deal
+for title in ("DealScoutTriage", "DealScoutVerdicts", "DealScoutSecondLook"):
+    fails = [True]
+    mailed_after: list[str] = []
+
+    def failing_judge(system: str, prompt: str, schema: dict, pictures: Path | None) -> tuple[dict, float]:
+        if schema["title"] == title and fails:
+            fails.clear()
+            raise scout.JudgeError("model-runs timed out")
+        return with_look(fake_judge)(system, prompt, schema, pictures)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        runs = [scout.run_scout([wh_search], Path(tmp), fetch=with_offers(fetch_one), picture=no_picture,
+                                pickup_postcodes=("1",), judge=failing_judge,
+                                send=lambda s, b: mailed_after.append(s) or True, now=FakeClock()) for _ in range(2)]
+    check(f"a failed {title} fails the run, and the next one mails the deal",
+          (["fail", "ok"], 1), ([scout.outcome(r)[0] for r in runs], len(mailed_after)))
+
+# Time runs out while a search is being paged
+late_clock = FakeClock()
+late_pages: list[str] = []
+
+
+def slow_pages(url: str, render: bool = False) -> str:
+    late_pages.append(url)
+    late_clock.t += 1000
+    return p1
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    r_late = run_scout([wh_search], Path(tmp), fetch=slow_pages, judge=fake_judge, send=None, now=late_clock, budget_seconds=900.0)
+check("no further result page is asked for once the time is up",
+      (1, True, []), (len(late_pages), r_late.stopped_at_budget, r_late.errors))
 
 
 # --- 5. Incremental batching under a time budget (R2 / T1)
@@ -521,31 +828,35 @@ with tempfile.TemporaryDirectory() as tmp:
         if not render:
             clock.t += 60.0  # simulate 60s home rate limit per Geizhals page
         if "?fs=" in url:
-            return GH_SEARCH_A
+            return GH_SEARCH_A.replace("3316843", "9" + url.rsplit("%3A", 1)[1])  # a product of its own
         if "?phist=" in url:
             return GH_PHIST_A
         return GH_PRODUCT_A
 
-    def distinct_triage_judge(system: str, prompt: str, schema: dict) -> tuple[dict, float]:
-        data = json.loads(prompt)
-        if "triage" in schema.get("title", "").lower():
-            return {"items": [
-                {"id": x["id"], "skip": False, "skip_reason": "", "part_name": x["title"],
-                 "geizhals_query": f"Distinct Query {x['id']}", "msrp_eur": 200.0}
-                for x in data["listings"]
-            ]}, 0.001
-        return {"verdicts": [
-            {"id": x["id"], "deal": True, "reason": "Cheap.", "msrp_eur": 200.0}
-            for x in data["listings"]
-        ]}, 0.001
-
-    r_budget = scout.run_scout(
+    r_budget = run_scout(
         [wh_search], state, fetch=paced_fetch, judge=distinct_triage_judge,
         send=lambda s, b: (budget_mails.append(s) or True), now=clock, budget_seconds=1300.0,
     )
     check("run hitting time budget stops cleanly AFTER mailing and persisting earlier batches",
           (True, True, True),
           (r_budget.stopped_at_budget, len(budget_mails) >= 10, len(budget_mails) < 25))
+    check("its line says what the time went to",
+          1200, scout.outcome(r_budget)[2]["seconds"]["lookups"])
+
+    # Every history fails once; the first asks use up their part of the budget, and the second ones still run
+    clock = FakeClock()
+    failed_once: set[str] = set()
+
+    def history_fails_once(url: str, render: bool = False) -> str:
+        if "?phist=" in url and url not in failed_once:
+            failed_once.add(url)
+            raise scout.FetchError("olostep timed out")
+        return paced_fetch(url, render)
+
+    r_reserve = run_scout([wh_search], Path(tmp) / "reserve", fetch=history_fails_once,
+                                judge=distinct_triage_judge, send=lambda s, b: True, now=clock, budget_seconds=1300.0)
+    check("a run out of time for new offers still asks again for what failed",
+          (True, 10, 0), (r_reserve.stopped_at_budget, r_reserve.judged, len(r_reserve.lost_lookups)))
 
 
 # --- 6. In-process CLI decision tests: --dry-run, --json, skip, bad config, state error (T8/T9)
@@ -555,7 +866,7 @@ with tempfile.TemporaryDirectory() as tmp:
     state = root / "state"
     config = root / "searches.toml"
     config.write_text(
-        '[[search]]\nsite = "willhaben"\nquery = "ssd 2tb"\ncategory = "ssd"\nnote = "Under 180 EUR."\n',
+        'pickup_postcodes = ["1"]\n[[search]]\nsite = "willhaben"\nquery = "ssd 2tb"\ncategory = "ssd"\nnote = "Under 180 EUR."\n',
         encoding="utf-8",
     )
     logged: list[tuple[str, str | None, dict]] = []
@@ -567,7 +878,7 @@ with tempfile.TemporaryDirectory() as tmp:
     out_dry = io.StringIO()
     rc_dry = cli.execute(
         cli.Args(config=config, state=state, dry_run=True, json=True),
-        env={}, fetch=fetch_one, judge=fake_judge, send=lambda s, b: True, log_run=rec_log,
+        env={}, fetch=with_offers(fetch_one), picture=no_picture, judge=with_look(fake_judge), send=lambda s, b: True, log_run=rec_log,
         now=FakeClock(), stdout=out_dry, stderr=io.StringIO(),
     )
     check("CLI --dry-run exits 0, emits JSON deal, writes no state or run-log",
@@ -577,7 +888,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # Normal run logs ok
     rc_ok = cli.execute(
         cli.Args(config=config, state=state, plain=True),
-        env={}, fetch=fetch_one, judge=fake_judge, send=lambda s, b: True, log_run=rec_log,
+        env={}, fetch=with_offers(fetch_one), picture=no_picture, judge=with_look(fake_judge), send=lambda s, b: True, log_run=rec_log,
         now=FakeClock(), stdout=io.StringIO(), stderr=io.StringIO(),
     )
     # Missing age key skips cleanly
@@ -590,14 +901,14 @@ with tempfile.TemporaryDirectory() as tmp:
     # Unreadable config exits 2 and logs fail
     rc_bad = cli.execute(
         cli.Args(config=root / "missing.toml", state=state),
-        env={}, fetch=fetch_one, judge=fake_judge, send=lambda s, b: True, log_run=rec_log,
+        env={}, fetch=with_offers(fetch_one), picture=no_picture, judge=with_look(fake_judge), send=lambda s, b: True, log_run=rec_log,
         now=FakeClock(), stdout=io.StringIO(), stderr=io.StringIO(),
     )
     # Corrupted seen.jsonl exits 1 and logs fail
     (state / "seen.jsonl").write_text("{corrupt\n", encoding="utf-8")
     rc_corrupt = cli.execute(
         cli.Args(config=config, state=state),
-        env={}, fetch=fetch_one, judge=fake_judge, send=lambda s, b: True, log_run=rec_log,
+        env={}, fetch=with_offers(fetch_one), picture=no_picture, judge=with_look(fake_judge), send=lambda s, b: True, log_run=rec_log,
         now=FakeClock(), stdout=io.StringIO(), stderr=io.StringIO(),
     )
     check("CLI exit codes and exact sequence of run-log outcomes across ok, skip, bad-config, state-error",

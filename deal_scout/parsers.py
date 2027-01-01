@@ -73,6 +73,21 @@ class PriceHistory:
     current: Decimal | None = None
 
 
+@dataclass(frozen=True)
+class OfferPage:
+    """An offer as its own page shows it."""
+
+    text: str
+    pictures: list[str]
+    ships: bool
+    """All the site lists is sent. The shipping box a Willhaben seller ticked is no such promise: it stays ticked from their last offer."""
+    paylivery: bool = False
+    """Willhaben's own paid shipping is on."""
+    postcode: str = ""
+    """Where it is fetched in person; empty outside Austria."""
+    place: str = ""
+
+
 # --- price parsing
 
 _PRICE_NUM_RE = re.compile(r"\d[\d.,]*")
@@ -104,6 +119,9 @@ def parse_price(raw: str) -> Decimal | None:
     except InvalidOperation:
         return None
     return value if value >= 0 else None
+
+
+_SCRIPT_RE = re.compile(r"<(script|style)\b.*?</\1>", re.IGNORECASE | re.DOTALL)
 
 
 def _clean_html(fragment: str) -> str:
@@ -146,8 +164,7 @@ def willhaben_search_url(query: str, category: str, page: int = 1) -> str:
     return f"{WILLHABEN_BASE}?{urlencode(params)}"
 
 
-def parse_willhaben_page(page_html: str) -> WillhabenPage:
-    """Extract listings and paging metadata from a Willhaben search page's embedded __NEXT_DATA__."""
+def _willhaben_props(page_html: str) -> dict:
     m = _NEXT_DATA_RE.search(page_html)
     if not m:
         raise ParseError("Willhaben page has no __NEXT_DATA__ JSON payload")
@@ -155,7 +172,12 @@ def parse_willhaben_page(page_html: str) -> WillhabenPage:
         data = json.loads(m.group(1))
     except ValueError as e:
         raise ParseError(f"Willhaben __NEXT_DATA__ is not valid JSON: {e}") from None
-    sr = data.get("props", {}).get("pageProps", {}).get("searchResult")
+    return data.get("props", {}).get("pageProps", {})
+
+
+def parse_willhaben_page(page_html: str) -> WillhabenPage:
+    """Extract listings and paging metadata from a Willhaben search page's embedded __NEXT_DATA__."""
+    sr = _willhaben_props(page_html).get("searchResult")
     if not isinstance(sr, dict):
         raise ParseError("Willhaben __NEXT_DATA__ has no props.pageProps.searchResult")
 
@@ -210,6 +232,32 @@ def parse_willhaben_page(page_html: str) -> WillhabenPage:
     )
 
 
+def parse_willhaben_offer(page_html: str) -> OfferPage:
+    """Read an offer's whole text, pictures, place and handover from its own Willhaben page."""
+    ad = _willhaben_props(page_html).get("advertDetails")
+    if not isinstance(ad, dict):
+        raise ParseError("Willhaben offer page has no props.pageProps.advertDetails")
+    try:
+        return _willhaben_offer(ad)
+    except (KeyError, TypeError) as e:
+        raise ParseError(f"Willhaben offer page is not laid out as expected: {type(e).__name__} {e}") from None
+
+
+def _willhaben_offer(ad: dict) -> OfferPage:
+    attributes = {a["name"]: a["values"] for a in ad["attributes"]["attribute"]}
+    texts = [_clean_html(text) for text in attributes.get("DESCRIPTION", [])]
+    address = ad.get("advertAddressDetails") or {}
+    return OfferPage(
+        text="\n".join([str(ad.get("description") or "").strip(), *texts]),
+        pictures=[image["referenceImageUrl"] for image in (ad.get("advertImageList") or {}).get("advertImage") or []],
+        ships=False,
+        # Every page carries p2ppOptions; only one with PayLivery on lists ways to deliver.
+        paylivery=bool((ad.get("p2ppOptions") or {}).get("deliveryOptions")),
+        postcode=str(address.get("postCode") or "") if address.get("country") == "Österreich" else "",
+        place=str(address.get("postalName") or ""),
+    )
+
+
 # --- Amazon
 
 _AMAZON_CARD_RE = re.compile(
@@ -231,6 +279,9 @@ _AMAZON_NEXT_RE = re.compile(
     r'|class="[^"]*s-pagination-next[^"]*"[^>]*?href="([^"]+)")',
     re.IGNORECASE,
 )
+_AMAZON_TITLE_RE = re.compile(r'id="productTitle"[^>]*>(.*?)</span>', re.IGNORECASE | re.DOTALL)
+_AMAZON_OFFER_PART_RE = re.compile(r'<div\b[^>]*\bid="(?:centerCol|buybox|productDescription)"', re.IGNORECASE)
+_AMAZON_PICTURE_RE = re.compile(r'"large":"(https://[^"]+)"')
 _AMAZON_NO_RESULTS_RE = re.compile(
     r's-no-results|Keine Ergebnisse für|No results for',
     re.IGNORECASE,
@@ -281,6 +332,20 @@ def parse_amazon_page(page_html: str) -> AmazonPage:
     return AmazonPage(listings=listings, next_url=next_url)
 
 
+def parse_amazon_offer(page_html: str) -> OfferPage:
+    """Read an offer's text and pictures from its Amazon product page; whatever Amazon lists, it ships."""
+    title = _AMAZON_TITLE_RE.search(page_html)
+    if not title:
+        raise ParseError("Amazon offer page has no product title")
+    shown = _SCRIPT_RE.sub("", page_html)
+    parts = [_clean_html(_extract_div_block(shown, m.start())) for m in _AMAZON_OFFER_PART_RE.finditer(shown)]
+    return OfferPage(
+        text="\n".join([_clean_html(title.group(1)), *parts]),
+        pictures=list(dict.fromkeys(_AMAZON_PICTURE_RE.findall(page_html))),
+        ships=True,
+    )
+
+
 # --- Geizhals search, product offers, and 1-year price history
 
 _GH_ARTICLE_RE = re.compile(r'<article\b[^>]*class="[^"]*galleryview__item[^"]*"[^>]*>(.*?)</article>', re.IGNORECASE | re.DOTALL)
@@ -300,7 +365,7 @@ _GH_BAROMETER_ITEM_RE = re.compile(
 )
 _GH_BAROMETER_CURRENT_RE = re.compile(r'class="barometer__current_label_value"[^>]*>([^<]+)<', re.IGNORECASE)
 _GH_NO_HISTORY_RE = re.compile(
-    r'pricehistory-nodata|gh-chart__message--empty|Keine Angebote in diesem Zeitraum',
+    r'pricehistory-nodata|gh-chart__message--empty|Keine Angebote in diesem Zeitraum|Keine Preisentwicklungsdaten',
     re.IGNORECASE,
 )
 
@@ -380,7 +445,7 @@ def parse_geizhals_history(page_html: str) -> PriceHistory:
     current = parse_price(html.unescape(current_m.group(1))) if current_m else None
 
     if values["min"] is None and values["median"] is None and values["max"] is None:
-        if _GH_NO_HISTORY_RE.search(page_html):
+        if _GH_NO_HISTORY_RE.search(_SCRIPT_RE.sub("", page_html)):
             return PriceHistory(current=current)
         raise ParseError("Geizhals price history page has no rendered barometer")
 
