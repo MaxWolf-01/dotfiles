@@ -95,6 +95,7 @@ PHRASE_BOT_CHECKS = (
     ("you've been blocked by network security", "reddit"),
     ("access to this page has been denied", "access denied"),
     ("pardon our interruption", "interruption"),
+    ("klicke auf die schaltfläche unten, um mit dem einkauf fortzufahren", "amazon"),
 )
 GEIZHALS_BAN_RE = re.compile(r"too fast\W*you are temporarily banned", re.IGNORECASE)
 """What Geizhals answers an address it banned; Olostep passes that page on as HTTP 200."""
