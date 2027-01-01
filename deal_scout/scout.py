@@ -181,7 +181,6 @@ class RunReport:
     lost_pages: list[str] = field(default_factory=list)
     """Result pages that came back short or not at all, of searches that were otherwise read."""
     seconds: Counter[str] = field(default_factory=Counter)
-    """What the run spent its time on: waiting for result pages, Geizhals lookups, offers' own pages, the model, mail."""
     cost_usd: float = 0.0
     stopped_at_budget: bool = False
     evaluations: list[Evaluation] = field(default_factory=list)
@@ -962,7 +961,6 @@ def _ask_again(run: Run, deadline: float | None) -> None:
     by_search: dict[Search, list[Candidate]] = {}
     for search, candidate in run.held:
         by_search.setdefault(search, []).append(candidate)
-    run.held.clear()
     for search, candidates in by_search.items():
         for batch in _batched(candidates, JUDGE_BATCH_SIZE):
             if run.past(deadline):
