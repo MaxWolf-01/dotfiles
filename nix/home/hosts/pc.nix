@@ -10,6 +10,7 @@
     ../container-hub.nix
     ../drain.nix
     ../helferline-mirror.nix
+    ../hypervisor.nix
     ../journal-days.nix
     ../lifelog.nix
     ../pc-timers.nix
@@ -23,8 +24,6 @@
   # (nix/nixos/pc/container-hub.nix).
   containerHub.url = "https://pc.tail710178.ts.net:8377";
   containerHub.host = "pc";
-  # the hypervisor's, for while it runs here
-  containerHub.judgments = "/home/max/.local/share/hypervisor/judgments.json";
 
   tmuxServer.atBoot = true;
 
@@ -36,5 +35,7 @@
 
   home.packages = [
     (pkgs.btop.override { cudaSupport = true; })
+    # Search in his notes. Its embeddings run on the CPU: the GPU's 4 GB are `gpu-queue`'s to give.
+    (pkgs.writeShellScriptBin "memex" ''exec ${pkgs.uv}/bin/uvx --quiet --torch-backend cpu --from 'memex-md[semantic]' memex "$@"'')
   ];
 }

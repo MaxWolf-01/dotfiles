@@ -69,13 +69,6 @@ let
     bash coreutils gnugrep openssh rsync uv jq sops curl gnused
   ]);
 
-  # hv fetch is node running the hypervisor's own TypeScript, and ssh with the
-  # hypervisor's mailbox key, so it needs no ssh agent; it leaves each message
-  # through mx's `sessions`, which uv runs.
-  hvFetchPath = lib.makeBinPath (with pkgs; [
-    bash coreutils nodejs openssh uv
-  ]);
-
   sshAuthSock = "/run/user/1000/ssh-agent";
 
   # A running backup holds off GNOME's idle suspend (sleep-inactive-*-timeout in
@@ -725,31 +718,6 @@ in
       # would hold every later one back.
       TimeoutStartSec = "1h";
     };
-  };
-
-  # --- Jarvis → hypervisor ---
-  # Jarvis's machine cannot open a connection to the laptop, so he leaves the
-  # hypervisor's messages in an outbox there, and this pulls them into the
-  # hypervisor's inbox. While the laptop sleeps, they wait there.
-
-  systemd.user.services.hv-fetch = {
-    Unit = {
-      Description = "Bring Jarvis's messages into the hypervisor's inbox";
-      After = [ "network-online.target" ];
-      Wants = [ "network-online.target" ];
-    };
-    Service = {
-      Type = "oneshot";
-      Environment = [ "PATH=${hvFetchPath}" ];
-      ExecStart = "${home}/repos/github/MaxWolf-01/agents/hypervisor/hv fetch";
-      TimeoutStartSec = "2min";
-    };
-  };
-
-  systemd.user.timers.hv-fetch = {
-    Unit.Description = "Jarvis's messages to the hypervisor (every 5 min)";
-    Timer.OnCalendar = "*:0/5";
-    Install.WantedBy = [ "timers.target" ];
   };
 
   # --- Idle session prompt caches ---

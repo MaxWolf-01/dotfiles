@@ -113,7 +113,7 @@ let
       queue = mkOption {
         type = types.nullOr types.str;
         default = null;
-        description = "The path of `queue` there, on each machine that may lead (`leader --help`), which has ./queue.nix and ./drain.nix; the first leads until the lead has moved.";
+        description = "The path of `queue` there, on each machine that may lead (`leader --help`), which has ./queue.nix, ./drain.nix and ./hypervisor.nix; the first leads until the lead has moved.";
       };
       workers = mkOption {
         type = types.listOf worker;

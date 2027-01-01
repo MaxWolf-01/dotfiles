@@ -106,10 +106,6 @@ in
     host = "zephylux";
     loopback = true;
     tailnet = "https://zephylux.tail710178.ts.net:8377";
-    # the hypervisor's, which runs here (hypervisor/extension/src/queue.ts in the agents repo)
-    judgments = "${config.home.homeDirectory}/.local/share/hypervisor/judgments.json";
-    # hv starts the hypervisor where it is off, with node, awk and sops, none of which the hub's own PATH has
-    rank = "env PATH=${config.home.homeDirectory}/.nix-profile/bin:/usr/bin:/bin ${config.home.homeDirectory}/repos/github/MaxWolf-01/agents/hypervisor/hv rank";
   };
 
   # The working backups here are the only ones that keep the worker users'
@@ -130,6 +126,7 @@ in
     ../gnome.nix
     ../greyline.nix
     ../helferline-mirror.nix
+    ../hypervisor.nix
     ../journal-days.nix
     ../lifelog.nix
     ../metered-wifi.nix
