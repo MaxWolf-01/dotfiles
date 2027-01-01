@@ -385,7 +385,7 @@ class DrainBattery extends PanelMenu.Button {
         this._prompt.clutter_text.connect('key-press-event', (_, event) => this._typed(event));
         this._prompt.clutter_text.connect('text-changed', () => this._showPrompt());
         this._send = this._button('drain-send', 'document-send-symbolic', '', 'Tell the drain (enter)', () => this._tell());
-        const page = this._button('drain-open', 'web-browser-symbolic', 'what it went into', null, () => this._openPage());
+        const page = this._button('drain-open', 'web-browser-symbolic', 'what the week went into', null, () => this._openPage());
         this._foot = row('drain-foot', row('drain-prompt-box', this._prompt, this._send), page);
         this._panel = column('drain-panel', this._trouble, this._weeks, this._foot);
         const scroll = new St.ScrollView({hscrollbar_policy: St.PolicyType.NEVER, overlay_scrollbars: true, child: this._panel});
