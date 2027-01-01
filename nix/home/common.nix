@@ -63,6 +63,14 @@ in
     NPM_CONFIG_PREFIX = "${config.home.homeDirectory}/.local";
   };
 
+  # For a shell that reads no zshrc: a login shell that runs one command, and an
+  # ssh command's. Behind ./claude-token.nix's, as in zsh/exports.
+  home.sessionPath = lib.mkAfter (map (at: "${config.home.homeDirectory}/${at}") [
+    "bin"
+    ".dotfiles/secrets/scripts"
+    "repos/github/MaxWolf-01/agents/bin"
+  ]);
+
   # The age key's path, set by the host's own config, reaches every user unit
   # and every app GNOME starts, not only shells: none of the scripts that call
   # sops guesses it.
