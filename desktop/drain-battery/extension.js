@@ -32,6 +32,7 @@ const PACE_ICONS = {pause: 'media-playback-pause-symbolic', play: 'media-playbac
 const Week = await import(`file://${AGENTS}/mx/hub/page/week.js`);
 const {changes} = await import(`file://${AGENTS}/mx/hub/page/changes.js`);
 
+Gio._promisify(Gio.DBusConnection.prototype, 'call');
 Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
 Gio._promisify(Soup.Session.prototype, 'send_and_read_async');
 
@@ -344,7 +345,7 @@ class DrainBattery extends PanelMenu.Button {
         super._init(0.5, 'Drain battery');
         this._cancellable = new Gio.Cancellable();
         this._state = null;
-        this._failed = 'The drain is not reached yet.';
+        this._failed = 'Waiting for the drain.';
         this._refused = null;
         this._shown = {}; // by budget, its battery in the bar and its section in the panel
         this._changes = changes({
@@ -385,7 +386,7 @@ class DrainBattery extends PanelMenu.Button {
         this._prompt.clutter_text.connect('key-press-event', (_, event) => this._typed(event));
         this._prompt.clutter_text.connect('text-changed', () => this._showPrompt());
         this._send = this._button('drain-send', 'document-send-symbolic', '', 'Tell the drain (enter)', () => this._tell());
-        const page = this._button('drain-open', 'web-browser-symbolic', 'what the week went into', null, () => this._openPage());
+        const page = this._button('drain-open', 'web-browser-symbolic', 'what the week went into', 'Opens the hub at what runs now, what comes next and what was done', () => this._openPage());
         this._foot = row('drain-foot', row('drain-prompt-box', this._prompt, this._send), page);
         this._panel = column('drain-panel', this._trouble, this._weeks, this._foot);
         const scroll = new St.ScrollView({hscrollbar_policy: St.PolicyType.NEVER, overlay_scrollbars: true, child: this._panel});
@@ -548,7 +549,7 @@ class DrainBattery extends PanelMenu.Button {
 
     _lost(why) {
         this._watch = null;
-        this._failed = why ? `The drain cannot be reached: ${why}` : 'The drain says no more. It is asked again every minute.';
+        this._failed = why ? `The drain cannot be reached: ${why}` : 'The drain stopped answering. It is asked again every minute.';
         this._show();
         this._retry = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, RETRY_SECONDS, () => {
             this._retry = 0;

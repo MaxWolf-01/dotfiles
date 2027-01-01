@@ -16,14 +16,17 @@ With $DRAIN_BATTERY_SHOTS naming a directory, screenshots of the bar and the pan
 import ast
 import contextlib
 import fcntl
+import http.server
 import json
 import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -62,6 +65,7 @@ shutil.copytree(REPO / "desktop/drain-battery", extensions / UUID)
 (extensions / "helper@test/metadata.json").write_text(json.dumps({"uuid": "helper@test", "name": "helper", "description": "test helper", "shell-version": ["50"]}))
 (extensions / "helper@test/extension.js").write_text("""
 import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 export default class Helper {
@@ -77,6 +81,12 @@ export default class Helper {
         globalThis.seen = test => all(global.stage).filter(a => a.mapped && test(a));
         globalThis.placed = actor => { const [x, y] = actor.get_transformed_position(), [w, h] = actor.get_transformed_size(); return [x, y, w, h]; };
         globalThis.styled = name => seen(a => a instanceof St.Widget && a.has_style_class_name(name));
+        // In the hub key's place: what it is asked to open.
+        globalThis.opened = [];
+        globalThis.hubKey = Gio.DBusExportedObject.wrapJSObject('<node><interface name="dev.mwolf.HubKey"><method name="Open"><arg type="as" direction="in"/><arg type="s" direction="in"/></method></interface></node>',
+            {Open: (origins, path) => { globalThis.opened.push([origins, path]); }});
+        globalThis.hubKey.export(Gio.DBus.session, '/dev/mwolf/HubKey');
+        Gio.bus_own_name(Gio.BusType.SESSION, 'dev.mwolf.HubKey', Gio.BusNameOwnerFlags.NONE, null, null, null);
         // What a part of the panel says, its pieces in their order.
         globalThis.says = actor => all(actor).filter(a => a.mapped && a instanceof Clutter.Text).map(a => a.text).filter(Boolean).join(' ').replace(/ (?=[.,])/g, '');
     }
@@ -85,17 +95,13 @@ export default class Helper {
 """)
 
 
-def look(scheme: str) -> None:
-    (at / "config/glib-2.0/settings/keyfile").write_text(
-        f"[org/gnome/shell]\nenabled-extensions=['helper@test', '{UUID}']\ndisable-user-extensions=false\nwelcome-dialog-last-shown-version='99'\n"
-        f"[org/gnome/desktop/interface]\ncolor-scheme='{scheme}'\n")
-
-
-look("prefer-light")
+(at / "config/glib-2.0/settings/keyfile").write_text(
+    f"[org/gnome/shell]\nenabled-extensions=['helper@test', '{UUID}']\ndisable-user-extensions=false\nwelcome-dialog-last-shown-version='99'\n"
+    "[org/gnome/desktop/interface]\ncolor-scheme='prefer-light'\nenable-hot-corners=false\n")  # the pointer begins in the corner that opens the overview
 (at / "bus.conf").write_text(f"""<busconfig><type>session</type><listen>unix:path={at}/bus</listen><policy context="default">
 <allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>""")
 env = {"PATH": os.environ["PATH"], "HOME": str(home), "XDG_RUNTIME_DIR": str(at / "run"), "DBUS_SESSION_BUS_ADDRESS": f"unix:path={at}/bus",
-       "DRAIN_DIR": str(at / "drained/state"), "DRAIN_JOBS": str(at / "drained/jobs"), "CONTAINER_HUB_SOCKET": str(at / "no-hub.sock"), **uv_homes(),
+       "DRAIN_DIR": str(at / "drained/state"), "DRAIN_JOBS": str(at / "drained/jobs"), "CONTAINER_HUB_SOCKET": str(at / "hub.sock"), **uv_homes(),
        "LANG": "C.UTF-8", "GSETTINGS_BACKEND": "keyfile", "XDG_CONFIG_HOME": str(at / "config"), "XDG_DATA_HOME": str(at / "data"), "XDG_CACHE_HOME": str(at / "cache"),
        "XDG_DATA_DIRS": f"{icons}/share", "FONTCONFIG_FILE": fonts, "LIBGL_ALWAYS_SOFTWARE": "1",
        "LIBGL_DRIVERS_PATH": f"{mesa}/lib/dri", "GBM_BACKENDS_PATH": f"{mesa}/lib/gbm", "__EGL_VENDOR_LIBRARY_FILENAMES": f"{mesa}/share/glvnd/egl_vendor.d/50_mesa.json"}
@@ -118,6 +124,28 @@ def js(expression: str):
         raise RuntimeError(f"{expression}: {said}")
     value = ast.literal_eval(said.replace("(true, ", "(True, ", 1))[1]
     return json.loads(value) if value else None
+
+
+class Health(http.server.BaseHTTPRequestHandler):
+    """In the hub's place: where its pages are reached."""
+
+    def do_GET(self) -> None:
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps({"origins": ["http://hub.test"]} if self.path == "/.health" else {}).encode())
+
+    def address_string(self) -> str:
+        return "the panel"  # a Unix socket's peer has no address
+
+
+def watches() -> list[int]:
+    """The `drain watch`es of this scenario."""
+    found = []
+    for process in Path("/proc").glob("[0-9]*"):
+        with contextlib.suppress(OSError):
+            if (process / "cmdline").read_bytes().endswith(b"drain\0watch\0") and f"DRAIN_DIR={at}/".encode() in (process / "environ").read_bytes():
+                found.append(int(process.name))
+    return found
 
 
 def shot(name: str) -> None:
@@ -179,7 +207,6 @@ try:
     shot("panel-day")
 
     # the point
-    x, y, _, _ = js(f"placed({inside('Gemini', 'drain-line')}[0])")
     settled_at(f"{inside('Gemini', 'drain-line')}[0]")
     x, y, _, _ = js(f"placed({inside('Gemini', 'drain-line')}[0])")
     js(f"move({x + 400}, {y + 71}); 0")
@@ -190,7 +217,9 @@ try:
     js("press(false); 0")
     until(lambda: len(logged("limit")) > 2, "the limit in the log")
     limit = logged("limit")[-1]["to"]
-    check("the dragged point is a limit of its own day and depth", (True, True), (60 < limit["until"] < 90, limit["by"] is not None))
+    # The drawing's box is 1..400 by 5..73, and the point was let go at 346, 53.
+    start = next(line for line in reversed(logged("reading")))["budgets"]["agy/gemini"]["resets_at"] - 7 * 86400
+    check("the dragged point is a limit of its own day and depth", (True, True), (abs(limit["until"] - 100 * 48 / 68) <= 2, abs(limit["by"] - (start + 7 * 86400 * 345 / 399)) <= 2 * 3600))
     settles("...its sentence written into the prompt", True, lambda: f"take Gemini down to {100 - limit['until']:g}% by " in prompt())
     check("...and the panel says the same", True, sentence("Gemini").startswith(f"The drain may take it down to {100 - limit['until']:g}% by "))
     key("Down")
@@ -202,10 +231,13 @@ try:
     key("Return")
     until(lambda: js("styled('popup-menu-item').length > 2"), "the word's choices")
     shot("choices")
+    in_hand = lambda: js("says(styled('popup-menu-item').find(a => a.has_key_focus()) ?? Main.panel)")
+    held = until(lambda: re.search(r"(\d+)%", in_hand()), "the limit that holds, in hand")[1]
     key("Down")
+    left = until(lambda: (m := re.search(r"(\d+)%", in_hand())) and m[1] != held and m[1], "the choice under it")
     key("Return")
-    until(lambda: logged("limit")[-1]["to"]["until"] in (90, 97, 100, 75), "the choice in the log")
-    settles("a word picked is the limit, and closes its choices alone", (True, True), lambda: (sentence("Gemini").startswith(f"The drain may take it down to {100 - logged('limit')[-1]['to']['until']:g}%"), panel_open()))
+    settles("a word picked is the limit, and closes its choices alone", (100 - int(left), True, True),
+            lambda: (logged("limit")[-1]["to"]["until"], sentence("Gemini").startswith(f"The drain may take it down to {left}%"), panel_open()))
 
     # the buttons
     click(*middle(f"{inside('Gemini', 'drain-pace-fast')}[0]"))
@@ -232,15 +264,41 @@ try:
     settles("Escape puts it away", False, panel_open)
 
     # a drain that is gone
+    trouble = lambda: js("says(styled('drain-trouble')[0] ?? Main.panel)")
+    back = lambda: js("imports.gi.Gio.NetworkMonitor.get_default().emit('network-changed', true); 0")
     shutil.move(at / "drained/state", at / "drained/away")
     (at / "drained/state").write_text("no directory")
-    js(f"Main.panel.statusArea['{UUID}']._watch.send_signal(15); 0")
+    for watch in watches():
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(watch, signal.SIGTERM)
     click(*middle("styled('drain-small')[2]"))
-    settles("where the drain cannot be reached the panel says so, over what it knew last", (True, True),
-            lambda: (js("says(styled('drain-trouble')[0] ?? Main.panel)").startswith("The drain cannot be reached: ") or "The drain says no more" in js("says(styled('drain-trouble')[0] ?? Main.panel)"), sentence("Gemini").startswith("The drain is paused here.")))
+    settles("a drain that stops answering is said to, over what it said last", (True, True),
+            lambda: ("The drain stopped answering." in trouble(), sentence("Gemini").startswith("The drain is paused here.")))
+    back()
+    settles("asked again and not reached, the panel says why", True, lambda: trouble().startswith("The drain cannot be reached: FileExistsError"))
     shot("unreached")
+    click(*middle(f"{inside('Gemini', 'drain-pace-play')}[0]"))
+    settles("...and so it does of a change that was not taken, which it takes back", (True, True),
+            lambda: (trouble().startswith("The drain did not take it: FileExistsError"), sentence("Gemini").startswith("The drain is paused here.")))
+    (at / "drained/state").unlink()
+    shutil.move(at / "drained/away", at / "drained/state")
+    back()
+    until(watches, "a new watch")
+    click(*middle(f"{inside('Gemini', 'drain-pace-play')}[0]"))
+    settles("once it is back the same press is taken, and no trouble is left", (False, False), lambda: (logged("limit")[-1]["to"]["paused"], js("styled('drain-trouble').length > 0")))
+
+    # the way to its page
     click(*middle("styled('drain-open')[0]"))
-    settles("the way to its page puts the panel away", False, panel_open)
+    settles("with no hub the way to its page says so", True, lambda: js("Main.messageTray.getSources().flatMap(s => s.notifications).some(n => n.body?.startsWith('Its page cannot be opened: '))"))
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Health, bind_and_activate=False) as hub:
+        hub.socket = socket.socket(socket.AF_UNIX)
+        hub.socket.bind(str(at / "hub.sock"))
+        hub.socket.listen()
+        threading.Thread(target=hub.serve_forever, daemon=True).start()
+        click(*middle("styled('drain-small')[2]"))
+        click(*settled_at("styled('drain-open')[0]"))
+        settles("the way to its page has the hub's tab brought forward at it, and puts the panel away", ([[["http://hub.test"], "#drain"]], False), lambda: (js("opened"), panel_open()))
+        hub.shutdown()
     check("the shell logged no error of the extension's", [], [line for line in (at / "shell.log").read_text().splitlines() if "drain-battery" in line or "JS ERROR" in line])
 except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
     shot("failed")
