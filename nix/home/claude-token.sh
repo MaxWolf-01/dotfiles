@@ -30,6 +30,13 @@
 # session started from another account's shell never runs on, or is named for,
 # that account.
 #
+# No file claude or anything it starts writes grows past AGENT_FILE_LIMIT: a size
+# as `numfmt --from=iec` reads one (50G, the default, or a byte count), or
+# `unlimited`. Only the soft limit is set, below the hard one where that is lower,
+# so a command raises it for itself (`ulimit -S -f unlimited`, or
+# `prlimit --fsize=unlimited -- <command>`) and a runaway writer is killed by
+# SIGXFSZ ("File size limit exceeded", exit 153) instead of filling the disk.
+#
 # The real claude is the next one on PATH after this wrapper, and is exec'd,
 # so it keeps the pid the caller started: tmux-save finds a session's pane by
 # that pid.
@@ -90,6 +97,21 @@ fi
 if [ -n "$switched" ] && [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
     echo "claude: \`clawd use\` switched the personal profile to '$switched', which has no token in $(claude_account_file "$switched"); \`clawd use personal\` goes back to its own login" >&2
     exit 1
+fi
+
+want=${AGENT_FILE_LIMIT:-50G}
+hard=$(ulimit -H -f)
+if [ "$want" = unlimited ]; then
+    blocks=$hard
+elif bytes=$(numfmt --from=iec -- "$want" 2> /dev/null) && [[ $bytes =~ ^[0-9]{4,18}$ ]] && [ "$bytes" -ge 1024 ]; then
+    blocks=$((bytes / 1024))
+    [ "$hard" = unlimited ] || [ "$blocks" -le "$hard" ] || blocks=$hard
+else
+    blocks=
+fi
+if [ -z "$blocks" ] || ! ulimit -S -f "$blocks" 2> /dev/null; then
+    echo "claude: AGENT_FILE_LIMIT='$want' is neither a size of 1K or more (50G, 512M, a byte count) nor 'unlimited'" >&2
+    exit 2
 fi
 
 exec "$real" "$@"
