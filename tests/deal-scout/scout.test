@@ -13,6 +13,7 @@ import io
 import json
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -484,7 +485,7 @@ with tempfile.TemporaryDirectory() as tmp:
           ("fail", "ok", 1),
           (scout.outcome(r_omit)[0], scout.outcome(r_ok)[0], len(mailed_t7)))
 
-# Geizhals unrendered history or fetch error fails run, is NOT cached, and retries on next run (R1/T2)
+# An undrawn Geizhals history is NOT cached and is looked up again on the next run (R1/T2)
 with tempfile.TemporaryDirectory() as tmp:
     state = Path(tmp) / "state"
     clock = FakeClock()
@@ -501,9 +502,124 @@ with tempfile.TemporaryDirectory() as tmp:
     broken_phist[0] = False
     r_gh_ok = scout.run_scout([wh_search], state, fetch=flaky_geizhals_fetch, judge=fake_judge,
                               send=lambda s, b: (mailed_r1.append(s) or True), now=clock)
-    check("unrendered Geizhals history fails run 1 without caching/marking seen, then succeeds on run 2",
-          ("fail", 0, "ok", 1),
-          (scout.outcome(r_gh_fail)[0], r_gh_fail.judged, scout.outcome(r_gh_ok)[0], len(mailed_r1)))
+    check("a history undrawn twice leaves its offer unjudged and the run ok with one lost lookup, and run 2 mails it",
+          ("ok", 1, 0, "ok", 0, 1),
+          (scout.outcome(r_gh_fail)[0], scout.outcome(r_gh_fail)[2]["lost_lookups"], r_gh_fail.judged,
+           scout.outcome(r_gh_ok)[0], scout.outcome(r_gh_ok)[2]["lost_lookups"], len(mailed_r1)))
+
+# A Geizhals page that fails once is asked for again at the end of the run, and only that page
+for page, broken in [("?fs=", "refused"), ("-a3316843.html", "refused"), ("?phist=", "<html><body>undrawn</body></html>")]:
+    asked: list[str] = []
+
+    def fails_once(url: str, render: bool = False) -> str:
+        asked.append(url)
+        if page in url and sum(page in u for u in asked) == 1:
+            if broken == "refused":
+                raise scout.FetchError("olostep: temporarily banned")
+            return broken
+        return p_overlap if "nvme+2tb" in url else fetch_one(url, render)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        r_again = scout.run_scout([wh_search, wh_overlap], Path(tmp), fetch=fails_once, judge=fake_judge,
+                                  send=lambda s, b: True, now=FakeClock())
+    geizhals_asks = [next(k for k in ("?fs=", "?phist=", "-a3316843.html") if k in u) for u in asked if "geizhals" in u]
+    check(f"a {page} page that failed once is asked for once more, after the other searches, and both offers are judged",
+          ("ok", 0, 2, {"?fs=": 1, "-a3316843.html": 1, "?phist=": 1} | {page: 2}, True),
+          (scout.outcome(r_again)[0], len(r_again.lost_lookups), r_again.judged,
+           {k: geizhals_asks.count(k) for k in geizhals_asks},
+           asked.index(next(u for u in asked if "nvme+2tb" in u)) < max(i for i, u in enumerate(asked) if page in u)))
+
+
+# --- 4b. What makes a run fail: a search wholly unread or a large part of its lookups lost
+
+def ads_page(n: int) -> str:
+    return make_wh_html(n, 1, [make_wh_ad(str(i), f"Part {i} 2TB", "120") for i in range(n)])
+
+
+def distinct_triage_judge(system: str, prompt: str, schema: dict) -> tuple[dict, float]:
+    data = json.loads(prompt)
+    if "triage" in schema.get("title", "").lower():
+        return {"items": [
+            {"id": x["id"], "skip": False, "skip_reason": "", "part_name": x["title"],
+             "geizhals_query": f"Distinct Query {x['id']}", "msrp_eur": 200.0}
+            for x in data["listings"]
+        ]}, 0.001
+    return {"verdicts": [
+        {"id": x["id"], "deal": True, "reason": "Cheap.", "msrp_eur": 200.0}
+        for x in data["listings"]
+    ]}, 0.001
+
+
+for offers, lost, expected in [(20, 4, "ok"), (20, 12, "fail"), (30, 6, "ok"), (2, 2, "ok"), (5, 5, "fail")]:
+    def loses(url: str, render: bool = False) -> str:
+        if "willhaben.at" in url:
+            return ads_page(offers)
+        if "?fs=" in url and int(url.rsplit("%3A", 1)[1]) < lost:
+            raise scout.FetchError("olostep: temporarily banned")
+        return fake_fetch(url, render)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        r_lost = scout.run_scout([wh_search], Path(tmp), fetch=loses, judge=distinct_triage_judge,
+                                 send=lambda s, b: True, now=FakeClock())
+    status, reason, stats = scout.outcome(r_lost)
+    check(f"a run that lost {lost} of {offers} lookups is {expected} and counts them",
+          (expected, expected == "fail", lost, offers - lost),
+          (status, reason is not None, stats["lost_lookups"], r_lost.judged))
+
+for label, dead_page, expected in [("first page", "", ("fail", 0)), ("second page", "page=2", ("ok", 1))]:
+    def unread(url: str, render: bool = False) -> str:
+        if "willhaben.at" in url and dead_page in url:
+            raise scout.FetchError("home: HTTP 403")
+        return fake_fetch(url, render)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        r_unread = scout.run_scout([wh_search], Path(tmp), fetch=unread, judge=fake_judge,
+                                   send=lambda s, b: True, now=FakeClock())
+    status, _, stats = scout.outcome(r_unread)
+    check(f"a search whose {label} stays unread makes the run {expected[0]}", expected, (status, stats["lost_pages"]))
+
+page_asks: list[str] = []
+
+
+def page_fails_once(url: str, render: bool = False) -> str:
+    page_asks.append(url)
+    if page_asks.count(url) == 1:
+        raise scout.FetchError("olostep timed out")
+    return fake_fetch(url, render)
+
+
+listed_again, errs_again = scout.fetch_search_listings(wh_search, page_fails_once)
+check("a result page that fails once is asked for once more and nothing is lost",
+      (5, [], 6), (len(listed_again), errs_again, len(page_asks)))
+
+
+# --- 4c. The waits run side by side: one site's pages beside another's, and lookups through Olostep
+
+amazon_paged = threading.Event()
+two_lookups = threading.Barrier(2, timeout=10)
+
+
+def side_by_side(url: str, render: bool = False) -> str:
+    if "amazon.de" in url:
+        amazon_paged.set()
+        return "<html><body>Keine Ergebnisse für ssd</body></html>"
+    if "willhaben.at" in url:
+        if not amazon_paged.wait(10):
+            raise scout.FetchError("Amazon was not paged while Willhaben's page was on its way")
+        return ads_page(2)
+    if "?fs=" in url:
+        try:
+            two_lookups.wait()
+        except threading.BrokenBarrierError:
+            raise scout.FetchError("the second lookup did not start while the first was on its way") from None
+    return fake_fetch(url, render)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    r_beside = scout.run_scout([wh_search, az_search], Path(tmp), fetch=side_by_side, judge=distinct_triage_judge,
+                               send=lambda s, b: True, now=FakeClock(dt.datetime(2027, 1, 10, tzinfo=dt.UTC).timestamp()))
+check("Amazon is paged while Willhaben's page loads, and two Olostep lookups run at once",
+      (2, [], []), (r_beside.judged, r_beside.errors, r_beside.lost_lookups))
 
 
 # --- 5. Incremental batching under a time budget (R2 / T1)
@@ -521,23 +637,10 @@ with tempfile.TemporaryDirectory() as tmp:
         if not render:
             clock.t += 60.0  # simulate 60s home rate limit per Geizhals page
         if "?fs=" in url:
-            return GH_SEARCH_A
+            return GH_SEARCH_A.replace("3316843", "9" + url.rsplit("%3A", 1)[1])  # a product of its own
         if "?phist=" in url:
             return GH_PHIST_A
         return GH_PRODUCT_A
-
-    def distinct_triage_judge(system: str, prompt: str, schema: dict) -> tuple[dict, float]:
-        data = json.loads(prompt)
-        if "triage" in schema.get("title", "").lower():
-            return {"items": [
-                {"id": x["id"], "skip": False, "skip_reason": "", "part_name": x["title"],
-                 "geizhals_query": f"Distinct Query {x['id']}", "msrp_eur": 200.0}
-                for x in data["listings"]
-            ]}, 0.001
-        return {"verdicts": [
-            {"id": x["id"], "deal": True, "reason": "Cheap.", "msrp_eur": 200.0}
-            for x in data["listings"]
-        ]}, 0.001
 
     r_budget = scout.run_scout(
         [wh_search], state, fetch=paced_fetch, judge=distinct_triage_judge,
@@ -546,6 +649,23 @@ with tempfile.TemporaryDirectory() as tmp:
     check("run hitting time budget stops cleanly AFTER mailing and persisting earlier batches",
           (True, True, True),
           (r_budget.stopped_at_budget, len(budget_mails) >= 10, len(budget_mails) < 25))
+    check("its line says what the time went to",
+          1200, scout.outcome(r_budget)[2]["seconds"]["lookups"])
+
+    # Every history fails once; the first asks use up their part of the budget, and the second ones still run
+    clock = FakeClock()
+    failed_once: set[str] = set()
+
+    def history_fails_once(url: str, render: bool = False) -> str:
+        if "?phist=" in url and url not in failed_once:
+            failed_once.add(url)
+            raise scout.FetchError("olostep timed out")
+        return paced_fetch(url, render)
+
+    r_reserve = scout.run_scout([wh_search], Path(tmp) / "reserve", fetch=history_fails_once,
+                                judge=distinct_triage_judge, send=lambda s, b: True, now=clock, budget_seconds=1300.0)
+    check("a run out of time for new offers still asks again for what failed",
+          (True, 10, 0), (r_reserve.stopped_at_budget, r_reserve.judged, len(r_reserve.lost_lookups)))
 
 
 # --- 6. In-process CLI decision tests: --dry-run, --json, skip, bad config, state error (T8/T9)

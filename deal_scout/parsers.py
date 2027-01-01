@@ -300,9 +300,10 @@ _GH_BAROMETER_ITEM_RE = re.compile(
 )
 _GH_BAROMETER_CURRENT_RE = re.compile(r'class="barometer__current_label_value"[^>]*>([^<]+)<', re.IGNORECASE)
 _GH_NO_HISTORY_RE = re.compile(
-    r'pricehistory-nodata|gh-chart__message--empty|Keine Angebote in diesem Zeitraum',
+    r'pricehistory-nodata|gh-chart__message--empty|Keine Angebote in diesem Zeitraum|Keine Preisentwicklungsdaten',
     re.IGNORECASE,
 )
+_SCRIPT_RE = re.compile(r"<script\b.*?</script>", re.IGNORECASE | re.DOTALL)
 
 
 def geizhals_search_url(query: str) -> str:
@@ -380,7 +381,7 @@ def parse_geizhals_history(page_html: str) -> PriceHistory:
     current = parse_price(html.unescape(current_m.group(1))) if current_m else None
 
     if values["min"] is None and values["median"] is None and values["max"] is None:
-        if _GH_NO_HISTORY_RE.search(page_html):
+        if _GH_NO_HISTORY_RE.search(_SCRIPT_RE.sub("", page_html)):
             return PriceHistory(current=current)
         raise ParseError("Geizhals price history page has no rendered barometer")
 
