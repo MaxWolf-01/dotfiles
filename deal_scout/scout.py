@@ -707,7 +707,7 @@ You get the offer's whole text and, where there are any, its pictures, as the fi
 Settle these first, in this order:
 1. pieces: how many pieces of the part the offer is about, by the title, the text and the pictures together (the largest number any of them names).
 2. price_is_for: "all" only where the offer says that the price is for all pieces together, or there is one piece; "one" where it says the price is per piece ("pro Stück", "je", "each"); "unclear" where there are several pieces and it does not say. "4 Riegel á 32 GB" gives the size of each piece and says nothing about the price, so it is "unclear".
-3. ships: "yes" where the text says the seller ships ("Versand möglich"), "no" where it says they do not ("nur Abholung", "kein Versand"), else "unsaid".
+3. ships: "yes" where the text says the seller ships ("Versand möglich", "Versand nur über PayLivery"), "no" where it says they do not at all ("nur Abholung", "kein Versand"), else "unsaid".
 
 Then judge:
 - Where price_is_for is "one" or "unclear", the price buys ONE piece. Compare it with the market price of one piece, not of the set: where the Geizhals match or the launch price is for a kit, divide it by the kit's pieces.
@@ -1176,9 +1176,9 @@ def _save_pictures(picture: Picture, urls: list[str], into: Path) -> list[Path]:
 def reach(page: OfferPage, text_says_ships: str, pickup_postcodes: tuple[str, ...]) -> str | None:
     """Return how an offer reaches max, or None for one he would have to fetch from too far away.
 
-    What the seller writes about shipping counts over the box they ticked."""
+    What the seller writes about shipping counts over what is switched on for the offer."""
     ways = []
-    if page.paylivery:
+    if page.paylivery and text_says_ships != "no":
         ways.append("PayLivery")
     if text_says_ships == "yes" or (page.ships and text_says_ships != "no"):
         ways.append("the seller ships")

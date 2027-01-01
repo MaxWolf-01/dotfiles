@@ -255,7 +255,7 @@ def _willhaben_offer(ad: dict) -> OfferPage:
     address = ad.get("advertAddressDetails") or {}
     return OfferPage(
         text="\n".join([str(ad.get("description") or "").strip(), *texts]),
-        pictures=[image["referenceImageUrl"] for image in ad["advertImageList"]["advertImage"]],
+        pictures=[image["referenceImageUrl"] for image in (ad.get("advertImageList") or {}).get("advertImage") or []],
         ships="Versand" in handover,
         # Every page carries p2ppOptions; only one with PayLivery on lists ways to deliver.
         paylivery=bool((ad.get("p2ppOptions") or {}).get("deliveryOptions")),
