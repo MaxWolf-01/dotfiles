@@ -20,8 +20,8 @@
   xdg.dataFile."gnome-shell/extensions/vpn-dot@maxwolf-01".source = ../../desktop/vpn-dot;
   # The update dot: a reviewed flake lock bump waiting (bin/update-review).
   xdg.dataFile."gnome-shell/extensions/update-dot@maxwolf-01".source = ../../desktop/update-dot;
-  # The quota spender on pc (the agents repo's bin/quota-spender), followed over ssh.
-  xdg.dataFile."gnome-shell/extensions/spender-dot@maxwolf-01".source = ../../desktop/spender-dot;
+  # What is left of each subscription's week, and how far down the drain (the agents repo's bin/drain) may take it.
+  xdg.dataFile."gnome-shell/extensions/drain-battery@maxwolf-01".source = ../../desktop/drain-battery;
   # What is blocked on max (mx's `notify`), as a card.
   xdg.dataFile."gnome-shell/extensions/ask-card@maxwolf-01".source = ../../desktop/ask-card;
   # The laptop mode switch (bin/mode).
@@ -59,7 +59,7 @@
         "tilingshell@ferrarodomenico.com"
         "vpn-dot@maxwolf-01"
         "update-dot@maxwolf-01"
-        "spender-dot@maxwolf-01"
+        "drain-battery@maxwolf-01"
         "ask-card@maxwolf-01"
         "hub-key@maxwolf-01"
         # Last: each of these goes to the left end of the bar's right side, so the two strips stay apart from the dots.
