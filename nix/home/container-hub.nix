@@ -57,7 +57,7 @@ let
   state = "${config.home.homeDirectory}/.local/state/container-hub";
   socket = "${state}/hub.sock";
   peerSocket = name: "${state}/peers/${name}.sock";
-  scriptPath = lib.makeBinPath ((with pkgs; [ bash coreutils gnused perl uv git curl bun ]) ++ [ config.programs.tmux.package ] ++ cfg.tools);
+  scriptPath = lib.makeBinPath ((with pkgs; [ bash coreutils gnused perl uv git curl bun openssh ]) ++ [ config.programs.tmux.package ] ++ cfg.tools);
   dotfiles = "${config.home.homeDirectory}/.dotfiles";
   peers = cfg.peers;
 in
@@ -209,7 +209,8 @@ in
       Unit.Description = "The container hub: every page an agent opens, in its orchestrator's unit";
       Service = {
         ExecStart = lib.escapeShellArgs ([ "${config.home.homeDirectory}/repos/github/MaxWolf-01/agents/mx/bin/container-hub" "--socket" socket "--host" cfg.host
-          "--agent-hours" "${dotfiles}/bin/agent-hours --json" ]
+          "--agent-hours" "${dotfiles}/bin/agent-hours --json"
+          "--drain" "env SSH_AUTH_SOCK=%t/ssh-agent ${config.home.homeDirectory}/repos/github/MaxWolf-01/agents/bin/drain" ]
           ++ lib.optionals cfg.loopback [ "--port" port ]
           ++ lib.optionals (cfg.url != null) [ "--url" cfg.url ]
           ++ lib.optionals (cfg.tailnet != null) [ "--tailnet" cfg.tailnet ]

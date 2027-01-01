@@ -1,7 +1,7 @@
 // The container hub's list of what waits on max, from any window: Press shows it in the hub's tab, a new one only where no
 // browser has any, and in front of it puts it away. Put away, by the key or in the page, the window and the tab he was in
 // come back. A window he turned to meanwhile, or something he went on to from the list, keeps him there.
-// Open brings the same tab forward at a page of the hub's, for good (desktop/ask-card).
+// Open brings the same tab forward at a page of the hub's, for good (desktop/ask-card, desktop/drain-battery).
 //
 // It finds the tab over the sockets of bin/tabs, and hears from the hub how the list was closed (`container-hub --help`,
 // POST /api/queue/away). A browser on Wayland may not raise its own window, so the shell does that.
@@ -19,7 +19,7 @@ const BUS_NAME = 'dev.mwolf.HubKey';
 const INTERFACE = `<node><interface name="${BUS_NAME}">
     <!-- Where the hub's tab may be, each an origin; a new one opens at the first. -->
     <method name="Press"><arg name="origins" type="as" direction="in"/></method>
-    <!-- path: the page's address after the origin, as /u/<session>. -->
+    <!-- path: the page's address after the origin, as /u/<session>, or what the tab shows over the page it is at, as #drain. -->
     <method name="Open"><arg name="origins" type="as" direction="in"/><arg name="path" type="s" direction="in"/></method>
 </interface></node>`;
 // The <title> of the hub's tab, which a browser puts before its own name in the window's.
@@ -95,7 +95,7 @@ class HubKey {
     async _open(origins, path) {
         const hub = hubTab(await openTabs(this._ended), origins);
         this._forget();
-        await this._raise(hub, `${hub ? originOf(hub, origins) : origins[0]}${path}`);
+        await this._raise(hub, hub && path.startsWith('#') ? at(hub.url, path) : `${hub ? originOf(hub, origins) : origins[0]}/${path.replace(/^\//, '')}`);
     }
 
     // The hub's tab at this address, in front; a new one where there is none. Gives its window.
