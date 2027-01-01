@@ -1100,7 +1100,7 @@ def _lookup_and_judge_batch(run: Run, search: Search, batch: list[Candidate], *,
             try:
                 _second_look(run, ev)
             except (FetchError, ParseError) as e:
-                report.lost_pages.append(f"{search.name}: a deal not mailed, its page unread: {e}")
+                report.errors.append(f"{search.name}: a deal not mailed, its page unread: {e}")
                 continue
             except JudgeError as e:
                 report.errors.append(f"{search.name}: second look at {item.id} failed: {e}")

@@ -237,6 +237,13 @@ def parse_willhaben_offer(page_html: str) -> OfferPage:
     ad = _willhaben_props(page_html).get("advertDetails")
     if not isinstance(ad, dict):
         raise ParseError("Willhaben offer page has no props.pageProps.advertDetails")
+    try:
+        return _willhaben_offer(ad)
+    except (KeyError, TypeError) as e:
+        raise ParseError(f"Willhaben offer page is not laid out as expected: {type(e).__name__} {e}") from None
+
+
+def _willhaben_offer(ad: dict) -> OfferPage:
     attributes = {a["name"]: a["values"] for a in ad["attributes"]["attribute"]}
     texts = [_clean_html(text) for text in attributes.get("DESCRIPTION", [])]
     handover = {
