@@ -68,7 +68,8 @@ GEIZHALS_CACHE_TTL = 24 * 3600
 OLOSTEP_UNTIL = dt.date(2027, 1, 16)
 """The last day of Olostep's credits."""
 GEIZHALS_HOME_GAP = 180
-"""Seconds between two Geizhals pages from home: it banned an address after three to five pages 40 to 65 s apart."""
+"""Seconds between two Geizhals pages from home. It has banned an address after three to five pages 40 to 65 s apart,
+and pc's on the second page, three minutes after the first."""
 MIN_PRICE_DROP_EUR = Decimal("5")
 MIN_PRICE_DROP_RATIO = Decimal("0.05")
 DEFAULT_TIME_BUDGET = 90 * 60
