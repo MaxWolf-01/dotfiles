@@ -1,4 +1,4 @@
-"""URL builders and pure HTML/JSON parsers for Willhaben, Amazon, and Geizhals."""
+"""URL builders and pure HTML/JSON parsers for the sites offers are on, and for Geizhals."""
 
 from __future__ import annotations
 
@@ -11,15 +11,21 @@ from urllib.parse import urlencode, urljoin
 
 WILLHABEN_BASE = "https://www.willhaben.at/iad/kaufen-und-verkaufen/marktplatz"
 AMAZON_BASE = "https://www.amazon.de"
+QUOKA_BASE = "https://www.quoka.de"
+ALTERNATE_BASE = "https://www.alternate.at"
 GEIZHALS_BASE = "https://geizhals.at"
 
-# Willhaben ATTRIBUTE_TREE category IDs under Computer / Software (5824).
+# ATTRIBUTE_TREE category IDs under Computer / Software (5824).
 WILLHABEN_CATEGORIES: dict[str, str] = {
     "gpu": "5882",  # Grafikkarten
     "ssd": "5869",  # Interne Festplatten
     "hdd": "5869",  # Interne Festplatten
     "ram": "5887",  # RAM-Speicher / Arbeitsspeicher
+    "pc": "5833",  # PCs, without notebooks
 }
+QUOKA_CATEGORIES: dict[str, str] = {"gpu": "grafikkarten"}
+ALTERNATE_CATEGORIES: dict[str, str] = {"gpu": "Grafikkarten"}
+QUOKA_PAGE_SIZE = 50
 
 
 class ParseError(ValueError):
@@ -49,6 +55,14 @@ class WillhabenPage:
 class AmazonPage:
     listings: list[Listing]
     next_url: str | None
+
+
+@dataclass(frozen=True)
+class NumberedPage:
+    """A result page of a site whose pages are asked for by number."""
+
+    listings: list[Listing]
+    more: bool
 
 
 @dataclass(frozen=True)
@@ -86,6 +100,9 @@ class OfferPage:
     postcode: str = ""
     """Where it is fetched in person; empty outside Austria."""
     place: str = ""
+    country: str = ""
+    shipping_from: Decimal | None = None
+    """The least shipping costs, where the page names it."""
 
 
 # --- price parsing
@@ -153,7 +170,7 @@ _NEXT_DATA_RE = re.compile(
 
 
 def willhaben_search_url(query: str, category: str, page: int = 1) -> str:
-    """Build a Willhaben marketplace search URL for query, category (gpu/ssd/hdd/ram), and 1-based page."""
+    """Build a Willhaben marketplace search URL for query, category (a key of WILLHABEN_CATEGORIES), and 1-based page."""
     cat = category.strip().lower()
     if cat not in WILLHABEN_CATEGORIES:
         valid = ", ".join(sorted(WILLHABEN_CATEGORIES))
@@ -255,6 +272,7 @@ def _willhaben_offer(ad: dict) -> OfferPage:
         paylivery=bool((ad.get("p2ppOptions") or {}).get("deliveryOptions")),
         postcode=str(address.get("postCode") or "") if address.get("country") == "Österreich" else "",
         place=str(address.get("postalName") or ""),
+        country=str(address.get("country") or ""),
     )
 
 
@@ -280,7 +298,10 @@ _AMAZON_NEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _AMAZON_TITLE_RE = re.compile(r'id="productTitle"[^>]*>(.*?)</span>', re.IGNORECASE | re.DOTALL)
-_AMAZON_OFFER_PART_RE = re.compile(r'<div\b[^>]*\bid="(?:centerCol|buybox|productDescription)"', re.IGNORECASE)
+_AMAZON_OFFER_PART_RE = re.compile(
+    r'<div\b[^>]*\bid="(?:centerCol|buybox|olpLinkWidget_feature_div|dynamic-aod-ingress-box|productDescription)"',
+    re.IGNORECASE,
+)
 _AMAZON_PICTURE_RE = re.compile(r'"large":"(https://[^"]+)"')
 _AMAZON_NO_RESULTS_RE = re.compile(
     r's-no-results|Keine Ergebnisse für|No results for',
@@ -344,6 +365,130 @@ def parse_amazon_offer(page_html: str) -> OfferPage:
         pictures=list(dict.fromkeys(_AMAZON_PICTURE_RE.findall(page_html))),
         ships=True,
     )
+
+
+# --- Quoka
+
+_LD_JSON_RE = re.compile(r'<script type="application/ld\+json">(.*?)</script>', re.IGNORECASE | re.DOTALL)
+_QUOKA_PLACE_RE = re.compile(
+    r'class="article-item[^>]*\blocation="(\w+)"(?:(?!class="article-item).)*?class="article-location">.*?<span>([^<]*)</span>',
+    re.DOTALL,
+)
+_QUOKA_TEXT_RE = re.compile(r'<div class="article-description">(.*?)</div>', re.DOTALL)
+_QUOKA_OFFER_PLACE_RE = re.compile(r'<span class="zip-code">([^<]*)</span>\s*<a\b[^>]*>([^<]*)</a>')
+
+
+def quoka_search_url(query: str, category: str, page: int = 1) -> str:
+    """Build a Quoka search URL for query, category and 1-based page."""
+    params = [("q", query), ("pagesize", str(QUOKA_PAGE_SIZE)), *([("pag", str(page))] if page > 1 else [])]
+    return f"{QUOKA_BASE}/anzeigen/elektronik/computer/{QUOKA_CATEGORIES[category]}/?{urlencode(params)}"
+
+
+def _quoka_data(page_html: str, kind: str) -> dict:
+    """Return the page's schema.org object of a kind, whose strings hold raw line breaks and HTML entities."""
+    for raw in _LD_JSON_RE.findall(page_html):
+        try:
+            data = json.loads(raw, strict=False)
+        except ValueError as e:
+            raise ParseError(f"Quoka page holds data that is not valid JSON: {e}") from None
+        if isinstance(data, dict) and data.get("@type") == kind:
+            return data
+    raise ParseError(f"Quoka page has no {kind} data")
+
+
+def parse_quoka_page(page_html: str) -> NumberedPage:
+    """Extract the offers of a Quoka search page; one that found nothing lists others instead."""
+    if "wurden keine Ergebnisse gefunden" in page_html:
+        return NumberedPage([], more=False)
+    places = {ad: _clean_html(place) for ad, place in _QUOKA_PLACE_RE.findall(page_html)}
+    try:
+        items = _quoka_data(page_html, "ItemList")["itemListElement"]
+        listings = [_quoka_listing(item, places) for item in items if "offers" in item]
+    except (KeyError, TypeError) as e:
+        raise ParseError(f"Quoka search page is not laid out as expected: {type(e).__name__} {e}") from None
+    return NumberedPage(listings, more=len(items) >= QUOKA_PAGE_SIZE)
+
+
+def _quoka_listing(item: dict, places: dict[str, str]) -> Listing:
+    ad = item["url"].rsplit("/", 1)[-1].removesuffix(".html")
+    return Listing(
+        id=f"quoka:{ad}",
+        site="quoka",
+        title=_clean_html(item["name"]),
+        price=parse_price(str(item["offers"].get("price") or "")),
+        url=urljoin(f"{QUOKA_BASE}/", item["url"]),
+        snippet=_clean_html(item.get("description") or ""),
+        location=places.get(ad, ""),
+    )
+
+
+def parse_quoka_offer(page_html: str) -> OfferPage:
+    """Read an offer's whole text, pictures and place from its own Quoka page."""
+    product = _quoka_data(page_html, "Product")
+    text, place = _QUOKA_TEXT_RE.search(page_html), _QUOKA_OFFER_PLACE_RE.search(page_html)
+    if not text or "name" not in product:
+        raise ParseError("Quoka offer page has no title or no text")
+    try:
+        pictures = [image["contentUrl"] for image in product.get("image") or []]
+    except (KeyError, TypeError) as e:
+        raise ParseError(f"Quoka offer page is not laid out as expected: {type(e).__name__} {e}") from None
+    return OfferPage(
+        text=f"{_clean_html(product['name'])}\n{_clean_html(text.group(1))}",
+        pictures=pictures,
+        ships=False,
+        place=" ".join(_clean_html(part) for part in place.groups()) if place else "",
+        country="Deutschland",
+    )
+
+
+# --- Alternate's outlet
+
+_ALTERNATE_CARD_RE = re.compile(r'<a href="(/[^"]*/html/product/(\d+))" class="card\b.*?</a>', re.DOTALL)
+_ALTERNATE_NAME_RE = re.compile(r'class="product-name [^"]*">(.*?)</div>', re.DOTALL)
+_ALTERNATE_DETAILS_RE = re.compile(r'class="product-bullet-list">(.*?)</ul>', re.DOTALL)
+_ALTERNATE_PRICE_RE = re.compile(r'class="price ?">([^<]+)<')
+_ALTERNATE_PAGE_RE = re.compile(r'href="/Outlet/[^"]*\?page=(\d+)"')
+_ALTERNATE_TEXT_RE = re.compile(r'<div\b[^>]*\bid="(?:product-top-right|product-description-tab)"')
+
+_ALTERNATE_SHIPPING_RE = re.compile(r"Versandkosten ab €\s*([\d.,]+)")
+
+
+def alternate_outlet_url(category: str, page: int = 1) -> str:
+    """Build the URL of a 1-based page of what Alternate's outlet has in a category; the outlet has no search."""
+    return f"{ALTERNATE_BASE}/Outlet/{ALTERNATE_CATEGORIES[category]}" + (f"?page={page}" if page > 1 else "")
+
+
+def parse_alternate_page(page_html: str, page: int) -> NumberedPage:
+    """Extract the returned goods a page of Alternate's outlet lists."""
+    listings = []
+    for card in _ALTERNATE_CARD_RE.finditer(page_html):
+        name, price = _ALTERNATE_NAME_RE.search(card.group(0)), _ALTERNATE_PRICE_RE.search(card.group(0))
+        if not name or not price:
+            raise ParseError("Alternate outlet card has no name or no price")
+        details = _ALTERNATE_DETAILS_RE.search(card.group(0))
+        listings.append(Listing(
+            id=f"alternate:{card.group(2)}",
+            site="alternate",
+            title=_clean_html(name.group(1)),
+            price=parse_price(price.group(1)),
+            url=f"{ALTERNATE_BASE}{card.group(1)}",
+            snippet=f"B-Ware. {_clean_html(details.group(1)) if details else ''}",
+            seller_type="commercial",
+        ))
+    if not listings:
+        raise ParseError("Alternate outlet page has no product cards")
+    return NumberedPage(listings, more=any(int(n) > page for n in _ALTERNATE_PAGE_RE.findall(page_html)))
+
+
+def parse_alternate_offer(page_html: str) -> OfferPage:
+    """Read what Alternate says about one returned piece; its pictures show the product and not the piece."""
+    shown = _SCRIPT_RE.sub("", page_html)
+    parts = [_clean_html(_extract_div_block(shown, m.start())) for m in _ALTERNATE_TEXT_RE.finditer(shown)]
+    if not any("B-Ware" in part for part in parts):
+        raise ParseError("Alternate page does not describe a returned piece")
+    text = "\n".join(parts)
+    shipping = _ALTERNATE_SHIPPING_RE.search(text)
+    return OfferPage(text=text, pictures=[], ships=True, shipping_from=parse_price(shipping.group(1)) if shipping else None)
 
 
 # --- Geizhals search, product offers, and 1-year price history
@@ -455,3 +600,14 @@ def parse_geizhals_history(page_html: str) -> PriceHistory:
         high=values["max"],
         current=current,
     )
+
+
+# --- graphics card models
+
+_CARD_RE = re.compile(r"\b(rtx|gtx|rx)[\s-]*(\d{4})\s*(ti)?\s*(super|xtx|xt|gre|d)?\b", re.IGNORECASE)
+
+
+def card_model(text: str) -> str | None:
+    """Return the first graphics card a text names, without its maker: "ASUS ROG RTX4090 OC" is an "rtx 4090"."""
+    m = _CARD_RE.search(text)
+    return " ".join(filter(None, m.groups())).lower() if m else None
