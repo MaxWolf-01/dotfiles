@@ -17,12 +17,13 @@ import threading
 import time
 import tomllib
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
+from types import MappingProxyType
 
 from deal_scout.parsers import (
     ALTERNATE_CATEGORIES,
@@ -32,6 +33,7 @@ from deal_scout.parsers import (
     NumberedPage,
     OfferPage,
     ParseError,
+    PriceHistory,
     alternate_outlet_url,
     amazon_search_url,
     card_model,
@@ -127,11 +129,11 @@ class Config:
     """Starts of the Austrian postcodes max fetches an offer from in person."""
 
 
-def _opt_float(v: Decimal | None) -> float | None:
+def opt_float(v: Decimal | None) -> float | None:
     return float(v) if v is not None else None
 
 
-def _opt_decimal(v: object) -> Decimal | None:
+def opt_decimal(v: object) -> Decimal | None:
     if isinstance(v, bool) or not isinstance(v, int | float | str):
         return None
     return Decimal(str(v))
@@ -149,6 +151,8 @@ class MarketData:
     year_low: Decimal | None = None
     year_median: Decimal | None = None
     year_high: Decimal | None = None
+    year_read_on: str = ""
+    """The day the year's prices were read, where they come from the kept histories."""
     error: str | None = None
 
     def to_cache(self, fetched_at: float) -> dict:
@@ -164,6 +168,7 @@ class MarketData:
             "year_low": str(self.year_low) if self.year_low is not None else None,
             "year_median": str(self.year_median) if self.year_median is not None else None,
             "year_high": str(self.year_high) if self.year_high is not None else None,
+            "year_read_on": self.year_read_on,
             "error": self.error,
         }
 
@@ -174,12 +179,13 @@ class MarketData:
             product_id=data.get("product_id"),
             product_name=data.get("product_name"),
             product_url=data.get("product_url"),
-            cheapest_new=_opt_decimal(data.get("cheapest_new")),
+            cheapest_new=opt_decimal(data.get("cheapest_new")),
             cheapest_shop=data.get("cheapest_shop"),
             in_stock=bool(data.get("in_stock", False)),
-            year_low=_opt_decimal(data.get("year_low")),
-            year_median=_opt_decimal(data.get("year_median")),
-            year_high=_opt_decimal(data.get("year_high")),
+            year_low=opt_decimal(data.get("year_low")),
+            year_median=opt_decimal(data.get("year_median")),
+            year_high=opt_decimal(data.get("year_high")),
+            year_read_on=str(data.get("year_read_on") or ""),
             error=data.get("error"),
         )
 
@@ -291,6 +297,8 @@ class Run:
     asks: Counter[str] = field(default_factory=Counter)
     held: list[tuple[Search, Candidate]] = field(default_factory=list)
     """Offers whose lookup failed, waiting for the second ask at the end of the run."""
+    histories: Mapping[str, PriceHistory] = MappingProxyType({})
+    """Kept price histories by Geizhals product id."""
 
     def past(self, deadline: float | None) -> bool:
         if deadline is None or self.now() < deadline:
@@ -369,8 +377,8 @@ def read_config(path: Path) -> Config:
 # --- state persistence
 
 
-def read_seen(path: Path) -> list[dict]:
-    """Return the records of seen.jsonl, oldest first."""
+def read_records(path: Path) -> list[dict]:
+    """Return the records of a JSON lines file, oldest first; none where there is no file."""
     if not path.is_file():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -387,7 +395,7 @@ def used_card(record: dict) -> UsedCard | None:
     """Return the used card a seen.jsonl record is an offer of; None for anything else and for what the triage skipped.
 
     A record from before 2027-01-02 names no part, so its title counts, a skipped cooler's too."""
-    price = _opt_decimal(record.get("price"))
+    price = opt_decimal(record.get("price"))
     card = card_model(record.get("part", record["title"]))
     if record["site"] not in USED_SITES or ":gpu:" not in record["search"] or card is None or price is None or price <= 1:
         return None
@@ -437,12 +445,12 @@ def _remember(run: Run, evaluation: Evaluation) -> None:
     run.seen_path.parent.mkdir(parents=True, exist_ok=True)
     record = {
         "id": listing.id,
-        "seen_at": _iso_now(run.now()),
+        "seen_at": iso_now(run.now()),
         "search": evaluation.search.name,
         "site": listing.site,
         "title": listing.title,
         "part": evaluation.part_name,
-        "price": _opt_float(listing.price),
+        "price": opt_float(listing.price),
         "url": listing.url,
         "deal": evaluation.deal,
         "mailed": evaluation.delivered,
@@ -693,8 +701,13 @@ def geizhals_via_olostep(now: float) -> bool:
     return dt.datetime.fromtimestamp(now, tz=dt.UTC).date() <= GEIZHALS_OLOSTEP_UNTIL
 
 
-def lookup_geizhals(query: str, read: Callable, via_olostep: bool) -> MarketData:
-    """Look up cheapest new in-stock price and 1-year history on Geizhals; error says which pages failed."""
+def lookup_geizhals(
+    query: str, read: Callable, via_olostep: bool, histories: Mapping[str, PriceHistory] = MappingProxyType({})
+) -> MarketData:
+    """Look up cheapest new in-stock price and 1-year history on Geizhals; error says which pages failed.
+
+    A product in histories, by its Geizhals id, has its year from there. Where no page names a price for today, its live
+    history is asked for the price, and the kept one stands in when that fails."""
     clean = " ".join(query.split())
     if not clean:
         return MarketData(query="")
@@ -720,14 +733,16 @@ def lookup_geizhals(query: str, read: Callable, via_olostep: bool) -> MarketData
     except (FetchError, ParseError) as e:
         errors.append(f"product page: {e}")
 
-    year_low = year_median = year_high = None
-    try:
-        hist = read(geizhals_history_url(cand.product_id), True, parse_geizhals_history)
-        year_low, year_median, year_high = hist.low, hist.median, hist.high
-        if cheapest_new is None and hist.current is not None:
-            cheapest_new = hist.current
-    except (FetchError, ParseError) as e:
-        errors.append(f"price history: {e}")
+    kept = histories.get(cand.product_id)
+    hist = kept or PriceHistory()
+    if kept is None or cheapest_new is None:
+        try:
+            hist = read(geizhals_history_url(cand.product_id), True, parse_geizhals_history)
+        except (FetchError, ParseError) as e:
+            if kept is None:
+                errors.append(f"price history: {e}")
+    if cheapest_new is None:
+        cheapest_new = hist.current
 
     return MarketData(
         query=clean,
@@ -737,9 +752,10 @@ def lookup_geizhals(query: str, read: Callable, via_olostep: bool) -> MarketData
         cheapest_new=cheapest_new,
         cheapest_shop=cheapest_shop,
         in_stock=in_stock,
-        year_low=year_low,
-        year_median=year_median,
-        year_high=year_high,
+        year_low=hist.low,
+        year_median=hist.median,
+        year_high=hist.high,
+        year_read_on=hist.read_on,
         error="; ".join(errors) if errors else None,
     )
 
@@ -802,7 +818,7 @@ JUDGE_SYSTEM = """You judge whether hardware listings in Austria/Germany are gen
 
 For each listing, weigh all provided signals together:
 1. Cheapest new price of the same part on Geizhals today (and whether it is in stock).
-2. Geizhals 1-year price history: low, median, and high.
+2. Geizhals 1-year price history: low, median, and high, of the year up to year_read_on where that is given.
 3. Launch price (MSRP) where known, plus what comparable current parts cost and how their prices move.
 4. The buyer's plain-words note on budget and what counts as a great deal.
 5. used_market, for a graphics card: what the same card is offered for used, by the offers seen lately (low: a quarter of them ask this or less).
@@ -928,7 +944,7 @@ def _listing_payload(listing: Listing) -> dict:
         "id": listing.id,
         "site": listing.site,
         "title": listing.title,
-        "price_eur": _opt_float(listing.price),
+        "price_eur": opt_float(listing.price),
         "url": listing.url,
         "snippet": listing.snippet[:400],
         "location": listing.location,
@@ -940,26 +956,27 @@ def _market_payload(market: MarketData) -> dict:
     return {
         "matched_product": market.product_name,
         "url": market.product_url,
-        "cheapest_new_eur": _opt_float(market.cheapest_new),
+        "cheapest_new_eur": opt_float(market.cheapest_new),
         "cheapest_shop": market.cheapest_shop,
         "in_stock": market.in_stock,
-        "year_low_eur": _opt_float(market.year_low),
-        "year_median_eur": _opt_float(market.year_median),
-        "year_high_eur": _opt_float(market.year_high),
+        "year_low_eur": opt_float(market.year_low),
+        "year_median_eur": opt_float(market.year_median),
+        "year_high_eur": opt_float(market.year_high),
+        **({"year_read_on": market.year_read_on} if market.year_read_on else {}),
         "error": market.error,
     }
 
 
 def _used_payload(used: UsedMarket | None) -> dict | None:
     return used and {
-        "card": used.card, "offers": used.offers, "low_eur": _opt_float(used.low), "median_eur": _opt_float(used.median)
+        "card": used.card, "offers": used.offers, "low_eur": opt_float(used.low), "median_eur": opt_float(used.median)
     }
 
 
 def _parts_payload(parts: list[Part]) -> dict:
     return {
-        "parts": [{"part": p.name, "price_eur": _opt_float(p.price), "basis": p.basis} for p in parts],
-        "parts_sum_eur": _opt_float(parts_sum(parts)),
+        "parts": [{"part": p.name, "price_eur": opt_float(p.price), "basis": p.basis} for p in parts],
+        "parts_sum_eur": opt_float(parts_sum(parts)),
     }
 
 
@@ -1026,8 +1043,9 @@ def format_deal_email(ev: Evaluation) -> tuple[str, str]:
         else:
             lines.append("- Cheapest new today: none in stock")
         if any(v is not None for v in (m.year_low, m.year_median, m.year_high)):
+            read_on = f" up to {m.year_read_on}" if m.year_read_on else ""
             lines.append(
-                f"- Geizhals 1-year history: low {format_eur(m.year_low)}, "
+                f"- Geizhals 1-year history{read_on}: low {format_eur(m.year_low)}, "
                 f"median {format_eur(m.year_median)}, high {format_eur(m.year_high)}"
             )
         else:
@@ -1074,15 +1092,17 @@ def run_scout(
     now: Callable[[], float] = time.time,
     dry_run: bool = False,
     budget_seconds: float | None = DEFAULT_TIME_BUDGET,
+    histories: Mapping[str, PriceHistory] = MappingProxyType({}),
 ) -> RunReport:
     """Run all configured searches, judge unseen listings against Geizhals + notes, and mail deals once."""
     seen_path = state_dir / "seen.jsonl"
-    latest = {r["id"]: r for r in read_seen(seen_path)}
+    latest = {r["id"]: r for r in read_records(seen_path)}
     run = Run(
-        seen={r["id"]: _opt_decimal(r.get("price")) for r in latest.values()},
+        seen={r["id"]: opt_decimal(r.get("price")) for r in latest.values()},
         used_cards={r["id"]: card for r in latest.values() if (card := used_card(r))},
         seen_path=seen_path,
         cache=GeizhalsCache(state_dir / "geizhals-cache.json", persist=not dry_run),
+        histories=histories,
         report=RunReport(searches=len(searches)),
         fetch=fetch,
         read=page_memo(fetch),
@@ -1189,7 +1209,7 @@ def _triage_batch(run: Run, search: Search, batch: list[tuple[Listing, Decimal |
                 previous_price=prev_price,
                 part_name=str(triage.get("part_name") or item.title).strip(),
                 geizhals_query=str(triage.get("geizhals_query") or item.title).strip(),
-                msrp=_opt_decimal(triage.get("msrp_eur")),
+                msrp=opt_decimal(triage.get("msrp_eur")),
                 other_parts=tuple(triage.get("other_parts") or ()),
             ))
     return candidates
@@ -1210,7 +1230,7 @@ def _look_up(run: Run, queries: list[str], asks: int) -> dict[str, MarketData]:
 
     via_olostep = geizhals_via_olostep(run.now())
     with run.timed("lookups"), ThreadPoolExecutor(OLOSTEP_AT_ONCE if via_olostep else 1) as pool:
-        answers = pool.map(lambda query: lookup_geizhals(query, run.read, via_olostep), to_ask.values())
+        answers = pool.map(lambda query: lookup_geizhals(query, run.read, via_olostep, run.histories), to_ask.values())
         for (key, query), market in zip(to_ask.items(), answers):
             run.asks[key] += 1
             run.report.lookups[key] = market.error
@@ -1248,9 +1268,9 @@ def _lookup_and_judge_batch(run: Run, search: Search, batch: list[Candidate], *,
         "listings": [
             {
                 **_listing_payload(c.listing),
-                **({"previous_price_eur": _opt_float(c.previous_price)} if c.previous_price is not None else {}),
+                **({"previous_price_eur": opt_float(c.previous_price)} if c.previous_price is not None else {}),
                 "part_name": c.part_name,
-                "msrp_eur": _opt_float(c.msrp),
+                "msrp_eur": opt_float(c.msrp),
                 "geizhals": _market_payload(market),
                 **({"used_market": _used_payload(used)} if search.category in ("gpu", "pc") else {}),
                 **(_parts_payload(parts) if parts else {}),
@@ -1273,7 +1293,7 @@ def _lookup_and_judge_batch(run: Run, search: Search, batch: list[Candidate], *,
         if verdict is None:
             report.errors.append(f"{search.name}: judge omitted {item.id}")
             continue
-        final_msrp = _opt_decimal(verdict.get("msrp_eur"))
+        final_msrp = opt_decimal(verdict.get("msrp_eur"))
         ev = Evaluation(
             search=search,
             listing=item,
@@ -1323,12 +1343,12 @@ def _second_look(run: Run, ev: Evaluation) -> None:
             "seller_type": listing.seller_type,
             "note": ev.search.note,
             "title": listing.title,
-            "price_eur": _opt_float(listing.price),
+            "price_eur": opt_float(listing.price),
             "text": page.text,
             "pictures": [str(path) for path in shown],
             "pictures_not_loaded": len(page.pictures) - len(shown),
             "part_name": ev.part_name,
-            "msrp_eur": _opt_float(ev.msrp),
+            "msrp_eur": opt_float(ev.msrp),
             "geizhals": _market_payload(market) if market else None,
             **({"used_market": _used_payload(ev.used)} if ev.used else {}),
             **(_parts_payload(ev.parts) if ev.parts else {}),
@@ -1361,7 +1381,7 @@ def old_price(price: Decimal | None, seen: dict, market: MarketData | None) -> D
     """Return the next price for what an Amazon seller other than Amazon offers far below it, else None."""
     if price is None or seen["sold_by"].strip().lower().startswith("amazon"):
         return None
-    nexts = [_opt_decimal(seen["next_price_eur"])]
+    nexts = [opt_decimal(seen["next_price_eur"])]
     if market:
         # Geizhals lists Amazon's offers too, so its cheapest may be this very one.
         nexts += [None if "amazon" in (market.cheapest_shop or "").lower() else market.cheapest_new, market.year_median]
@@ -1426,7 +1446,7 @@ def terms(listing: Listing, page: OfferPage, handover: str, sold_by: str) -> dic
     return {"Shipping": shipping, "Seller": f"{listing.seller_type or 'private, by all it shows'}{where}", "Protection": protection}
 
 
-def _iso_now(ts: float) -> str:
+def iso_now(ts: float) -> str:
     return dt.datetime.fromtimestamp(ts, tz=dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -1479,10 +1499,10 @@ def report_to_dict(report: RunReport) -> dict:
                 "site": e.listing.site,
                 "search": e.search.name,
                 "title": e.listing.title,
-                "price_eur": _opt_float(e.listing.price),
+                "price_eur": opt_float(e.listing.price),
                 "url": e.listing.url,
                 "part_name": e.part_name,
-                "msrp_eur": _opt_float(e.msrp),
+                "msrp_eur": opt_float(e.msrp),
                 "geizhals": _market_payload(e.market) if e.market else None,
                 "used_market": _used_payload(e.used),
                 **_parts_payload(e.parts),

@@ -1,0 +1,180 @@
+#!/usr/bin/env -S uv run --script --quiet
+# tier: fast
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["tyro"]
+# ///
+"""Check deal_scout.histories on recorded Geizhals pages: what is kept, the pace, the stop at a ban, and the scout's use of it."""
+
+from __future__ import annotations
+
+import contextlib
+import gzip
+import io
+import json
+import re
+import sys
+import tempfile
+from decimal import Decimal
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+FIXTURES = REPO / "tests" / "fixtures"
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "tests"))
+
+from check import bin_module, check, finish  # noqa: E402
+from deal_scout import histories, scout  # noqa: E402
+from yoink import chain  # noqa: E402
+
+cli = bin_module("price-histories")
+
+SEARCH = (FIXTURES / "deal-scout" / "geizhals-search.html").read_text(encoding="utf-8")
+PRODUCT = (FIXTURES / "price-watch" / "geizhals-a3316843.html").read_text(encoding="utf-8")
+HISTORY = (FIXTURES / "deal-scout" / "geizhals-phist.html").read_text(encoding="utf-8")
+SECONDS_A_PAGE = 7
+
+
+class Geizhals:
+    """Stands in for yoink, with a clock: each search finds a product of its own, numbered by the search's last word."""
+
+    def __init__(self) -> None:
+        self.t = 1_798_963_200.0  # 2027-01-03T08:00:00Z
+        self.asked: list[str] = []
+        self.spans: list[tuple[float, float]] = []
+        self.refuse: dict[str, str] = {}
+        self.search, self.product, self.history = SEARCH, PRODUCT, HISTORY
+
+    def fetch(self, url: str, render: bool) -> str:
+        assert render, f"{url} was asked for from home"
+        self.asked.append(url)
+        self.spans.append((self.t, self.t + SECONDS_A_PAGE))
+        self.t += SECONDS_A_PAGE
+        for part, why in self.refuse.items():
+            if part in url:
+                raise scout.FetchError(f"yoink fetch failed for {url}: could not fetch {url} (olostep: {why})")
+        if "?fs=nothing" in url:
+            return "<html><body>Keine Produkte gefunden</body></html>"
+        if "?fs=" in url:
+            return self.search.replace("3316843", url.rsplit("+", 1)[1])
+        return self.history if "?phist=" in url else self.product
+
+    def sleep(self, seconds: float) -> None:
+        self.t += seconds
+
+    def read(self, products: list[str], into: Path, said: list[str] | None = None) -> histories.Reading:
+        self.asked.clear()
+        self.spans.clear()
+        return histories.read_products(histories.missing(products, into), into, fetch=self.fetch, gap=60, now=lambda: self.t,
+                                       sleep=self.sleep, say=(said if said is not None else []).append)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp) / "products.txt"
+    path.write_text("# SSDs\nSamsung 990 PRO 2TB\n\nWD SN7100 2TB  # the cheap one\nsamsung 990 pro  2tb\n", encoding="utf-8")
+    check("a list is one product a line, without comments, blank lines and a product named twice",
+          ["samsung 990 pro 2tb", "wd sn7100 2tb"], [" ".join(p.lower().split()) for p in histories.read_list(path)])
+
+with tempfile.TemporaryDirectory() as tmp:
+    into, geizhals = Path(tmp) / "kept", Geizhals()
+    reading = geizhals.read(["ssd 501", "nothing 502"], into)
+    records = scout.read_records(into / histories.FILE)
+    check("a product is kept with today's cheapest price in stock and the year's low, median and high",
+          {"query": "ssd 501", "read_at": "2027-01-03T08:02:21Z", "product_id": "501",
+           "matched_product": "Samsung SSD 990 EVO Plus 2TB, M.2 2280 / M-Key / PCIe 4.0 x4",
+           "url": "https://geizhals.at/samsung-ssd-990-evo-plus-2tb-mz-v9s2t0bw-mz-v9s2t0b-a501.html",
+           "cheapest_new_eur": 351.92, "cheapest_shop": "Amazon.at", "in_stock": True,
+           "year_low_eur": 199.9, "year_median_eur": 284.98, "year_high_eur": 367.97},
+          records[0])
+    check("the price history page is kept as it was read", HISTORY,
+          gzip.decompress((into / "pages" / "501.html.gz").read_bytes()).decode())
+    check("a product Geizhals finds nothing for is named and not searched again in the same words",
+          (["nothing 502"], 0), (reading.unknown, geizhals.read(["nothing 502"], into).read + len(geizhals.asked)))
+
+with tempfile.TemporaryDirectory() as tmp:
+    geizhals = Geizhals()
+    geizhals.read(["ssd 501", "ssd 502"], Path(tmp))
+    gaps = [after[0] - before[1] for before, after in zip(geizhals.spans, geizhals.spans[1:])]
+    check("every page waits out the gap after the one before it, across products too", [60] * 5, gaps)
+
+ban = b"<html><head><title>429 Too Fast</title></head><body><h1>429 Too Fast, you are temporarily banned</h1></body></html>"
+for status, page in [(200, "?fs="), (200, "-a502.html"), (200, "?phist=502"), (429, "?fs=")]:
+    with tempfile.TemporaryDirectory() as tmp:
+        into, geizhals, products = Path(tmp), Geizhals(), ["ssd 501", "ssd 502", "ssd 503"]
+        geizhals.read(products[:1], into)
+        geizhals.refuse = {page: chain.inspect_response(status, "text/html", ban)}
+        banned = geizhals.read(products, into)
+        last_asked = geizhals.asked[-1]
+        geizhals.refuse = {}
+        resumed = geizhals.read(products, into)
+        check(f"a ban (HTTP {status}) at {page} ends the reading with that request, and the next start reads the rest",
+              (True, True, 0, 2, None, ["501", "502", "503"]),
+              (banned.stopped is not None, page in last_asked, banned.read, resumed.read, resumed.stopped,
+               [r["product_id"] for r in scout.read_records(into / histories.FILE)]))
+
+with tempfile.TemporaryDirectory() as tmp:
+    into, geizhals, said = Path(tmp), Geizhals(), []
+    products = [f"ssd {n}" for n in range(501, 508)]
+    geizhals.refuse = {f"?phist={n}": "HTTP 502" for n in (502, 504, 506)}
+    scattered = geizhals.read(products, into, said)
+    check("lost products with read ones between them are named and left for the next start, and the rest is read",
+          (4, None, ["ssd 502", "ssd 504", "ssd 506"], True),
+          (scattered.read, scattered.stopped, histories.missing(products, into),
+           any("ssd 502" in line and "HTTP 502" in line for line in said)))
+    geizhals.refuse = {"geizhals.at": "olostep HTTP 402 Payment Required"}
+    spent = geizhals.read([f"ssd {n}" for n in range(600, 620)], into)
+    check("three products lost in a row end the reading", (3, True), (len(geizhals.asked), spent.stopped is not None))
+
+with tempfile.TemporaryDirectory() as tmp:
+    into, geizhals = Path(tmp), Geizhals()
+    geizhals.read(["ssd 501"], into)
+    kept = histories.read_kept(into / histories.FILE)
+    geizhals.asked.clear()
+    market = scout.lookup_geizhals("Samsung 990 EVO Plus 501", scout.page_memo(geizhals.fetch), True, kept)
+    check("the scout takes a kept product's year from the data, with the day it was read, and asks today's price live",
+          (False, True, Decimal("351.92"), Decimal("199.9"), Decimal("284.98"), Decimal("367.97"), "2027-01-03", None),
+          (any("?phist=" in u for u in geizhals.asked), any("-a501.html" in u for u in geizhals.asked), market.cheapest_new,
+           market.year_low, market.year_median, market.year_high, market.year_read_on, market.error))
+    check("a cached lookup still says when its kept history was read", market, scout.MarketData.from_cache(json.loads(json.dumps(market.to_cache(0)))))
+    other = scout.lookup_geizhals("another 777", scout.page_memo(geizhals.fetch), True, kept)
+    check("the scout asks live for the history of a product that is not kept",
+          (True, ""), (any("?phist=777" in u for u in geizhals.asked), other.year_read_on))
+
+with tempfile.TemporaryDirectory() as tmp:
+    into, geizhals = Path(tmp), Geizhals()
+    geizhals.history = "<html><body><p>Keine Preisentwicklungsdaten</p></body></html>"
+    geizhals.read(["ssd 501"], into)
+    geizhals.asked.clear()
+    scout.lookup_geizhals("ssd 501", scout.page_memo(geizhals.fetch), True, histories.read_kept(into / histories.FILE))
+    check("a product kept while Geizhals had no history of it is asked for live", True, any("?phist=501" in u for u in geizhals.asked))
+
+# No recording shows a product nobody offers, so these pages are the recorded ones without their prices
+with tempfile.TemporaryDirectory() as tmp:
+    into, geizhals = Path(tmp), Geizhals()
+    geizhals.read(["ssd 501"], into)
+    kept = histories.read_kept(into / histories.FILE)
+    geizhals.search = re.sub(r'class="(price|gh_price)"', 'class="none"', SEARCH)
+    geizhals.product = "<html><body>Derzeit keine Angebote</body></html>"
+    live = scout.lookup_geizhals("ssd 501", scout.page_memo(geizhals.fetch), True, kept)
+    geizhals.refuse = {"?phist=": "HTTP 402"}
+    refused = scout.lookup_geizhals("ssd 501", scout.page_memo(geizhals.fetch), True, kept)
+    check("a kept product nobody has in stock is asked its live history for today's price, and keeps its year when that is refused",
+          ((Decimal("367.97"), ""), (None, Decimal("284.98"), "2027-01-03", None)),
+          ((live.cheapest_new, live.year_read_on),
+           (refused.cheapest_new, refused.year_median, refused.year_read_on, refused.error)))
+
+with tempfile.TemporaryDirectory() as tmp:
+    listed, geizhals = Path(tmp) / "products.txt", Geizhals()
+    listed.write_text("ssd 501\nssd 502\n", encoding="utf-8")
+    args = cli.Args(list=listed, into=Path(tmp) / "kept")
+    geizhals.refuse = {"=ssd+502": chain.inspect_response(200, "text/html", ban)}
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        codes = [cli.main(args, fetch=geizhals.fetch, sleep=lambda seconds: None)]
+        geizhals.refuse = {}
+        codes.append(cli.main(args, fetch=geizhals.fetch, sleep=lambda seconds: None))
+        codes.append(cli.main(cli.Args(list=Path(tmp) / "none.txt"), fetch=geizhals.fetch))
+    check("the command exits 1 on a ban and says so, 0 once the list is kept, and 2 on a list it cannot read",
+          ([1, 0, 2], True, True), (codes, "1 read, 1 still missing" in out.getvalue(), "temporarily banned" in err.getvalue()))
+
+finish()
