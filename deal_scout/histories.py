@@ -31,7 +31,6 @@ class Reading:
     read: int = 0
     unknown: list[str] = field(default_factory=list)
     """Products Geizhals' search finds nothing for."""
-    lost: list[str] = field(default_factory=list)
     stopped: str | None = None
 
 
@@ -50,7 +49,7 @@ def read_kept(path: Path) -> dict[str, PriceHistory]:
     """Return the kept histories by Geizhals product id, without the products Geizhals had no history of."""
     return {
         r["product_id"]: PriceHistory(
-            *(scout._opt_decimal(r[f"year_{what}_eur"]) for what in ("low", "median", "high")), read_on=r["read_at"][:10]
+            *(scout.opt_decimal(r[f"year_{what}_eur"]) for what in ("low", "median", "high")), read_on=r["read_at"][:10]
         )
         for r in scout.read_records(path)
         if r["year_median_eur"] is not None
@@ -97,7 +96,6 @@ def read_products(
             reading.stopped = f"banned for asking too fast: {e}"
             break
         if market.error:
-            reading.lost.append(product)
             say(f"{n}/{len(products)}  {product}: lost, {market.error}")
             lost_in_a_row += 1
             if lost_in_a_row == LOST_IN_A_ROW:
@@ -116,9 +114,19 @@ def read_products(
 
 
 def _keep(path: Path, market: scout.MarketData, at: float) -> None:
-    prices = scout._market_payload(market)
-    del prices["error"]
-    record = {"query": market.query, "read_at": scout._iso_now(at), "product_id": market.product_id, **prices}
+    record = {
+        "query": market.query,
+        "read_at": scout.iso_now(at),
+        "product_id": market.product_id,
+        "matched_product": market.product_name,
+        "url": market.product_url,
+        "cheapest_new_eur": scout.opt_float(market.cheapest_new),
+        "cheapest_shop": market.cheapest_shop,
+        "in_stock": market.in_stock,
+        "year_low_eur": scout.opt_float(market.year_low),
+        "year_median_eur": scout.opt_float(market.year_median),
+        "year_high_eur": scout.opt_float(market.year_high),
+    }
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
