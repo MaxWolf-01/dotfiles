@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import gzip
 import json
 import re
@@ -9,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from deal_scout import scout
+from deal_scout import names, scout
 from deal_scout.parsers import PriceHistory, geizhals_history_url
 
 DEFAULT_LIST = Path(__file__).resolve().parent / "products.txt"
@@ -40,20 +41,56 @@ def read_list(path: Path) -> list[str]:
     return list({scout.GeizhalsCache.key(line): line for line in lines if line}.values())
 
 
-def missing(products: list[str], directory: Path) -> list[str]:
-    kept = {scout.GeizhalsCache.key(r["query"]) for r in scout.read_records(directory / FILE)}
+def missing(products: list[str], directory: Path, *, since: dt.date = dt.date.min) -> list[str]:
+    """Return the products of which no record was read on `since` (UTC) or after it."""
+    records = scout.read_records(directory / FILE)
+    kept = {scout.GeizhalsCache.key(r["query"]) for r in records if r["read_at"][:10] >= since.isoformat()}
     return [p for p in products if scout.GeizhalsCache.key(p) not in kept]
 
 
 def read_kept(path: Path) -> dict[str, PriceHistory]:
     """Return the kept histories by Geizhals product id, without the products Geizhals had no history of."""
+    newest = {r["product_id"]: r for r in scout.read_records(path)}
     return {
-        r["product_id"]: PriceHistory(
+        product_id: PriceHistory(
             *(scout.opt_decimal(r[f"year_{what}_eur"]) for what in ("low", "median", "high")), read_on=r["read_at"][:10]
         )
-        for r in scout.read_records(path)
+        for product_id, r in newest.items()
         if r["year_median_eur"] is not None
     }
+
+
+def look_up_kept(records: list[dict], query: str) -> scout.MarketData:
+    """Return what is kept of the product a part's name means, in Geizhals' place; the cheapest where it means several.
+
+    Of the records of one search, and of one product, the newest counts."""
+    newest = {scout.GeizhalsCache.key(r["query"]): r for r in records}
+    by_product = {r["product_id"]: r for r in sorted(newest.values(), key=lambda r: r["read_at"]) if is_usable(r)}
+    fitting = [r for r in by_product.values() if names.same_part(query, r["query"], r["matched_product"])]
+    if not fitting:
+        return scout.MarketData(query=query, not_kept=True)
+    r = min(fitting, key=lambda r: (r["cheapest_new_eur"] is None, r["cheapest_new_eur"]))
+    day = r["read_at"][:10]
+    return scout.MarketData(
+        query=query,
+        product_id=r["product_id"],
+        product_name=r["matched_product"],
+        product_url=r["url"],
+        cheapest_new=scout.opt_decimal(r["cheapest_new_eur"]),
+        cheapest_shop=r["cheapest_shop"],
+        in_stock=r["in_stock"],
+        year_low=scout.opt_decimal(r["year_low_eur"]),
+        year_median=scout.opt_decimal(r["year_median_eur"]),
+        year_high=scout.opt_decimal(r["year_high_eur"]),
+        new_read_on=day,
+        year_read_on=day,
+    )
+
+
+def is_usable(record: dict) -> bool:
+    """Whether a record has a price, and its product is the one it was searched for."""
+    priced = record["cheapest_new_eur"] is not None or record["year_median_eur"] is not None
+    return priced and names.found_what_was_meant(record["query"], record["matched_product"])
 
 
 def read_products(
@@ -135,4 +172,5 @@ def _in_words(market: scout.MarketData) -> str:
     if market.product_id is None:
         return "Geizhals finds no product"
     year = " / ".join(scout.format_eur(p) for p in (market.year_low, market.year_median, market.year_high))
-    return f"{scout.format_eur(market.cheapest_new)} today, year {year} (low / median / high), {market.product_name}"
+    other = "" if names.found_what_was_meant(market.query, market.product_name or "") else "; another product, so not used by name"
+    return f"{scout.format_eur(market.cheapest_new)} today, year {year} (low / median / high), {market.product_name}{other}"
