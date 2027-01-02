@@ -157,7 +157,7 @@ class MarketData:
     year_read_on: str = ""
     """The day the year's prices were read, where they come from the kept histories."""
     not_kept: bool = False
-    """Geizhals is no longer asked, and no price of this part is kept."""
+    """Geizhals is not asked, and no price of this part is kept."""
     error: str | None = None
 
     def to_cache(self, fetched_at: float) -> dict:
@@ -847,7 +847,7 @@ Return a verdict for every input listing ID."""
 
 KEPT_PRICES = """
 
-Geizhals is no longer asked. Its prices here were kept earlier: cheapest_new_eur and in_stock are those of the day cheapest_new_read_on, not today's, and may have moved since. Where not_kept is true, no Geizhals price of the part is known; say so in the reason, and weigh the other signals."""
+Geizhals is not asked in this run. Its prices here are kept ones: cheapest_new_eur and in_stock are those of the day cheapest_new_read_on, not today's, and may have moved since. Where not_kept is true, no Geizhals price of the part is known; say so in the reason, and weigh the other signals."""
 """What the judge is told beside JUDGE_SYSTEM once the prices are the kept ones."""
 
 JUDGE_SCHEMA = {
