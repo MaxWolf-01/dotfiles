@@ -1,4 +1,4 @@
-{ ... }:
+{ pkgs, ... }:
 {
   home.username = "max";
   home.homeDirectory = "/home/max";
@@ -9,4 +9,8 @@
   ];
 
   targets.genericLinux.enable = false;
+
+  home.packages = [
+    pkgs.chromium # what `yoink fetch --render` draws a page with
+  ];
 }

@@ -21,7 +21,7 @@ let
     bash coreutils jq uv sops curl
   ]);
 
-  # deal-scout: runs yoink fetch (ssh to xmg19, with-secrets olostep via sops/age),
+  # deal-scout: runs yoink fetch (with-secrets olostep via sops/age; its browser is pc.nix's chromium in bubblewrap),
   # model-runs via claude (profile bin ahead of ~/.local/bin so claude-token.sh runs),
   # alert-send (curl/sops), and run-log (jq).
   dealScoutPath = "${config.home.profileDirectory}/bin:${home}/.local/bin:${agents}/mx/bin:${dotfiles}/bin:${lib.makeBinPath (with pkgs; [

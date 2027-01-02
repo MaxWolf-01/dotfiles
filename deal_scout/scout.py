@@ -63,14 +63,15 @@ SITE_CATEGORIES: dict[str, dict[str, str] | None] = {
 """The sites a search may name, each with the categories it can be asked for; Amazon takes any."""
 AMAZON_DEFAULT_MAX_PAGES = 3
 GEIZHALS_CACHE_TTL = 24 * 3600
-GEIZHALS_OLOSTEP_UNTIL = dt.date(2027, 1, 16)
+OLOSTEP_UNTIL = dt.date(2027, 1, 16)
+"""The last day of Olostep's credits."""
 MIN_PRICE_DROP_EUR = Decimal("5")
 MIN_PRICE_DROP_RATIO = Decimal("0.05")
 DEFAULT_TIME_BUDGET = 90 * 60
 SECOND_ASK_SHARE = 0.1
 """Part of the time budget kept for asking again for the Geizhals pages that failed."""
 OLOSTEP_AT_ONCE = 5
-"""Geizhals lookups run side by side through Olostep; from home yoink paces them, so they run one by one."""
+"""Geizhals lookups run side by side through Olostep."""
 LOST_SHARE_FAILS = 1 / 3
 LOST_COUNT_FAILS = 5
 """A run fails when it lost at least this many lookups and this share of them.
@@ -151,8 +152,12 @@ class MarketData:
     year_low: Decimal | None = None
     year_median: Decimal | None = None
     year_high: Decimal | None = None
+    new_read_on: str = ""
+    """The day cheapest_new was read, where it is a kept price and not today's."""
     year_read_on: str = ""
     """The day the year's prices were read, where they come from the kept histories."""
+    not_kept: bool = False
+    """Geizhals is not asked, and no price of this part is kept."""
     error: str | None = None
 
     def to_cache(self, fetched_at: float) -> dict:
@@ -262,6 +267,7 @@ Picture = Callable[[str], bytes]
 Judge = Callable[[str, str, dict, Path | None], tuple[dict, float]]
 """Asks the model: system prompt, prompt, answer schema, and the directory of the pictures it is to look at."""
 Send = Callable[[str, str], bool]
+LookUp = Callable[[str], MarketData]
 
 
 @dataclass(frozen=True)
@@ -299,6 +305,8 @@ class Run:
     """Offers whose lookup failed, waiting for the second ask at the end of the run."""
     histories: Mapping[str, PriceHistory] = MappingProxyType({})
     """Kept price histories by Geizhals product id."""
+    look_up_kept: LookUp | None = None
+    """Where a part's prices come from in Geizhals' place; None asks Geizhals."""
 
     def past(self, deadline: float | None) -> bool:
         if deadline is None or self.now() < deadline:
@@ -417,9 +425,16 @@ def used_market(cards: dict[str, UsedCard], card: str | None, now: float, *, wit
     return UsedMarket(card, len(prices), low.quantize(Decimal(1)), median.quantize(Decimal(1)))
 
 
+def on(day: str) -> str:
+    return f" on {day}" if day else ""
+
+
 def value_parts(used: UsedMarket | None, card: MarketData, others: list[MarketData]) -> list[Part]:
     """Price a whole PC's parts: its card as it sells used where that is known, the others as they cost new."""
-    priced = [Part(m.product_name or m.query, m.cheapest_new, "cheapest new") for m in (card, *others)]
+    priced = [
+        Part(m.product_name or m.query, m.cheapest_new, "no price kept" if m.not_kept else f"cheapest new{on(m.new_read_on)}")
+        for m in (card, *others)
+    ]
     if used:
         priced[0] = Part(used.card, used.median, f"median of {used.offers} used offers")
     return priced
@@ -523,11 +538,11 @@ def _yoink(bin_dir: Path, url: str, *flags: str) -> bytes:
     return r.stdout
 
 
-def make_yoink_fetch(bin_dir: Path) -> Fetch:
-    """Return a Fetch callable backed by `yoink fetch` (and `--render` for JS pages)."""
+def make_yoink_fetch(bin_dir: Path, renderer: str) -> Fetch:
+    """Return a Fetch callable backed by `yoink fetch`, whose rendered pages come from the browser here or Olostep's."""
 
     def fetch(url: str, render: bool = False) -> str:
-        return _yoink(bin_dir, url, *(["--render"] if render else [])).decode("utf-8", "replace")
+        return _yoink(bin_dir, url, *(["--render", "--renderer", renderer] if render else [])).decode("utf-8", "replace")
 
     return fetch
 
@@ -544,12 +559,12 @@ def picture_suffix(body: bytes) -> str | None:
     return next((end for start, end in ((b"\xff\xd8", ".jpg"), (b"\x89PNG", ".png")) if body.startswith(start)), None)
 
 
-def _read_page[T](fetch: Fetch, url: str, parse: Callable[[str], T]) -> T:
-    """Read one result page, asking once more when it fails: yoink's pacing puts the second ask a minute later."""
+def _read_page[T](fetch: Fetch, url: str, parse: Callable[[str], T], *, render: bool = False) -> T:
+    """Read one page, asking once more when it fails: yoink's pacing puts the second ask a minute later."""
     try:
-        return parse(fetch(url, False))
+        return parse(fetch(url, render))
     except (FetchError, ParseError):
-        return parse(fetch(url, False))
+        return parse(fetch(url, render))
 
 
 def fetch_search_listings(search: Search, fetch: Fetch) -> tuple[list[Listing], list[str]]:
@@ -696,13 +711,8 @@ def page_memo(fetch: Fetch) -> Callable:
     return read
 
 
-def geizhals_via_olostep(now: float) -> bool:
-    """Use Olostep for Geizhals search/product pages through 2027-01-16, then switch to home automatically."""
-    return dt.datetime.fromtimestamp(now, tz=dt.UTC).date() <= GEIZHALS_OLOSTEP_UNTIL
-
-
 def lookup_geizhals(
-    query: str, read: Callable, via_olostep: bool, histories: Mapping[str, PriceHistory] = MappingProxyType({})
+    query: str, read: Callable, histories: Mapping[str, PriceHistory] = MappingProxyType({})
 ) -> MarketData:
     """Look up cheapest new in-stock price and 1-year history on Geizhals; error says which pages failed.
 
@@ -712,7 +722,7 @@ def lookup_geizhals(
     if not clean:
         return MarketData(query="")
     try:
-        candidates = read(geizhals_search_url(clean), via_olostep, parse_geizhals_search)
+        candidates = read(geizhals_search_url(clean), True, parse_geizhals_search)
     except (FetchError, ParseError) as e:
         return MarketData(query=clean, error=f"search: {e}")
     if not candidates:
@@ -725,7 +735,7 @@ def lookup_geizhals(
     errors: list[str] = []
 
     try:
-        offer = read(cand.url, via_olostep, parse_geizhals_product)
+        offer = read(cand.url, True, parse_geizhals_product)
         if offer is not None:
             cheapest_new = offer.price
             cheapest_shop = offer.shop
@@ -834,6 +844,11 @@ Rules:
 - Write reason in one or two concise sentences citing the listing price and the market prices it was judged against.
 
 Return a verdict for every input listing ID."""
+
+KEPT_PRICES = """
+
+Geizhals is not asked in this run. Its prices here are kept ones: cheapest_new_eur and in_stock are those of the day cheapest_new_read_on, not today's, and may have moved since. Where not_kept is true, no Geizhals price of the part is known; say so in the reason, and weigh the other signals."""
+"""What the judge is told beside JUDGE_SYSTEM once the prices are the kept ones."""
 
 JUDGE_SCHEMA = {
     "title": "DealScoutVerdicts",
@@ -962,7 +977,9 @@ def _market_payload(market: MarketData) -> dict:
         "year_low_eur": opt_float(market.year_low),
         "year_median_eur": opt_float(market.year_median),
         "year_high_eur": opt_float(market.year_high),
+        **({"cheapest_new_read_on": market.new_read_on} if market.new_read_on else {}),
         **({"year_read_on": market.year_read_on} if market.year_read_on else {}),
+        **({"not_kept": True} if market.not_kept else {}),
         "error": market.error,
     }
 
@@ -1033,15 +1050,17 @@ def format_deal_email(ev: Evaluation) -> tuple[str, str]:
     m = ev.market
     if m and m.error:
         lines.append(f"- Geizhals lookup error: {m.error}")
+    elif m and m.not_kept:
+        lines.append("- Geizhals: no price of this part is kept, so it was judged without one")
     elif m and m.product_name:
         lines.append(f"- Geizhals match: {m.product_name} ({m.product_url})")
         if m.cheapest_new is not None:
             stock = f"at {m.cheapest_shop} (in stock)" if m.in_stock and m.cheapest_shop else (
-                "in stock" if m.in_stock else "listed, not currently in stock"
+                "in stock" if m.in_stock else "listed, not in stock"
             )
-            lines.append(f"- Cheapest new today: {format_eur(m.cheapest_new)} {stock}")
+            lines.append(f"- Cheapest new{on(m.new_read_on) or ' today'}: {format_eur(m.cheapest_new)} {stock}")
         else:
-            lines.append("- Cheapest new today: none in stock")
+            lines.append(f"- Cheapest new{on(m.new_read_on) or ' today'}: none in stock")
         if any(v is not None for v in (m.year_low, m.year_median, m.year_high)):
             read_on = f" up to {m.year_read_on}" if m.year_read_on else ""
             lines.append(
@@ -1093,6 +1112,7 @@ def run_scout(
     dry_run: bool = False,
     budget_seconds: float | None = DEFAULT_TIME_BUDGET,
     histories: Mapping[str, PriceHistory] = MappingProxyType({}),
+    look_up_kept: LookUp | None = None,
 ) -> RunReport:
     """Run all configured searches, judge unseen listings against Geizhals + notes, and mail deals once."""
     seen_path = state_dir / "seen.jsonl"
@@ -1106,6 +1126,7 @@ def run_scout(
         report=RunReport(searches=len(searches)),
         fetch=fetch,
         read=page_memo(fetch),
+        look_up_kept=look_up_kept,
         picture=picture,
         pickup_postcodes=pickup_postcodes,
         judge=judge,
@@ -1217,6 +1238,8 @@ def _triage_batch(run: Run, search: Search, batch: list[tuple[Listing, Decimal |
 
 def _look_up(run: Run, queries: list[str], asks: int) -> dict[str, MarketData]:
     """Return the market of each query by cache key, asking Geizhals for one until it was asked `asks` times."""
+    if run.look_up_kept:
+        return {run.cache.key(query): run.look_up_kept(query) for query in queries}
     markets: dict[str, MarketData] = {}
     to_ask: dict[str, str] = {}
     for query in queries:
@@ -1228,9 +1251,8 @@ def _look_up(run: Run, queries: list[str], asks: int) -> dict[str, MarketData]:
         else:
             markets[key] = MarketData(query=query, error=run.report.lookups[key])
 
-    via_olostep = geizhals_via_olostep(run.now())
-    with run.timed("lookups"), ThreadPoolExecutor(OLOSTEP_AT_ONCE if via_olostep else 1) as pool:
-        answers = pool.map(lambda query: lookup_geizhals(query, run.read, via_olostep, run.histories), to_ask.values())
+    with run.timed("lookups"), ThreadPoolExecutor(OLOSTEP_AT_ONCE) as pool:
+        answers = pool.map(lambda query: lookup_geizhals(query, run.read, run.histories), to_ask.values())
         for (key, query), market in zip(to_ask.items(), answers):
             run.asks[key] += 1
             run.report.lookups[key] = market.error
@@ -1280,7 +1302,7 @@ def _lookup_and_judge_batch(run: Run, search: Search, batch: list[Candidate], *,
     }, ensure_ascii=False)
     try:
         with run.timed("model"):
-            out, cost = run.judge(JUDGE_SYSTEM, prompt, JUDGE_SCHEMA, None)
+            out, cost = run.judge(JUDGE_SYSTEM + (KEPT_PRICES if run.look_up_kept else ""), prompt, JUDGE_SCHEMA, None)
     except JudgeError as e:
         report.errors.append(f"{search.name}: judge failed: {e}")
         return
@@ -1335,7 +1357,7 @@ def _second_look(run: Run, ev: Evaluation) -> None:
     listing, market = ev.listing, ev.market
     with tempfile.TemporaryDirectory(prefix="deal-scout-") as tmp:
         with run.timed("offers"):
-            page = _read_page(run.fetch, listing.url, OFFER_PARSERS[listing.site])
+            page = _read_page(run.fetch, listing.url, OFFER_PARSERS[listing.site], render=listing.site == "amazon")
             pictures = Path(tmp)
             shown = _save_pictures(run.picture, page.pictures[:PICTURES_AT_MOST], pictures)
         prompt = json.dumps({
@@ -1369,24 +1391,27 @@ def _second_look(run: Run, ev: Evaluation) -> None:
     if seen["pieces"] > 1 and seen["price_is_for"] != "all":
         verb = "is" if seen["price_is_for"] == "one" else "may be"
         notes.append(f"the price {verb} for one piece of {seen['pieces']}; judged as {format_eur(listing.price)} a piece")
-    if listing.site == "amazon" and (next_price := old_price(listing.price, seen, market)):
+    if listing.site == "amazon" and (nearest := old_price(listing.price, seen, market)):
+        next_price, day = nearest
         notes.append(
-            f"probably an old price the seller never changed, since the next one is {format_eur(next_price)}; "
+            f"probably an old price the seller never changed, since the next one {'was' if day else 'is'} {format_eur(next_price)}{on(day)}; "
             "the checkout may have none"
         )
     ev.price_note = "; ".join(notes)
 
 
-def old_price(price: Decimal | None, seen: dict, market: MarketData | None) -> Decimal | None:
-    """Return the next price for what an Amazon seller other than Amazon offers far below it, else None."""
+def old_price(price: Decimal | None, seen: dict, market: MarketData | None) -> tuple[Decimal, str] | None:
+    """Return the next price, and the day a kept one was read, for what an Amazon seller other than Amazon offers far below it."""
     if price is None or seen["sold_by"].strip().lower().startswith("amazon"):
         return None
-    nexts = [opt_decimal(seen["next_price_eur"])]
+    nexts = [(opt_decimal(seen["next_price_eur"]), "")]
     if market:
         # Geizhals lists Amazon's offers too, so its cheapest may be this very one.
-        nexts += [None if "amazon" in (market.cheapest_shop or "").lower() else market.cheapest_new, market.year_median]
-    next_price = next((p for p in nexts if p is not None), None)
-    return next_price if next_price is not None and price <= next_price * OLD_PRICE_RATIO else None
+        if "amazon" not in (market.cheapest_shop or "").lower():
+            nexts.append((market.cheapest_new, market.new_read_on))
+        nexts.append((market.year_median, market.year_read_on))
+    nearest = next(((p, day) for p, day in nexts if p is not None), None)
+    return nearest if nearest and price <= nearest[0] * OLD_PRICE_RATIO else None
 
 
 def _save_pictures(picture: Picture, urls: list[str], into: Path) -> list[Path]:
