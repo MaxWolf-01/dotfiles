@@ -17,12 +17,13 @@ import threading
 import time
 import tomllib
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
+from types import MappingProxyType
 
 from deal_scout.parsers import (
     ALTERNATE_CATEGORIES,
@@ -32,6 +33,7 @@ from deal_scout.parsers import (
     NumberedPage,
     OfferPage,
     ParseError,
+    PriceHistory,
     alternate_outlet_url,
     amazon_search_url,
     card_model,
@@ -149,6 +151,8 @@ class MarketData:
     year_low: Decimal | None = None
     year_median: Decimal | None = None
     year_high: Decimal | None = None
+    year_read_on: str = ""
+    """The day the year's prices were read, where they come from the kept histories."""
     error: str | None = None
 
     def to_cache(self, fetched_at: float) -> dict:
@@ -164,6 +168,7 @@ class MarketData:
             "year_low": str(self.year_low) if self.year_low is not None else None,
             "year_median": str(self.year_median) if self.year_median is not None else None,
             "year_high": str(self.year_high) if self.year_high is not None else None,
+            "year_read_on": self.year_read_on,
             "error": self.error,
         }
 
@@ -180,6 +185,7 @@ class MarketData:
             year_low=_opt_decimal(data.get("year_low")),
             year_median=_opt_decimal(data.get("year_median")),
             year_high=_opt_decimal(data.get("year_high")),
+            year_read_on=str(data.get("year_read_on") or ""),
             error=data.get("error"),
         )
 
@@ -291,6 +297,8 @@ class Run:
     asks: Counter[str] = field(default_factory=Counter)
     held: list[tuple[Search, Candidate]] = field(default_factory=list)
     """Offers whose lookup failed, waiting for the second ask at the end of the run."""
+    histories: Mapping[str, PriceHistory] = MappingProxyType({})
+    """Kept price histories by Geizhals product id."""
 
     def past(self, deadline: float | None) -> bool:
         if deadline is None or self.now() < deadline:
@@ -369,8 +377,8 @@ def read_config(path: Path) -> Config:
 # --- state persistence
 
 
-def read_seen(path: Path) -> list[dict]:
-    """Return the records of seen.jsonl, oldest first."""
+def read_records(path: Path) -> list[dict]:
+    """Return the records of a JSON lines file, oldest first; none where there is no file."""
     if not path.is_file():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -693,8 +701,12 @@ def geizhals_via_olostep(now: float) -> bool:
     return dt.datetime.fromtimestamp(now, tz=dt.UTC).date() <= GEIZHALS_OLOSTEP_UNTIL
 
 
-def lookup_geizhals(query: str, read: Callable, via_olostep: bool) -> MarketData:
-    """Look up cheapest new in-stock price and 1-year history on Geizhals; error says which pages failed."""
+def lookup_geizhals(
+    query: str, read: Callable, via_olostep: bool, histories: Mapping[str, PriceHistory] = MappingProxyType({})
+) -> MarketData:
+    """Look up cheapest new in-stock price and 1-year history on Geizhals; error says which pages failed.
+
+    A product in histories, by its Geizhals id, has its year from there."""
     clean = " ".join(query.split())
     if not clean:
         return MarketData(query="")
@@ -720,14 +732,14 @@ def lookup_geizhals(query: str, read: Callable, via_olostep: bool) -> MarketData
     except (FetchError, ParseError) as e:
         errors.append(f"product page: {e}")
 
-    year_low = year_median = year_high = None
-    try:
-        hist = read(geizhals_history_url(cand.product_id), True, parse_geizhals_history)
-        year_low, year_median, year_high = hist.low, hist.median, hist.high
-        if cheapest_new is None and hist.current is not None:
-            cheapest_new = hist.current
-    except (FetchError, ParseError) as e:
-        errors.append(f"price history: {e}")
+    hist = histories.get(cand.product_id, PriceHistory())
+    if cand.product_id not in histories:
+        try:
+            hist = read(geizhals_history_url(cand.product_id), True, parse_geizhals_history)
+        except (FetchError, ParseError) as e:
+            errors.append(f"price history: {e}")
+    if cheapest_new is None:
+        cheapest_new = hist.current
 
     return MarketData(
         query=clean,
@@ -737,9 +749,10 @@ def lookup_geizhals(query: str, read: Callable, via_olostep: bool) -> MarketData
         cheapest_new=cheapest_new,
         cheapest_shop=cheapest_shop,
         in_stock=in_stock,
-        year_low=year_low,
-        year_median=year_median,
-        year_high=year_high,
+        year_low=hist.low,
+        year_median=hist.median,
+        year_high=hist.high,
+        year_read_on=hist.read_on,
         error="; ".join(errors) if errors else None,
     )
 
@@ -802,7 +815,7 @@ JUDGE_SYSTEM = """You judge whether hardware listings in Austria/Germany are gen
 
 For each listing, weigh all provided signals together:
 1. Cheapest new price of the same part on Geizhals today (and whether it is in stock).
-2. Geizhals 1-year price history: low, median, and high.
+2. Geizhals 1-year price history: low, median, and high, of the year up to year_read_on where that is given.
 3. Launch price (MSRP) where known, plus what comparable current parts cost and how their prices move.
 4. The buyer's plain-words note on budget and what counts as a great deal.
 5. used_market, for a graphics card: what the same card is offered for used, by the offers seen lately (low: a quarter of them ask this or less).
@@ -946,6 +959,7 @@ def _market_payload(market: MarketData) -> dict:
         "year_low_eur": _opt_float(market.year_low),
         "year_median_eur": _opt_float(market.year_median),
         "year_high_eur": _opt_float(market.year_high),
+        **({"year_read_on": market.year_read_on} if market.year_read_on else {}),
         "error": market.error,
     }
 
@@ -1026,8 +1040,9 @@ def format_deal_email(ev: Evaluation) -> tuple[str, str]:
         else:
             lines.append("- Cheapest new today: none in stock")
         if any(v is not None for v in (m.year_low, m.year_median, m.year_high)):
+            read_on = f" up to {m.year_read_on}" if m.year_read_on else ""
             lines.append(
-                f"- Geizhals 1-year history: low {format_eur(m.year_low)}, "
+                f"- Geizhals 1-year history{read_on}: low {format_eur(m.year_low)}, "
                 f"median {format_eur(m.year_median)}, high {format_eur(m.year_high)}"
             )
         else:
@@ -1074,15 +1089,17 @@ def run_scout(
     now: Callable[[], float] = time.time,
     dry_run: bool = False,
     budget_seconds: float | None = DEFAULT_TIME_BUDGET,
+    histories: Mapping[str, PriceHistory] = MappingProxyType({}),
 ) -> RunReport:
     """Run all configured searches, judge unseen listings against Geizhals + notes, and mail deals once."""
     seen_path = state_dir / "seen.jsonl"
-    latest = {r["id"]: r for r in read_seen(seen_path)}
+    latest = {r["id"]: r for r in read_records(seen_path)}
     run = Run(
         seen={r["id"]: _opt_decimal(r.get("price")) for r in latest.values()},
         used_cards={r["id"]: card for r in latest.values() if (card := used_card(r))},
         seen_path=seen_path,
         cache=GeizhalsCache(state_dir / "geizhals-cache.json", persist=not dry_run),
+        histories=histories,
         report=RunReport(searches=len(searches)),
         fetch=fetch,
         read=page_memo(fetch),
@@ -1210,7 +1227,7 @@ def _look_up(run: Run, queries: list[str], asks: int) -> dict[str, MarketData]:
 
     via_olostep = geizhals_via_olostep(run.now())
     with run.timed("lookups"), ThreadPoolExecutor(OLOSTEP_AT_ONCE if via_olostep else 1) as pool:
-        answers = pool.map(lambda query: lookup_geizhals(query, run.read, via_olostep), to_ask.values())
+        answers = pool.map(lambda query: lookup_geizhals(query, run.read, via_olostep, run.histories), to_ask.values())
         for (key, query), market in zip(to_ask.items(), answers):
             run.asks[key] += 1
             run.report.lookups[key] = market.error

@@ -85,6 +85,8 @@ class PriceHistory:
     median: Decimal | None = None
     high: Decimal | None = None
     current: Decimal | None = None
+    read_on: str = ""
+    """The day a kept history was read; empty for one read just now."""
 
 
 @dataclass(frozen=True)

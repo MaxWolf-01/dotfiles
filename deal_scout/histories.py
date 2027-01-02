@@ -1,0 +1,130 @@
+"""Keeps the year's prices of a list of products as data, read from Geizhals through Olostep one page at a time."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from deal_scout import scout
+from deal_scout.parsers import PriceHistory, geizhals_history_url
+
+DEFAULT_LIST = Path(__file__).resolve().parent / "products.txt"
+DEFAULT_DIR = Path.home() / ".local/share/deal-scout"
+FILE = "price-histories.jsonl"
+PAGES_A_PRODUCT = 3
+BAN_RE = re.compile(r"temporarily banned|HTTP 429")
+"""How yoink names Geizhals' ban page, by its text or by its status."""
+LOST_IN_A_ROW = 3
+"""This many products lost one after the other are a refusal in another guise, a spent key or a changed layout."""
+
+
+class Banned(Exception):
+    """Geizhals answered with its ban page, so nothing further is asked."""
+
+
+@dataclass
+class Reading:
+    read: int = 0
+    unknown: list[str] = field(default_factory=list)
+    """Products Geizhals' search finds nothing for."""
+    lost: list[str] = field(default_factory=list)
+    stopped: str | None = None
+
+
+def read_list(path: Path) -> list[str]:
+    """Return the products of a list file: one a line, with blank lines and # comments left out."""
+    lines = (line.partition("#")[0].strip() for line in path.read_text(encoding="utf-8").splitlines())
+    return list({scout.GeizhalsCache.key(line): line for line in lines if line}.values())
+
+
+def missing(products: list[str], directory: Path) -> list[str]:
+    kept = {scout.GeizhalsCache.key(r["query"]) for r in scout.read_records(directory / FILE)}
+    return [p for p in products if scout.GeizhalsCache.key(p) not in kept]
+
+
+def read_kept(path: Path) -> dict[str, PriceHistory]:
+    """Return the kept histories by Geizhals product id, without the products Geizhals had no history of."""
+    return {
+        r["product_id"]: PriceHistory(
+            *(scout._opt_decimal(r[f"year_{what}_eur"]) for what in ("low", "median", "high")), read_on=r["read_at"][:10]
+        )
+        for r in scout.read_records(path)
+        if r["year_median_eur"] is not None
+    }
+
+
+def read_products(
+    products: list[str],
+    directory: Path,
+    *,
+    fetch: scout.Fetch,
+    gap: float,
+    now: Callable[[], float],
+    sleep: Callable[[float], None],
+    say: Callable[[str], None],
+) -> Reading:
+    """Read each product's prices and keep them as soon as they are in, until Geizhals bans or too many are lost."""
+    (directory / "pages").mkdir(parents=True, exist_ok=True)
+    reading = Reading()
+    pages: dict[str, str] = {}
+    last_ended: float | None = None
+    lost_in_a_row = 0
+
+    def paced(url: str, render: bool) -> str:
+        nonlocal last_ended
+        if last_ended is not None and (wait := last_ended + gap - now()) > 0:
+            sleep(wait)
+        try:
+            pages[url] = fetch(url, render)
+        except scout.FetchError as e:
+            if BAN_RE.search(str(e)):
+                raise Banned(str(e)) from None
+            raise
+        finally:
+            last_ended = now()
+        return pages[url]
+
+    read = scout.page_memo(paced)
+    for n, product in enumerate(products, 1):
+        pages.clear()
+        try:
+            market = scout.lookup_geizhals(product, read, True)
+        except Banned as e:
+            reading.stopped = f"banned for asking too fast: {e}"
+            break
+        if market.error:
+            reading.lost.append(product)
+            say(f"{n}/{len(products)}  {product}: lost, {market.error}")
+            lost_in_a_row += 1
+            if lost_in_a_row == LOST_IN_A_ROW:
+                reading.stopped = f"{LOST_IN_A_ROW} products in a row were lost"
+                break
+            continue
+        lost_in_a_row = 0
+        if market.product_id and (page := pages.get(geizhals_history_url(market.product_id))):
+            (directory / "pages" / f"{market.product_id}.html.gz").write_bytes(gzip.compress(page.encode()))
+        _keep(directory / FILE, market, now())
+        reading.read += 1
+        if market.product_id is None:
+            reading.unknown.append(product)
+        say(f"{n}/{len(products)}  {product}: {_in_words(market)}")
+    return reading
+
+
+def _keep(path: Path, market: scout.MarketData, at: float) -> None:
+    prices = scout._market_payload(market)
+    del prices["error"]
+    record = {"query": market.query, "read_at": scout._iso_now(at), "product_id": market.product_id, **prices}
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def _in_words(market: scout.MarketData) -> str:
+    if market.product_id is None:
+        return "Geizhals finds no product"
+    year = " / ".join(scout.format_eur(p) for p in (market.year_low, market.year_median, market.year_high))
+    return f"{scout.format_eur(market.cheapest_new)} today, year {year} (low / median / high), {market.product_name}"
