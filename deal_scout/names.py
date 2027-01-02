@@ -29,26 +29,10 @@ _SAYS_NOTHING = frozenset(
 _OTHER_CARD = frozenset("ada sff blackwell maxq laptop mobile".split())
 """Words that make another card of one with the same number."""
 _OTHER_THING = _OTHER_CARD | frozenset(
-    "pro plus evo qvo elite ultra ti super xt xtx gre d rgb kit sodimm heatsink kühlkörper bundle recertified refurbished "
+    "pro plus evo qvo elite ultra ti super xt xtx gre server rgb kit sodimm heatsink kühlkörper bundle recertified refurbished "
     "renewed komplettsystem pc notebook core ryzen".split()
 )
 """Words in a product's name that the words it was searched by would have had too, were it what they meant."""
-
-
-def _words(name: str) -> frozenset[str]:
-    """The words that tell a part from others, sizes as 32gb, and 2x16GB as a kit of 32gb."""
-    text = name.lower().replace("_", " ")
-    for spelling, usual in _SPELLINGS:
-        text = re.sub(spelling, usual, text)
-    text = _PIECES_RE.sub(_pieces, text)
-    text = _SIZE_RE.sub(lambda m: f"{m[1]}{m[2][0]}b", text)
-    return frozenset(re.findall(r"[a-zäöüß0-9]+", text)) - _SAYS_NOTHING
-
-
-def _pieces(m: re.Match[str]) -> str:
-    count, size, unit = int(m[1]), int(m[2]), f"{m[3][0]}b"
-    kit = {1: "", 2: "kit "}.get(count, f"kit {count}pieces ")
-    return f"{kit}{count * size}{unit}"
 
 
 def found_what_was_meant(query: str, product: str) -> bool:
@@ -68,3 +52,19 @@ def same_part(part: str, query: str, product: str) -> bool:
     if card_model(part) and card_model(part) == card_model(query):
         return not left_out & _OTHER_CARD and not any(_IS_SIZE_RE.fullmatch(word) for word in left_out)
     return not left_out
+
+
+def _words(name: str) -> frozenset[str]:
+    """The words that tell a part from others, sizes as 32gb, and 2x16GB as a kit of 32gb."""
+    text = name.lower().replace("_", " ")
+    for spelling, usual in _SPELLINGS:
+        text = re.sub(spelling, usual, text)
+    text = _PIECES_RE.sub(_pieces, text)
+    text = _SIZE_RE.sub(lambda m: f"{m[1]}{m[2][0]}b", text)
+    return frozenset(re.findall(r"[a-zäöüß0-9]+", text)) - _SAYS_NOTHING
+
+
+def _pieces(m: re.Match[str]) -> str:
+    count, size, unit = int(m[1]), int(m[2]), f"{m[3][0]}b"
+    kit = {1: "", 2: "kit "}.get(count, f"kit {count}pieces ")
+    return f"{kit}{count * size}{unit}"

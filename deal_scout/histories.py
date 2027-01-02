@@ -8,6 +8,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from operator import itemgetter
 from pathlib import Path
 
 from deal_scout import names, scout
@@ -61,15 +62,17 @@ def read_kept(path: Path) -> dict[str, PriceHistory]:
 
 
 def look_up_kept(records: list[dict], query: str) -> scout.MarketData:
-    """Return what is kept of the product a part's name means, in Geizhals' place; the cheapest where it means several.
+    """Return what is kept of the product a part's name means, in Geizhals' place.
 
+    Where it means several, that is the cheapest offered one, or with none offered the one of the lowest year median.
     Of the records of one search, and of one product, the newest counts."""
     newest = {scout.GeizhalsCache.key(r["query"]): r for r in records}
     by_product = {r["product_id"]: r for r in sorted(newest.values(), key=lambda r: r["read_at"]) if is_usable(r)}
     fitting = [r for r in by_product.values() if names.same_part(query, r["query"], r["matched_product"])]
     if not fitting:
         return scout.MarketData(query=query, not_kept=True)
-    r = min(fitting, key=lambda r: (r["cheapest_new_eur"] is None, r["cheapest_new_eur"]))
+    offered = [r for r in fitting if r["cheapest_new_eur"] is not None]
+    r = min(offered, key=itemgetter("cheapest_new_eur")) if offered else min(fitting, key=itemgetter("year_median_eur"))
     day = r["read_at"][:10]
     return scout.MarketData(
         query=query,
