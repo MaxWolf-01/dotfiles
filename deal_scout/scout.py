@@ -384,9 +384,10 @@ class UsedCard:
 
 
 def used_card(record: dict) -> UsedCard | None:
-    """Return the used card a seen.jsonl record is an offer of; None for anything else and for what the triage skipped."""
+    """Return the used card a seen.jsonl record is an offer of; None for anything else and for what the triage skipped.
+
+    A record from before 2027-01-02 names no part, so its title counts, a skipped cooler's too."""
     price = _opt_decimal(record.get("price"))
-    # Records from before 2027-01-02 name no part.
     card = card_model(record.get("part", record["title"]))
     if record["site"] not in USED_SITES or ":gpu:" not in record["search"] or card is None or price is None or price <= 1:
         return None
@@ -399,6 +400,9 @@ def used_market(cards: dict[str, UsedCard], card: str | None, now: float, *, wit
         c.price for listing_id, c in cards.items()
         if c.card == card and listing_id != without and now - c.seen_at <= USED_DAYS * 86400
     ]
+    if prices:
+        # A box, a cooler or a fake that slipped through asks a fraction of what the card does.
+        prices = [p for p in prices if p >= statistics.median(prices) / 2]
     if card is None or len(prices) < USED_OFFERS_AT_LEAST:
         return None
     low, median, _ = statistics.quantiles(prices, n=4, method="inclusive")
@@ -447,6 +451,7 @@ def _remember(run: Run, evaluation: Evaluation) -> None:
     with run.seen_path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
     run.seen[listing.id] = listing.price
+    run.used_cards.pop(listing.id, None)
     if card := used_card(record):
         run.used_cards[listing.id] = card
 
@@ -552,7 +557,7 @@ def fetch_search_listings(search: Search, fetch: Fetch) -> tuple[list[Listing], 
             search,
             lambda n: _read_page(fetch, alternate_outlet_url(search.category, n), lambda html: parse_alternate_page(html, n)),
         )
-        wanted = [part.lower().split() for part in search.query.split(",")]
+        wanted = [words for part in search.query.split(",") if (words := part.lower().split())]
         return [x for x in listings if any(all(word in x.title.lower() for word in words) for words in wanted)], errors
     return _fetch_amazon_search(search, fetch)
 
@@ -804,7 +809,7 @@ For each listing, weigh all provided signals together:
 6. parts, for a whole PC: what each of its parts sells for, and their sum.
 
 Rules:
-- Where used_market is there, a used card sold on its own is judged by it first: one at or above its low is no deal, however far it is below the new price. Where it is null, too few used offers were seen; say so and judge carefully.
+- Where used_market is there, a used card sold on its own is judged by it first: one at or above its low is no deal, however far it is below the new price. Only a dealer's (seller_type commercial) may ask somewhat more than that, for the warranty. Where it is null, too few used offers were seen; say so and judge carefully.
 - A whole PC is a deal only when it costs clearly less than the sum of its parts, or less than its graphics card alone sells for used. The parts beside the card are priced new, so take off what their age costs, and count no part whose price is null.
 - Broken, defective, or parts-only items are NEVER deals.
 - Resale deals count too: a listing far under what the part actually sells for is a deal even if its price is above the buyer's personal budget.
@@ -851,7 +856,7 @@ Settle these first, in this order:
 5. next_price_eur: on Amazon, the lowest price the page names for the same item new from another seller ("Andere Verkäufer", "Neu (3) ab"); else null.
 
 Then judge:
-- Where used_market is there, a used graphics card sold on its own at or above its low is no deal, however far it is below the new price.
+- Where used_market is there, a used graphics card sold on its own at or above its low is no deal, however far it is below the new price; only a dealer's (seller_type commercial) may ask somewhat more, for the warranty.
 - Where parts is there, the offer is a whole PC: pieces is 1, and it is a deal only when it costs clearly less than the sum of its parts, whose others than the card are priced new, or less than its card alone sells for used. Check that the text and the pictures show the parts the list names.
 - Where price_is_for is "one" or "unclear", the price buys ONE piece. Compare it with the market price of one piece, not of the set: where the Geizhals match or the launch price is for a kit, divide it by the kit's pieces.
 - Broken, defective, untested or parts-only items are never deals, nor is a part the pictures show to be another, or a smaller, one than the title says.
@@ -1072,10 +1077,10 @@ def run_scout(
 ) -> RunReport:
     """Run all configured searches, judge unseen listings against Geizhals + notes, and mail deals once."""
     seen_path = state_dir / "seen.jsonl"
-    records = read_seen(seen_path)
+    latest = {r["id"]: r for r in read_seen(seen_path)}
     run = Run(
-        seen={r["id"]: _opt_decimal(r.get("price")) for r in records},
-        used_cards={r["id"]: card for r in records if (card := used_card(r))},
+        seen={r["id"]: _opt_decimal(r.get("price")) for r in latest.values()},
+        used_cards={r["id"]: card for r in latest.values() if (card := used_card(r))},
         seen_path=seen_path,
         cache=GeizhalsCache(state_dir / "geizhals-cache.json", persist=not dry_run),
         report=RunReport(searches=len(searches)),
@@ -1314,6 +1319,8 @@ def _second_look(run: Run, ev: Evaluation) -> None:
             pictures = Path(tmp)
             shown = _save_pictures(run.picture, page.pictures[:PICTURES_AT_MOST], pictures)
         prompt = json.dumps({
+            "site": listing.site,
+            "seller_type": listing.seller_type,
             "note": ev.search.note,
             "title": listing.title,
             "price_eur": _opt_float(listing.price),

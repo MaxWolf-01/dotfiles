@@ -170,7 +170,7 @@ _NEXT_DATA_RE = re.compile(
 
 
 def willhaben_search_url(query: str, category: str, page: int = 1) -> str:
-    """Build a Willhaben marketplace search URL for query, category (gpu/ssd/hdd/ram), and 1-based page."""
+    """Build a Willhaben marketplace search URL for query, category (a key of WILLHABEN_CATEGORIES), and 1-based page."""
     cat = category.strip().lower()
     if cat not in WILLHABEN_CATEGORIES:
         valid = ", ".join(sorted(WILLHABEN_CATEGORIES))
@@ -402,8 +402,8 @@ def parse_quoka_page(page_html: str) -> NumberedPage:
         return NumberedPage([], more=False)
     places = {ad: _clean_html(place) for ad, place in _QUOKA_PLACE_RE.findall(page_html)}
     try:
-        items = [item for item in _quoka_data(page_html, "ItemList")["itemListElement"] if "offers" in item]
-        listings = [_quoka_listing(item, places) for item in items]
+        items = _quoka_data(page_html, "ItemList")["itemListElement"]
+        listings = [_quoka_listing(item, places) for item in items if "offers" in item]
     except (KeyError, TypeError) as e:
         raise ParseError(f"Quoka search page is not laid out as expected: {type(e).__name__} {e}") from None
     return NumberedPage(listings, more=len(items) >= QUOKA_PAGE_SIZE)
@@ -428,9 +428,13 @@ def parse_quoka_offer(page_html: str) -> OfferPage:
     text, place = _QUOKA_TEXT_RE.search(page_html), _QUOKA_OFFER_PLACE_RE.search(page_html)
     if not text or "name" not in product:
         raise ParseError("Quoka offer page has no title or no text")
+    try:
+        pictures = [image["contentUrl"] for image in product.get("image") or []]
+    except (KeyError, TypeError) as e:
+        raise ParseError(f"Quoka offer page is not laid out as expected: {type(e).__name__} {e}") from None
     return OfferPage(
         text=f"{_clean_html(product['name'])}\n{_clean_html(text.group(1))}",
-        pictures=[image["contentUrl"] for image in product.get("image") or []],
+        pictures=pictures,
         ships=False,
         place=" ".join(_clean_html(part) for part in place.groups()) if place else "",
         country="Deutschland",
@@ -600,10 +604,10 @@ def parse_geizhals_history(page_html: str) -> PriceHistory:
 
 # --- graphics card models
 
-_CARD_RE = re.compile(r"\b(rtx|gtx|rx)[\s-]*(\d{4})\s*(ti\s*super|ti|super|xtx|xt|gre|d)?\b", re.IGNORECASE)
+_CARD_RE = re.compile(r"\b(rtx|gtx|rx)[\s-]*(\d{4})\s*(ti)?\s*(super|xtx|xt|gre|d)?\b", re.IGNORECASE)
 
 
 def card_model(text: str) -> str | None:
     """Return the first graphics card a text names, without its maker: "ASUS ROG RTX4090 OC" is an "rtx 4090"."""
     m = _CARD_RE.search(text)
-    return " ".join(part.lower() for part in " ".join(filter(None, m.groups())).split()) if m else None
+    return " ".join(filter(None, m.groups())).lower() if m else None
