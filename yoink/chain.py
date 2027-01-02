@@ -41,6 +41,9 @@ HOME_HOSTS = frozenset({"pc", "xmg19"})
 DEFAULT_HOME_INTERVAL = 60.0
 """Minimum seconds between home requests to the same site."""
 FETCH_TIMEOUT = 60.0
+# Geizhals' price history draws itself after the load: absent at 0 ms, there at 4000. Olostep took over 60 s for some pages.
+RENDER_WAIT_MS = 4000
+RENDER_TIMEOUT = 120.0
 OLOSTEP_URL = "https://api.olostep.com/v1/scrapes"
 DEFUDDLE_MD_URL = "https://defuddle.md/"
 """Hosted Defuddle service tried last by `yoink read` once every fetcher before it has refused."""
@@ -387,8 +390,12 @@ def fetch_olostep(
     *,
     endpoint: str | None = None,
     country: str | None = None,
+    wait_ms: int = 0,
+    timeout: float = FETCH_TIMEOUT,
 ) -> Page | Refusal:
-    """Fetch url through Olostep's scrape API (`POST /v1/scrapes` with `formats: ["html"]`)."""
+    """Fetch url through Olostep's scrape API (`POST /v1/scrapes` with `formats: ["html"]`).
+
+    wait_ms is how long Olostep's browser runs the page's scripts before it takes the HTML."""
     key, why = olostep_key()
     if not key:
         return Refusal("olostep", why)
@@ -396,6 +403,8 @@ def fetch_olostep(
     body_obj: dict[str, object] = {"url_to_scrape": url, "formats": ["html"]}
     if country:
         body_obj["country"] = country
+    if wait_ms:
+        body_obj["wait_before_scraping"] = wait_ms
     payload = json.dumps(body_obj).encode("utf-8")
     req = urllib.request.Request(
         target,
@@ -408,7 +417,7 @@ def fetch_olostep(
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as e:
         return Refusal("olostep", f"olostep HTTP {e.code} {e.reason}")
