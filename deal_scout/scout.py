@@ -827,7 +827,7 @@ TRIAGE_PC_SCHEMA["properties"]["items"]["items"]["properties"]["other_parts"] = 
 JUDGE_SYSTEM = """You judge whether hardware listings in Austria/Germany are genuinely great deals.
 
 For each listing, weigh all provided signals together:
-1. Cheapest new price of the same part on Geizhals (and whether it is in stock): today's, or that of the day cheapest_new_read_on gives, which may have moved since.
+1. Cheapest new price of the same part on Geizhals today (and whether it is in stock).
 2. Geizhals 1-year price history: low, median, and high, of the year up to year_read_on where that is given.
 3. Launch price (MSRP) where known, plus what comparable current parts cost and how their prices move.
 4. The buyer's plain-words note on budget and what counts as a great deal.
@@ -841,10 +841,14 @@ Rules:
 - Resale deals count too: a listing far under what the part actually sells for is a deal even if its price is above the buyer's personal budget.
 - Keep false alarms low: ordinary used prices (e.g. 10-20% off new) are NOT deals. Mark deal=true only when the price is clearly compelling versus the market and note.
 - Check whether the Geizhals match actually matches the listing's part (same capacity/VRAM/tier); if Geizhals matched a wrong variant or found nothing, say so and judge carefully from known market prices.
-- Where geizhals.not_kept is true, no Geizhals price of the part is known. Say so in the reason, and judge carefully without one.
 - Write reason in one or two concise sentences citing the listing price and the market prices it was judged against.
 
 Return a verdict for every input listing ID."""
+
+KEPT_PRICES = """
+
+Geizhals is no longer asked. Its prices here were kept earlier: cheapest_new_eur and in_stock are those of the day cheapest_new_read_on, not today's, and may have moved since. Where not_kept is true, no Geizhals price of the part is known; say so in the reason, and weigh the other signals."""
+"""What the judge is told beside JUDGE_SYSTEM once the prices are the kept ones."""
 
 JUDGE_SCHEMA = {
     "title": "DealScoutVerdicts",
@@ -1298,7 +1302,7 @@ def _lookup_and_judge_batch(run: Run, search: Search, batch: list[Candidate], *,
     }, ensure_ascii=False)
     try:
         with run.timed("model"):
-            out, cost = run.judge(JUDGE_SYSTEM, prompt, JUDGE_SCHEMA, None)
+            out, cost = run.judge(JUDGE_SYSTEM + (KEPT_PRICES if run.look_up_kept else ""), prompt, JUDGE_SCHEMA, None)
     except JudgeError as e:
         report.errors.append(f"{search.name}: judge failed: {e}")
         return
