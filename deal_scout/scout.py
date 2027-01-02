@@ -112,7 +112,7 @@ class FetchError(RuntimeError):
 
 
 class Refused(FetchError):
-    """The site turned the one asking away, by a ban, a challenge page or a plain no."""
+    """Geizhals turned this host's own address away, by a ban, a challenge page or a plain no."""
 
 
 class BudgetSpent(Exception):
@@ -166,7 +166,7 @@ class MarketData:
     """The day the year's prices were read, where they come from the kept histories."""
     error: str | None = None
     refused: bool = False
-    """Geizhals turned this host away, so asking again is no use and the offer is judged without what is missing."""
+    """Asking again is no use, so the offer is judged without what is missing."""
 
     def to_cache(self, fetched_at: float) -> dict:
         return {
@@ -536,7 +536,7 @@ def _yoink(bin_dir: Path, url: str, *flags: str) -> bytes:
     if r.returncode != 0:
         err = r.stderr.decode("utf-8", "replace").strip()
         tail = err.splitlines()[-1] if err else f"exited {r.returncode}"
-        raise (Refused if REFUSED_RE.search(tail) else FetchError)(f"yoink fetch failed for {url}: {tail}")
+        raise FetchError(f"yoink fetch failed for {url}: {tail}")
     return r.stdout
 
 
@@ -717,7 +717,7 @@ def page_memo(fetch: Fetch) -> Callable:
 
 
 def until_refused(fetch: Fetch) -> Fetch:
-    """Return fetch for the pages of one site, which asks it nothing more once it has turned this host away."""
+    """Return fetch for Geizhals' pages from this host, which asks for nothing more once it was turned away."""
     refusal: Refused | None = None
 
     def ask(url: str, render: bool = False) -> str:
@@ -726,9 +726,11 @@ def until_refused(fetch: Fetch) -> Fetch:
             raise refusal
         try:
             return fetch(url, render)
-        except Refused as e:
-            refusal = e
-            raise
+        except FetchError as e:
+            if not REFUSED_RE.search(str(e)):
+                raise
+            refusal = Refused(str(e))
+            raise refusal from None
 
     return ask
 
@@ -1274,7 +1276,7 @@ def _look_up(run: Run, queries: list[str], asks: int) -> dict[str, MarketData]:
             run.asks[key] += 1
             run.report.lookups[key] = market.error
             markets[key] = market
-            if run.at_home and market.refused and run.report.refused is None:
+            if market.refused and run.report.refused is None:
                 run.report.refused = market.error
             if not market.error:
                 run.cache.put(query, market, run.now())
@@ -1287,7 +1289,7 @@ def _lookup_and_judge_batch(run: Run, search: Search, batch: list[Candidate], *,
     enriched: list[tuple[Candidate, MarketData, UsedMarket | None, list[Part]]] = []
     for candidate in batch:
         market, *others = (markets[run.cache.key(query)] for query in (candidate.geizhals_query, *candidate.other_parts))
-        if all(m.error is None or (run.at_home and m.refused) for m in (market, *others)):
+        if all(m.error is None or m.refused for m in (market, *others)):
             used = None
             if search.category in ("gpu", "pc"):
                 used = used_market(

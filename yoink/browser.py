@@ -140,7 +140,9 @@ class _Tab:
         if message["method"] == "Page.loadEventFired":
             self.loaded = True
         elif message["method"] == "Network.responseReceived" and params["type"] == "Document" and params.get("frameId") == self.frame:
-            self.document = params["response"]
+            # A refusal stands, whatever its challenge page goes on to load.
+            if self.document.get("status", 0) < 400:
+                self.document = params["response"]
 
     def _ended(self) -> None:
         self.browser.wait()
