@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
+import itertools
 import json
 import math
 import os
 import queue
 import shutil
+import statistics
 import subprocess
 import tempfile
 import threading
@@ -22,24 +25,40 @@ from decimal import Decimal
 from pathlib import Path
 
 from deal_scout.parsers import (
+    ALTERNATE_CATEGORIES,
+    QUOKA_CATEGORIES,
     WILLHABEN_CATEGORIES,
     Listing,
+    NumberedPage,
     OfferPage,
     ParseError,
+    alternate_outlet_url,
     amazon_search_url,
+    card_model,
     geizhals_history_url,
     geizhals_search_url,
+    parse_alternate_offer,
+    parse_alternate_page,
     parse_amazon_offer,
     parse_amazon_page,
     parse_geizhals_history,
     parse_geizhals_product,
     parse_geizhals_search,
+    parse_quoka_offer,
+    parse_quoka_page,
     parse_willhaben_offer,
     parse_willhaben_page,
+    quoka_search_url,
     willhaben_search_url,
 )
 
-SITES = frozenset({"willhaben", "amazon"})
+SITE_CATEGORIES: dict[str, dict[str, str] | None] = {
+    "willhaben": WILLHABEN_CATEGORIES,
+    "quoka": QUOKA_CATEGORIES,
+    "alternate": ALTERNATE_CATEGORIES,
+    "amazon": None,
+}
+"""The sites a search may name, each with the categories it can be asked for; Amazon takes any."""
 AMAZON_DEFAULT_MAX_PAGES = 3
 GEIZHALS_CACHE_TTL = 24 * 3600
 GEIZHALS_OLOSTEP_UNTIL = dt.date(2027, 1, 16)
@@ -57,10 +76,22 @@ A lost offer stays unseen, so an outage that small runs let pass reaches the cou
 TRIAGE_BATCH_SIZE = 15
 JUDGE_BATCH_SIZE = 10
 DEFAULT_MODEL = "haiku"
+USED_SITES = frozenset({"willhaben", "quoka"})
+"""Where people sell what they have used; the outlet and Amazon sell at prices near the new one."""
+USED_DAYS = 60
+USED_OFFERS_AT_LEAST = 3
+"""Fewer used offers of a card than this say nothing about its price."""
+OLD_PRICE_RATIO = Decimal("0.6")
+"""An Amazon seller at or below this part of the next price has probably left an old price standing."""
 PICTURES_AT_MOST = 8
 YOINK_TIMEOUT = 300
 """Seconds one fetch may take: yoink waits for the site's turn, which the paging of searches may hold twice."""
-OFFER_PARSERS = {"willhaben": parse_willhaben_offer, "amazon": parse_amazon_offer}
+OFFER_PARSERS = {
+    "willhaben": parse_willhaben_offer,
+    "quoka": parse_quoka_offer,
+    "alternate": parse_alternate_offer,
+    "amazon": parse_amazon_offer,
+}
 
 
 class BadConfig(ValueError):
@@ -153,6 +184,26 @@ class MarketData:
         )
 
 
+@dataclass(frozen=True)
+class UsedMarket:
+    """What a graphics card is offered for used, by the offers seen in the last USED_DAYS."""
+
+    card: str
+    offers: int
+    low: Decimal
+    """A quarter of the offers are at or below this."""
+    median: Decimal
+
+
+@dataclass(frozen=True)
+class Part:
+    """One part of a whole PC and what it sells for."""
+
+    name: str
+    price: Decimal | None
+    basis: str
+
+
 @dataclass
 class Evaluation:
     search: Search
@@ -162,11 +213,16 @@ class Evaluation:
     part_name: str = ""
     msrp: Decimal | None = None
     market: MarketData | None = None
+    used: UsedMarket | None = None
+    parts: list[Part] = field(default_factory=list)
+    """What a whole PC is made of; empty for a single part."""
     previous_price: Decimal | None = None
     handover: str = ""
     """How the offer reaches max, from the second look."""
     price_note: str = ""
-    """Says so where the price may be for one piece of several."""
+    """Says so where the price may be for one piece of several, or an old one."""
+    terms: dict[str, str] = field(default_factory=dict)
+    """Shipping, seller and buyer protection, as the mail names them."""
     delivered: bool | None = None
 
 
@@ -211,6 +267,8 @@ class Candidate:
     part_name: str
     geizhals_query: str
     msrp: Decimal | None
+    other_parts: tuple[str, ...] = ()
+    """Geizhals queries for what a whole PC holds beside its card."""
 
 
 @dataclass(frozen=True)
@@ -218,6 +276,7 @@ class Run:
     """What every step of one run shares."""
 
     seen: dict[str, Decimal | None]
+    used_cards: dict[str, UsedCard]
     seen_path: Path
     cache: GeizhalsCache
     report: RunReport
@@ -277,8 +336,8 @@ def read_config(path: Path) -> Config:
         query = entry.get("query")
         category = entry.get("category")
         note = entry.get("note")
-        if not isinstance(site, str) or site.strip().lower() not in SITES:
-            raise BadConfig(f"{path}: search {i} site must be 'willhaben' or 'amazon', got {site!r}")
+        if not isinstance(site, str) or site.strip().lower() not in SITE_CATEGORIES:
+            raise BadConfig(f"{path}: search {i} site must be one of {', '.join(SITE_CATEGORIES)}, got {site!r}")
         if not isinstance(query, str) or not query.strip():
             raise BadConfig(f"{path}: search {i} needs a non-empty query")
         if not isinstance(category, str) or not category.strip():
@@ -291,9 +350,10 @@ def read_config(path: Path) -> Config:
                 raise BadConfig(f"{path}: search {i} max_pages must be a positive integer, got {max_pages!r}")
         site_norm = site.strip().lower()
         cat_clean = category.strip().lower()
-        if site_norm == "willhaben" and cat_clean not in WILLHABEN_CATEGORIES:
-            valid = ", ".join(sorted(WILLHABEN_CATEGORIES))
-            raise BadConfig(f"{path}: search {i} unknown Willhaben category {category!r} (expected one of: {valid})")
+        categories = SITE_CATEGORIES[site_norm]
+        if categories is not None and cat_clean not in categories:
+            valid = ", ".join(sorted(categories))
+            raise BadConfig(f"{path}: search {i} unknown {site_norm} category {category!r} (expected one of: {valid})")
         query_clean = query.strip()
         searches.append(Search(
             name=f"{site_norm}:{cat_clean}:{query_clean}",
@@ -309,18 +369,48 @@ def read_config(path: Path) -> Config:
 # --- state persistence
 
 
-def load_seen(path: Path) -> dict[str, Decimal | None]:
-    """Return each seen listing ID mapped to its last recorded price in seen.jsonl."""
-    seen: dict[str, Decimal | None] = {}
+def read_seen(path: Path) -> list[dict]:
+    """Return the records of seen.jsonl, oldest first."""
     if not path.is_file():
-        return seen
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        rec = json.loads(line)
-        if isinstance(rec, dict) and isinstance(rec.get("id"), str):
-            seen[rec["id"]] = _opt_decimal(rec.get("price"))
-    return seen
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+@dataclass(frozen=True)
+class UsedCard:
+    card: str
+    price: Decimal
+    seen_at: float
+
+
+def used_card(record: dict) -> UsedCard | None:
+    """Return the used card a seen.jsonl record is an offer of; None for anything else and for what the triage skipped."""
+    price = _opt_decimal(record.get("price"))
+    # Records from before 2027-01-02 name no part.
+    card = card_model(record.get("part", record["title"]))
+    if record["site"] not in USED_SITES or ":gpu:" not in record["search"] or card is None or price is None or price <= 1:
+        return None
+    return UsedCard(card, price, dt.datetime.fromisoformat(record["seen_at"]).timestamp())
+
+
+def used_market(cards: dict[str, UsedCard], card: str | None, now: float, *, without: str) -> UsedMarket | None:
+    """Return what a card is offered for used, leaving out the offer that is to be judged by it."""
+    prices = [
+        c.price for listing_id, c in cards.items()
+        if c.card == card and listing_id != without and now - c.seen_at <= USED_DAYS * 86400
+    ]
+    if card is None or len(prices) < USED_OFFERS_AT_LEAST:
+        return None
+    low, median, _ = statistics.quantiles(prices, n=4, method="inclusive")
+    return UsedMarket(card, len(prices), low.quantize(Decimal(1)), median.quantize(Decimal(1)))
+
+
+def value_parts(used: UsedMarket | None, card: MarketData, others: list[MarketData]) -> list[Part]:
+    """Price a whole PC's parts: its card as it sells used where that is known, the others as they cost new."""
+    priced = [Part(m.product_name or m.query, m.cheapest_new, "cheapest new") for m in (card, *others)]
+    if used:
+        priced[0] = Part(used.card, used.median, f"median of {used.offers} used offers")
+    return priced
 
 
 def should_evaluate(listing: Listing, seen: dict[str, Decimal | None]) -> bool:
@@ -337,23 +427,28 @@ def should_evaluate(listing: Listing, seen: dict[str, Decimal | None]) -> bool:
     return (prev - listing.price) >= threshold
 
 
-def append_seen(path: Path, evaluation: Evaluation, seen_at: str) -> None:
-    """Append one processed listing to seen.jsonl."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _remember(run: Run, evaluation: Evaluation) -> None:
+    """Keep a processed listing in seen.jsonl and in what this run knows."""
+    listing = evaluation.listing
+    run.seen_path.parent.mkdir(parents=True, exist_ok=True)
     record = {
-        "id": evaluation.listing.id,
-        "seen_at": seen_at,
+        "id": listing.id,
+        "seen_at": _iso_now(run.now()),
         "search": evaluation.search.name,
-        "site": evaluation.listing.site,
-        "title": evaluation.listing.title,
-        "price": _opt_float(evaluation.listing.price),
-        "url": evaluation.listing.url,
+        "site": listing.site,
+        "title": listing.title,
+        "part": evaluation.part_name,
+        "price": _opt_float(listing.price),
+        "url": listing.url,
         "deal": evaluation.deal,
         "mailed": evaluation.delivered,
         "reason": evaluation.reason,
     }
-    with path.open("a", encoding="utf-8") as f:
+    with run.seen_path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    run.seen[listing.id] = listing.price
+    if card := used_card(record):
+        run.used_cards[listing.id] = card
 
 
 class GeizhalsCache:
@@ -448,7 +543,30 @@ def fetch_search_listings(search: Search, fetch: Fetch) -> tuple[list[Listing], 
     """Fetch result pages for one search; return deduplicated listings collected so far and any errors."""
     if search.site == "willhaben":
         return _fetch_willhaben_search(search, fetch)
+    if search.site == "quoka":
+        return _fetch_numbered_pages(
+            search, lambda n: _read_page(fetch, quoka_search_url(search.query, search.category, n), parse_quoka_page)
+        )
+    if search.site == "alternate":
+        listings, errors = _fetch_numbered_pages(
+            search,
+            lambda n: _read_page(fetch, alternate_outlet_url(search.category, n), lambda html: parse_alternate_page(html, n)),
+        )
+        wanted = [part.lower().split() for part in search.query.split(",")]
+        return [x for x in listings if any(all(word in x.title.lower() for word in words) for words in wanted)], errors
     return _fetch_amazon_search(search, fetch)
+
+
+def _fetch_numbered_pages(search: Search, read_page: Callable[[int], NumberedPage]) -> tuple[list[Listing], list[str]]:
+    listings: dict[str, Listing] = {}
+    for n in itertools.count(1):
+        try:
+            page = read_page(n)
+        except (FetchError, ParseError) as e:
+            return list(listings.values()), [f"{search.name}: page {n} failed: {e}"]
+        listings |= {item.id: item for item in page.listings}
+        if not page.more or n == search.max_pages:
+            return list(listings.values()), []
 
 
 def _fetch_willhaben_search(search: Search, fetch: Fetch) -> tuple[list[Listing], list[str]]:
@@ -628,6 +746,7 @@ TRIAGE_SYSTEM = """You triage hardware marketplace listings for a deal scout in 
 
 For each listing in the JSON input, decide whether it is a valid, working standalone hardware part matching the search category:
 - Set skip=true for broken, defective, untested, or parts-only listings ("defekt", "für Bastler", "kein Bild", "kaputt", "nicht getestet", "Ersatzteil", artifacting, broken pins/fans). Broken parts are strictly excluded.
+- Set skip=true for ads that look for a part instead of offering one ("Suche", "Ankauf"), and for likely fraud: an ad that steers the buyer to WhatsApp, e-mail or a phone number abroad, or offers a brand-new card at a fraction of its price.
 - Set skip=true for items that are not a standalone part of the search category (whole PCs, laptops, empty boxes/OVP only, cables, adapters, coolers, waterblocks alone, gift cards).
 - Set skip=true when price_eur is null or <= 1 (placeholder prices like €1 "Mach ein Angebot").
 - Otherwise set skip=false, identify the exact hardware model in part_name, write a concise Geizhals.at search query in geizhals_query (brand + model + capacity/VRAM, no fluff), and provide the launch price (MSRP) in EUR in msrp_eur if you know it reliably (otherwise null).
@@ -659,6 +778,21 @@ TRIAGE_SCHEMA = {
     },
 }
 
+TRIAGE_PC_SYSTEM = """You triage marketplace listings of whole PCs for a deal scout in Austria/Germany, which looks for a PC that costs less than its parts sell for.
+
+For each listing in the JSON input:
+- Set skip=true unless it is a complete, working desktop PC whose title or text names an RTX 3090, 4090 or 5090 built into it. A notebook, a PC without its graphics card, one with another card, and a broken or untested one are skipped.
+- Set skip=true when price_eur is null or <= 1, for ads that look for a PC, and for likely fraud (an ad that steers the buyer to WhatsApp, e-mail or a phone number abroad).
+- Otherwise set skip=false, name the graphics card in part_name ("RTX 4090") and search Geizhals.at for it in geizhals_query. In other_parts give one Geizhals.at search query each for the processor, the memory (with its size and type) and the SSD, as far as the listing names them exactly; leave out what it does not. msrp_eur is null.
+
+Return an item for every input listing ID."""
+
+TRIAGE_PC_SCHEMA = copy.deepcopy(TRIAGE_SCHEMA)
+TRIAGE_PC_SCHEMA["properties"]["items"]["items"]["required"].append("other_parts")
+TRIAGE_PC_SCHEMA["properties"]["items"]["items"]["properties"]["other_parts"] = {
+    "type": "array", "maxItems": 3, "items": {"type": "string"},
+}
+
 JUDGE_SYSTEM = """You judge whether hardware listings in Austria/Germany are genuinely great deals.
 
 For each listing, weigh all provided signals together:
@@ -666,8 +800,12 @@ For each listing, weigh all provided signals together:
 2. Geizhals 1-year price history: low, median, and high.
 3. Launch price (MSRP) where known, plus what comparable current parts cost and how their prices move.
 4. The buyer's plain-words note on budget and what counts as a great deal.
+5. used_market, for a graphics card: what the same card is offered for used, by the offers seen lately (low: a quarter of them ask this or less).
+6. parts, for a whole PC: what each of its parts sells for, and their sum.
 
 Rules:
+- Where used_market is there, a used card is judged by it first: one at or above its low is no deal, however far it is below the new price. Where it is null, too few used offers were seen; say so and judge carefully.
+- A whole PC is a deal only when it costs clearly less than the sum of its parts, or less than its graphics card alone sells for used. The parts beside the card are priced new, so take off what their age costs, and count no part whose price is null.
 - Broken, defective, or parts-only items are NEVER deals.
 - Resale deals count too: a listing far under what the part actually sells for is a deal even if its price is above the buyer's personal budget.
 - Keep false alarms low: ordinary used prices (e.g. 10-20% off new) are NOT deals. Mark deal=true only when the price is clearly compelling versus the market and note.
@@ -709,7 +847,12 @@ Settle these first, in this order:
 2. price_is_for: "all" only where the offer says that the price is for all pieces together, or there is one piece; "one" where it says the price is per piece ("pro Stück", "je", "each"); "unclear" where there are several pieces and it does not say. "4 Riegel á 32 GB" gives the size of each piece and says nothing about the price, so it is "unclear".
 3. ships: "yes" where the text says the seller ships ("Versand möglich", "Versand nur über PayLivery"), "no" where it says they do not at all ("nur Abholung", "kein Versand"), else "unsaid".
 
+4. sold_by: on Amazon, the name of who sells it ("Verkäufer", "Verkauf durch"), "Amazon" for Amazon itself; empty where the page does not say, and on every other site.
+5. next_price_eur: on Amazon, the lowest price the page names for the same item new from another seller ("Andere Verkäufer", "Neu (3) ab"); else null.
+
 Then judge:
+- Where used_market is there, a used graphics card at or above its low is no deal, however far it is below the new price.
+- Where parts is there, the offer is a whole PC: pieces is 1, and it is a deal only when it costs clearly less than the sum of its parts, whose others than the card are priced new, or less than its card alone sells for used. Check that the text and the pictures show the parts the list names.
 - Where price_is_for is "one" or "unclear", the price buys ONE piece. Compare it with the market price of one piece, not of the set: where the Geizhals match or the launch price is for a kit, divide it by the kit's pieces.
 - Broken, defective, untested or parts-only items are never deals, nor is a part the pictures show to be another, or a smaller, one than the title says.
 - deal=true only when the price is clearly compelling versus the market and the buyer's note; an ordinary used price (10-20% off new) is not. A resale bargain counts, even above the buyer's own budget.
@@ -719,11 +862,13 @@ LOOK_SCHEMA = {
     "title": "DealScoutSecondLook",
     "type": "object",
     "additionalProperties": False,
-    "required": ["pieces", "price_is_for", "ships", "reason", "deal"],
+    "required": ["pieces", "price_is_for", "ships", "sold_by", "next_price_eur", "reason", "deal"],
     "properties": {
         "pieces": {"type": "integer", "minimum": 1},
         "price_is_for": {"enum": ["all", "one", "unclear"]},
         "ships": {"enum": ["yes", "no", "unsaid"]},
+        "sold_by": {"type": "string"},
+        "next_price_eur": {"type": ["number", "null"]},
         "reason": {"type": "string"},
         "deal": {"type": "boolean"},
     },
@@ -800,6 +945,23 @@ def _market_payload(market: MarketData) -> dict:
     }
 
 
+def _used_payload(used: UsedMarket | None) -> dict | None:
+    return used and {
+        "card": used.card, "offers": used.offers, "low_eur": _opt_float(used.low), "median_eur": _opt_float(used.median)
+    }
+
+
+def _parts_payload(parts: list[Part]) -> dict:
+    return {
+        "parts": [{"part": p.name, "price_eur": _opt_float(p.price), "basis": p.basis} for p in parts],
+        "parts_sum_eur": _opt_float(parts_sum(parts)),
+    }
+
+
+def parts_sum(parts: list[Part]) -> Decimal:
+    return sum((p.price for p in parts if p.price is not None), Decimal(0))
+
+
 # --- alert emails
 
 
@@ -830,12 +992,22 @@ def format_deal_email(ev: Evaluation) -> tuple[str, str]:
         f"Price: {price_line} ({', '.join(where_parts)})",
         *([f"Mind: {ev.price_note}"] if ev.price_note else []),
         f"Handover: {ev.handover}",
+        *(f"{label}: {text}" for label, text in ev.terms.items()),
         f"Link: {ev.listing.url}",
         "",
         f"Reason: {ev.reason}",
         "",
         "Judged against:",
     ]
+    if ev.used:
+        lines.append(
+            f"- Used {ev.used.card.upper()}: half of {ev.used.offers} offers of the last {USED_DAYS} days ask "
+            f"{format_eur(ev.used.median)} or less, a quarter {format_eur(ev.used.low)} or less"
+        )
+    for part in ev.parts:
+        lines.append(f"- Part: {part.name}, {format_eur(part.price)} ({part.basis})")
+    if ev.parts:
+        lines.append(f"- Its parts together: {format_eur(parts_sum(ev.parts))}")
     m = ev.market
     if m and m.error:
         lines.append(f"- Geizhals lookup error: {m.error}")
@@ -900,8 +1072,10 @@ def run_scout(
 ) -> RunReport:
     """Run all configured searches, judge unseen listings against Geizhals + notes, and mail deals once."""
     seen_path = state_dir / "seen.jsonl"
+    records = read_seen(seen_path)
     run = Run(
-        seen=load_seen(seen_path),
+        seen={r["id"]: _opt_decimal(r.get("price")) for r in records},
+        used_cards={r["id"]: card for r in records if (card := used_card(r))},
         seen_path=seen_path,
         cache=GeizhalsCache(state_dir / "geizhals-cache.json", persist=not dry_run),
         report=RunReport(searches=len(searches)),
@@ -977,9 +1151,10 @@ def _triage_batch(run: Run, search: Search, batch: list[tuple[Listing, Decimal |
         "note": search.note,
         "listings": [_listing_payload(item) for item, _ in batch],
     }, ensure_ascii=False)
+    system, schema = (TRIAGE_PC_SYSTEM, TRIAGE_PC_SCHEMA) if search.category == "pc" else (TRIAGE_SYSTEM, TRIAGE_SCHEMA)
     try:
         with run.timed("model"):
-            out, cost = run.judge(TRIAGE_SYSTEM, prompt, TRIAGE_SCHEMA, None)
+            out, cost = run.judge(system, prompt, schema, None)
     except JudgeError as e:
         report.errors.append(f"{search.name}: triage failed: {e}")
         return []
@@ -1002,8 +1177,7 @@ def _triage_batch(run: Run, search: Search, batch: list[tuple[Listing, Decimal |
             )
             report.evaluations.append(ev)
             if not run.dry_run:
-                append_seen(run.seen_path, ev, _iso_now(run.now()))
-                run.seen[item.id] = item.price
+                _remember(run, ev)
         else:
             candidates.append(Candidate(
                 listing=item,
@@ -1011,6 +1185,7 @@ def _triage_batch(run: Run, search: Search, batch: list[tuple[Listing, Decimal |
                 part_name=str(triage.get("part_name") or item.title).strip(),
                 geizhals_query=str(triage.get("geizhals_query") or item.title).strip(),
                 msrp=_opt_decimal(triage.get("msrp_eur")),
+                other_parts=tuple(triage.get("other_parts") or ()),
             ))
     return candidates
 
@@ -1042,12 +1217,18 @@ def _look_up(run: Run, queries: list[str], asks: int) -> dict[str, MarketData]:
 
 def _lookup_and_judge_batch(run: Run, search: Search, batch: list[Candidate], *, asks: int) -> None:
     report = run.report
-    markets = _look_up(run, [c.geizhals_query for c in batch], asks)
-    enriched: list[tuple[Candidate, MarketData]] = []
+    markets = _look_up(run, [query for c in batch for query in (c.geizhals_query, *c.other_parts)], asks)
+    enriched: list[tuple[Candidate, MarketData, UsedMarket | None, list[Part]]] = []
     for candidate in batch:
-        market = markets[run.cache.key(candidate.geizhals_query)]
-        if not market.error:
-            enriched.append((candidate, market))
+        market, *others = (markets[run.cache.key(query)] for query in (candidate.geizhals_query, *candidate.other_parts))
+        if not any(m.error for m in (market, *others)):
+            used = None
+            if search.category in ("gpu", "pc"):
+                used = used_market(
+                    run.used_cards, card_model(candidate.part_name), run.now(), without=candidate.listing.id
+                )
+            parts = value_parts(used, market, others) if search.category == "pc" else []
+            enriched.append((candidate, market, used, parts))
         elif asks == 1:
             run.held.append((search, candidate))
 
@@ -1066,8 +1247,10 @@ def _lookup_and_judge_batch(run: Run, search: Search, batch: list[Candidate], *,
                 "part_name": c.part_name,
                 "msrp_eur": _opt_float(c.msrp),
                 "geizhals": _market_payload(market),
+                **({"used_market": _used_payload(used)} if search.category in ("gpu", "pc") else {}),
+                **(_parts_payload(parts) if parts else {}),
             }
-            for c, market in enriched
+            for c, market, used, parts in enriched
         ],
     }, ensure_ascii=False)
     try:
@@ -1079,7 +1262,7 @@ def _lookup_and_judge_batch(run: Run, search: Search, batch: list[Candidate], *,
     report.cost_usd += cost
     returned = {str(x["id"]): x for x in out.get("verdicts", []) if isinstance(x, dict) and "id" in x}
 
-    for c, market in enriched:
+    for c, market, used, parts in enriched:
         item = c.listing
         verdict = returned.get(item.id)
         if verdict is None:
@@ -1094,6 +1277,8 @@ def _lookup_and_judge_batch(run: Run, search: Search, batch: list[Candidate], *,
             part_name=c.part_name,
             msrp=final_msrp if final_msrp is not None else c.msrp,
             market=market,
+            used=used,
+            parts=parts,
             previous_price=c.previous_price,
         )
         if ev.deal:
@@ -1117,8 +1302,7 @@ def _lookup_and_judge_batch(run: Run, search: Search, batch: list[Candidate], *,
             if not ev.delivered:
                 report.errors.append(f"{item.id}: deal email was not delivered")
                 continue
-        append_seen(run.seen_path, ev, _iso_now(run.now()))
-        run.seen[item.id] = item.price
+        _remember(run, ev)
 
 
 def _second_look(run: Run, ev: Evaluation) -> None:
@@ -1139,6 +1323,8 @@ def _second_look(run: Run, ev: Evaluation) -> None:
             "part_name": ev.part_name,
             "msrp_eur": _opt_float(ev.msrp),
             "geizhals": _market_payload(market) if market else None,
+            **({"used_market": _used_payload(ev.used)} if ev.used else {}),
+            **(_parts_payload(ev.parts) if ev.parts else {}),
             "first_look": ev.reason,
         }, ensure_ascii=False)
         with run.timed("model"):
@@ -1146,16 +1332,34 @@ def _second_look(run: Run, ev: Evaluation) -> None:
     run.report.cost_usd += cost
 
     handover = reach(page, seen["ships"], run.pickup_postcodes)
-    ev.handover = handover or f"only in person, in {page.postcode} {page.place}"
+    ev.handover = handover or f"only in person, in {f'{page.postcode} {page.place}'.strip()}"
+    ev.terms = terms(listing, page, handover or "", seen["sold_by"].strip())
     ev.deal = seen["deal"] and handover is not None
     ev.reason = seen["reason"].strip()
     if handover is None:
         ev.reason = f"To be fetched {ev.handover}. {ev.reason}"
+    notes = []
     if seen["pieces"] > 1 and seen["price_is_for"] != "all":
         verb = "is" if seen["price_is_for"] == "one" else "may be"
-        ev.price_note = (
-            f"the price {verb} for one piece of {seen['pieces']}; judged as {format_eur(listing.price)} a piece"
+        notes.append(f"the price {verb} for one piece of {seen['pieces']}; judged as {format_eur(listing.price)} a piece")
+    if listing.site == "amazon" and (next_price := old_price(listing.price, seen, market)):
+        notes.append(
+            f"probably an old price the seller never changed, since the next one is {format_eur(next_price)}; "
+            "the checkout may have none"
         )
+    ev.price_note = "; ".join(notes)
+
+
+def old_price(price: Decimal | None, seen: dict, market: MarketData | None) -> Decimal | None:
+    """Return the next price for what an Amazon seller other than Amazon offers far below it, else None."""
+    if price is None or seen["sold_by"].strip().lower().startswith("amazon"):
+        return None
+    nexts = [_opt_decimal(seen["next_price_eur"])]
+    if market:
+        # Geizhals lists Amazon's offers too, so its cheapest may be this very one.
+        nexts += [None if "amazon" in (market.cheapest_shop or "").lower() else market.cheapest_new, market.year_median]
+    next_price = next((p for p in nexts if p is not None), None)
+    return next_price if next_price is not None and price <= next_price * OLD_PRICE_RATIO else None
 
 
 def _save_pictures(picture: Picture, urls: list[str], into: Path) -> list[Path]:
@@ -1185,6 +1389,34 @@ def reach(page: OfferPage, text_says_ships: str, pickup_postcodes: tuple[str, ..
     if page.postcode.startswith(pickup_postcodes):
         ways.append(f"fetched in {page.postcode} {page.place}")
     return ", or ".join(ways) or None
+
+
+def terms(listing: Listing, page: OfferPage, handover: str, sold_by: str) -> dict[str, str]:
+    """Return what the mail says about shipping, the seller and the buyer's protection."""
+    dealer = "a dealer: 14 days to send back what was bought at a distance, and the statutory warranty"
+    abroad = page.country if page.country not in ("", "Österreich") else ""
+    where = f", in {abroad}" if abroad else ""
+    if listing.site == "amazon":
+        return {
+            "Shipping": "cost and day on the offer's page",
+            "Seller": f"{sold_by or 'not named on the page'}; one other than Amazon may be abroad",
+            "Protection": "Amazon takes returns, and its A-to-z guarantee covers other sellers' offers",
+        }
+    if listing.site == "alternate":
+        cost = f"from {format_eur(page.shipping_from)}" if page.shipping_from is not None else "cost on the offer's page"
+        return {"Shipping": cost, "Seller": "Alternate, goods another buyer sent back", "Protection": dealer}
+
+    ships = "PayLivery" in handover or "ships" in handover
+    shipping = "cost shown when you order" if "PayLivery" in handover else "ask what it costs" if ships else "none"
+    if ships and abroad:
+        shipping += f", and whether they ship from {abroad} to Austria"
+    if listing.seller_type == "commercial":
+        protection = dealer
+    elif "PayLivery" in handover:
+        protection = "PayLivery refunds what does not arrive as described; a private seller seldom gives a warranty"
+    else:
+        protection = "none: pay when you hold it, or with PayPal for goods, never by transfer or to friends"
+    return {"Shipping": shipping, "Seller": f"{listing.seller_type or 'private, by all it shows'}{where}", "Protection": protection}
 
 
 def _iso_now(ts: float) -> str:
@@ -1245,9 +1477,12 @@ def report_to_dict(report: RunReport) -> dict:
                 "part_name": e.part_name,
                 "msrp_eur": _opt_float(e.msrp),
                 "geizhals": _market_payload(e.market) if e.market else None,
+                "used_market": _used_payload(e.used),
+                **_parts_payload(e.parts),
                 "reason": e.reason,
                 "handover": e.handover,
                 "price_note": e.price_note,
+                "terms": e.terms,
                 "delivered": e.delivered,
             }
             for e in report.deals

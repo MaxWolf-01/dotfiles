@@ -453,12 +453,12 @@ in
   };
 
   # --- Hardware deal scout ---
-  # Fetches Willhaben and Amazon searches via yoink fetch, judges unseen listings
-  # against Geizhals prices and max's notes, and mails deals once: `deal-scout --help`.
+  # Fetches the searches' result pages via yoink fetch, judges unseen listings
+  # against used and new prices and max's notes, and mails deals once: `deal-scout --help`.
 
   systemd.user.services.deal-scout = {
     Unit = {
-      Description = "Scout Willhaben and Amazon for hardware deals";
+      Description = "Scout used-goods sites and Amazon for hardware deals";
       After = [ "network-online.target" "ssh-agent.service" ];
       Wants = [ "network-online.target" "ssh-agent.service" ];
     };
