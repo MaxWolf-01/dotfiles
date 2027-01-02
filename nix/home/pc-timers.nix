@@ -464,8 +464,8 @@ in
     };
     Service = {
       Type = "oneshot";
-      # The scout stops taking up offers after 81 min, and the last one's Geizhals pages may take 40 min more.
-      TimeoutStartSec = "3h";
+      # Home requests are paced at 1/min per site; multi-page searches take tens of minutes.
+      TimeoutStartSec = "2h";
       Environment = [
         "PATH=${dealScoutPath}"
         "CLAUDE_ACCOUNT_SWITCH=ignore"
