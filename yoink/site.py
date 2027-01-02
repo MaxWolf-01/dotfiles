@@ -401,6 +401,7 @@ class SiteContext:
     output_dir: Path
     name: str = ""
     render: bool = False
+    renderer: chain.Renderer = "auto"
     login: bool = False
     profile: str | None = None
     container: str | None = None
@@ -434,7 +435,7 @@ class SiteContext:
         min_interval: float | None = None,
         country: str | None = None,
     ) -> chain.Page:
-        """Fetch `url` through yoink's chain (or Olostep when `render`, or Firefox cookies when `login`/`container`)."""
+        """Fetch `url` through yoink's chain (or a browser when `render`, or Firefox cookies when `login`/`container`)."""
         use_render = self.render if render is None else render
         use_login = self.login if login is None else login
         eff_container = container if container is not None else self.container
@@ -447,10 +448,12 @@ class SiteContext:
             page, _ = chain.fetch_login(url, profile=self.profile, container=eff_container, state_dir=self.state_dir)
             return page
         if use_render:
-            return chain.fetch_chain(
+            return chain.fetch_rendered(
                 url,
+                renderer=self.renderer,
                 state_dir=self.state_dir,
-                fetchers=[lambda u: chain.fetch_olostep(u, country=country)],
+                min_interval=interval,
+                country=country,
                 now=self.now,
                 sleep=self.sleep,
             )

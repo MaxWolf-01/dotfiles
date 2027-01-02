@@ -29,9 +29,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse
 
-from yoink import download, library
+from yoink import browser, download, library
 from yoink.download import Failed
 
 HOME_HOST = "xmg19"
@@ -44,6 +45,7 @@ FETCH_TIMEOUT = 60.0
 # Geizhals' price history draws itself after the load: absent at 0 ms, there at 4000. Olostep took over 60 s for some pages.
 RENDER_WAIT_MS = 4000
 RENDER_TIMEOUT = 120.0
+Renderer = Literal["auto", "home", "olostep"]
 OLOSTEP_URL = "https://api.olostep.com/v1/scrapes"
 DEFUDDLE_MD_URL = "https://defuddle.md/"
 """Hosted Defuddle service tried last by `yoink read` once every fetcher before it has refused."""
@@ -193,6 +195,29 @@ def fetch_chain(
         return run
 
     return _run_chain(url, [wrap(f) for f in chain], state_dir=root)
+
+
+def fetch_rendered(
+    url: str,
+    *,
+    renderer: Renderer = "auto",
+    state_dir: Path | None = None,
+    min_interval: float = DEFAULT_HOME_INTERVAL,
+    country: str | None = None,
+    now: Callable[[], float] = time.time,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Page:
+    """Fetch url as a browser shows it, its scripts run.
+
+    One renderer is asked and no other after it, so that a site which turned this address away is not asked again from
+    another one."""
+    root = state_dir or default_state_dir()
+    fetchers: dict[str, Fetcher] = {
+        "home": lambda u: fetch_browser(u, state_dir=root, min_interval=min_interval, now=now, sleep=sleep),
+        "olostep": lambda u: fetch_olostep(u, country=country, wait_ms=RENDER_WAIT_MS, timeout=RENDER_TIMEOUT),
+    }
+    chosen = renderer if renderer != "auto" else "home" if is_home_host() else "olostep"
+    return fetch_chain(url, state_dir=root, fetchers=[fetchers[chosen]])
 
 
 def save_through_chain(
@@ -353,6 +378,34 @@ def fetch_home(
         if reason := inspect_response(status, content_type, body):
             return Refusal("home", reason)
         return Page(body=body, content_type=content_type, url=final_url, fetcher="home")
+
+
+def fetch_browser(
+    url: str,
+    *,
+    state_dir: Path | None = None,
+    min_interval: float = DEFAULT_HOME_INTERVAL,
+    draw: Callable[..., browser.Drawn] = browser.draw,
+    now: Callable[[], float] = time.time,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Page | Refusal:
+    """Fetch url with Chromium on this host, in the same per-site pace as fetch_home.
+
+    A page that answers with an HTTP error is not waited on, so no challenge on it gets the time to solve itself."""
+    runner = browser.uv_runner()
+    with home_slot(site_key(url), state_dir or default_state_dir(), min_interval=min_interval, now=now, sleep=sleep) as mark_reached:
+        try:
+            drawn = draw(url, settle=RENDER_WAIT_MS / 1000, timeout=RENDER_TIMEOUT, runner=runner)
+        except browser.BrowserFailed as e:
+            return Refusal("browser", str(e))
+        finally:
+            mark_reached()
+    body, content_type = drawn.html.encode("utf-8"), "text/html; charset=utf-8"
+    if reason := inspect_response(drawn.status, content_type, body):
+        title = re.search(r"<title[^>]*>([^<]*)", drawn.html, re.IGNORECASE)
+        says = " ".join(html.unescape(title.group(1)).split())[:80] if title else ""
+        return Refusal("browser", f"{reason}, a page titled {says!r}" if says else reason)
+    return Page(body=body, content_type=content_type, url=drawn.url, fetcher="browser")
 
 
 def has_olostep() -> bool:

@@ -35,6 +35,9 @@
 
   home.packages = [
     (pkgs.btop.override { cudaSupport = true; })
+    # What `yoink fetch --render` draws a page with, and the sandbox it does it in.
+    pkgs.chromium
+    pkgs.bubblewrap
     # Search in his notes. Its embeddings run on the CPU: the GPU's 4 GB are `gpu-queue`'s to give.
     (pkgs.writeShellScriptBin "memex" ''exec ${pkgs.uv}/bin/uvx --quiet --torch-backend cpu --from 'memex-md[semantic]' memex "$@"'')
   ];
