@@ -26,7 +26,8 @@ cat > "$STUBS/nix" <<'STUB'
 #!/usr/bin/env bash
 case "$1" in
     flake) [ "${FAIL_AT:-}" = update ] && { echo "error: no such input" >&2; exit 1; }; [ -n "${STILL:-}" ] || echo moved >> "$4/flake.lock" ;;
-    store) rm -r "${@:5}"; exit ;;  # nix store delete --recursive --skip-alive PATH...
+    store)  # nix store delete --recursive --skip-alive PATH..., which leaves what a link still holds
+        for out in "${@:5}"; do [ -e "$(cat "$out/link")" ] || rm -r "$out"; done ;;
     eval) [ "${FAIL_AT:-}" = eval ] && { echo "error: attribute 'lib' missing" >&2; exit 1; }; echo '["installer","pc","yapit-prod"]' ;;
     build) [ "${FAIL_AT:-}" = killed ] && kill -9 0  # its whole process group, as systemd does at the unit's timeout
         if [ "$2" = --dry-run ]; then
@@ -34,13 +35,13 @@ case "$1" in
             exit 0
         fi
         which=$(basename "$3")
-        [[ -n "${BREAKS:-}" && $which = new ]] && { echo "error: it broke" >&2; exit 1; }
+        [ "${BREAKS:-}" = "$which" ] && { echo "error: it broke" >&2; exit 1; }
         # A machine builds the bump only from the bumped lock, which the laptop alone has in a commit.
         for arg; do [ "${before:-}" = --reference-lock-file ] && lock=$(cat "$arg"); before=$arg; done
         host=${*: -1}; host=${host#*Configurations.}; host=${host%%.*}
         [[ ${MACHINE:-laptop} = laptop || $which = old || ${lock:-} = *moved* ]] || { echo "error: not the bumped lock" >&2; exit 1; }
         out="$STUBS/store/${MACHINE:-laptop}/$host-$which"
-        mkdir -p "$out"; echo "$out" ;;
+        mkdir -p "$out"; ln -s "$out" "$3"; echo "$3" > "$out/link"; echo "$out" ;;
 esac
 STUB
 printf '#!/bin/sh\necho laptop\n' > "$STUBS/hostname"
@@ -48,6 +49,7 @@ cat > "$STUBS/ssh" <<'STUB'
 #!/usr/bin/env bash
 host=${*: -2:1}
 [ "${DOWN:-}" = "$host" ] && { echo "ssh: connect to host $host port 22: No route to host" >&2; exit 255; }
+[[ "${DROPS:-}" = "$host" && ${*: -1} = *--out-link* ]] && { echo "Connection to $host closed by remote host." >&2; exit 255; }
 MACHINE=$host exec bash -c "${*: -1}"
 STUB
 cat > "$STUBS/df" <<'STUB'
@@ -116,6 +118,7 @@ git -C "$DOTFILES" config filter.checkout.smudge "sh -c '[ \"\${FAIL_AT:-}\" = w
 export DAY=2026-12-19
 bump() { "$repo/bin/update-review" run 2>&1; }
 asked() { grep -A1 -x -- "$1" "$STUBS/argv" | tail -n +2; }  # the value an option was given
+built_on() { (cd "$STUBS/store" && find . -mindepth 2 -maxdepth 2 | sort | paste -sd' ' -); }  # what each machine's store holds
 last_run() { tail -1 "$RUN_LOG_DIR/update-review.jsonl" | jq -r "$1"; }
 
 said=$(COMPLAINS="model-runs: claude is not on PATH, so no run was started" EXITS=127 bump)
@@ -149,16 +152,18 @@ check "the prompt opens with the command's text, its front matter left out" \
     "$(grep -m1 . "$STUBS/prompt" | grep -o '^[^.]*\.')"
 check "and ends with where the bump is" "The bump is in this directory, $review. Hosts that were not built: none." "$(tail -1 "$STUBS/prompt")"
 
-said=$(SAYS="$verdict" BREAKS=1 bump)
+rm -rf "$STUBS/store"
+said=$(SAYS="$verdict" BREAKS=new bump)
 check "a build that failed is named to the model" 1 "$(tail -1 "$STUBS/prompt" | grep -cF "not built: pc (its build failed: $review/build-pc.log)")"
 check "its log is kept" "error: it broke" "$(cat "$review/build-pc.log")"
+check "the old system of another host does not stay on the laptop then" "" "$(built_on | grep -o '[^ ]*laptop/yapit-prod[^ ]*')"
 check "and holds the bump, whatever the verdict" held "$(level)"
 check "the logs of the day's earlier runs are kept" "model-runs: claude is not on PATH, so no run was started" "$(cat "$review-1/review.log")"
 
 rm -rf "$STUBS/store"
 said=$(SAYS="$verdict" bump)
-built_on() { (cd "$STUBS/store" && find . -mindepth 2 -maxdepth 2 | sort | paste -sd' ' -); }
-check "pc builds its own system, and the laptop keeps no other host's" "./pc/pc-new ./pc/pc-old" "$(built_on | sed 's| *./laptop/laptop[^ ]*||g')"
+own=""; [ -e /etc/NIXOS ] || own="./laptop/laptop-new ./laptop/laptop-old "  # NixOS has no Home Manager config of its own
+check "pc builds its own system, and the laptop keeps only its own" "${own}./pc/pc-new ./pc/pc-old" "$(built_on)"
 check "each host's old and new system are compared" "openssl 3.5.1 -> 3.5.2|openssl 3.5.1 -> 3.5.2" \
     "$(cat "$review/diff-pc.txt" "$review/diff-yapit-prod.txt" | paste -sd'|' -)"
 
@@ -168,16 +173,24 @@ check "a host out of reach is in the report as not built" \
     "0 | pc: pc is out of reach: ssh: connect to host pc port 22: No route to host" "$? | $(not_built)"
 check "the others are built, and the bump is held" "openssl 3.5.1 -> 3.5.2 | held" "$(cat "$review/diff-yapit-prod.txt") | $(level)"
 
-plan="these 2 paths will be fetched (512.0 MiB download, 1.5 GiB unpacked):"
-said=$(SAYS="$verdict" PLAN="$plan" bump)
+said=$(SAYS="$verdict" DROPS=pc bump)
+check "so is one that goes away during its build" "pc: pc is out of reach: Connection to pc closed by remote host." "$(not_built)"
+
+said=$(SAYS="$verdict" BREAKS=old bump)
+check "an old lock that does not build leaves nothing to compare, and holds nothing" \
+    "the old lock does not build for pc; nothing to compare against | promising" "$(cat "$review/diff-pc.txt") | $(level)"
+
+said=$(SAYS="$verdict" PLAN="these 2 paths will be fetched (512.0 MiB download, 900.0 MiB unpacked):" bump)
 check "a build there is room for goes on" "promising" "$(level)"
 rm -rf "$STUBS/store"
+plan="these 2 paths will be fetched (512.0 MiB download, 1.5 GiB unpacked):"
 said=$(SAYS="$verdict" PLAN="$plan" FULL=laptop bump)
 check "a build the laptop's disk has too little room for is not started, and the report says so" \
     "yapit-prod: too little room on laptop: 16GiB free, and it fetches 1.5GiB with 15GiB to stay free" "$(not_built | grep yapit)"
 check "only the other machine built" "./pc/pc-new ./pc/pc-old" "$(built_on)"
+rm -rf "$STUBS/store"; mkdir "$STUBS/store"
 said=$(SAYS="$verdict" PLAN="these 2 paths will be fetched (a lot):" bump)
-check "nor is one whose size nix words in another way" "pc: could not tell whether pc has room for it" "$(not_built | grep -o '^pc: [^:]*')"
+check "nor is one whose size nix words in another way" "pc: could not tell whether pc has room for it" "$(not_built | grep -o '^pc: [^:]*')$(built_on)"
 
 reports="$HOME/.local/share/update-review" checkout="$HOME/.cache/update-review/checkout"
 state="$HOME/.local/state/update-review/state.json"
