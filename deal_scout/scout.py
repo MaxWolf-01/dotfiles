@@ -804,7 +804,7 @@ For each listing, weigh all provided signals together:
 6. parts, for a whole PC: what each of its parts sells for, and their sum.
 
 Rules:
-- Where used_market is there, a used card is judged by it first: one at or above its low is no deal, however far it is below the new price. Where it is null, too few used offers were seen; say so and judge carefully.
+- Where used_market is there, a used card sold on its own is judged by it first: one at or above its low is no deal, however far it is below the new price. Where it is null, too few used offers were seen; say so and judge carefully.
 - A whole PC is a deal only when it costs clearly less than the sum of its parts, or less than its graphics card alone sells for used. The parts beside the card are priced new, so take off what their age costs, and count no part whose price is null.
 - Broken, defective, or parts-only items are NEVER deals.
 - Resale deals count too: a listing far under what the part actually sells for is a deal even if its price is above the buyer's personal budget.
@@ -851,7 +851,7 @@ Settle these first, in this order:
 5. next_price_eur: on Amazon, the lowest price the page names for the same item new from another seller ("Andere Verkäufer", "Neu (3) ab"); else null.
 
 Then judge:
-- Where used_market is there, a used graphics card at or above its low is no deal, however far it is below the new price.
+- Where used_market is there, a used graphics card sold on its own at or above its low is no deal, however far it is below the new price.
 - Where parts is there, the offer is a whole PC: pieces is 1, and it is a deal only when it costs clearly less than the sum of its parts, whose others than the card are priced new, or less than its card alone sells for used. Check that the text and the pictures show the parts the list names.
 - Where price_is_for is "one" or "unclear", the price buys ONE piece. Compare it with the market price of one piece, not of the set: where the Geizhals match or the launch price is for a kit, divide it by the kit's pieces.
 - Broken, defective, untested or parts-only items are never deals, nor is a part the pictures show to be another, or a smaller, one than the title says.
