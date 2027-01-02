@@ -12,15 +12,21 @@ Usage: update-review run       bump the lock on a branch, build, review, report
 
 run updates every flake input on the branch update/<date>, in a worktree of
 ~/.dotfiles at ~/.cache/update-review/checkout, and builds every host's system
-and this machine's Home Manager with the old lock and the new one. Claude then
+and this machine's Home Manager with the old lock and the new one. A host that
+builds its own system (deploy --builders) builds both itself, over ssh. The
+other hosts' systems are built here, and deleted once compared. Claude then
 reads what changed (nvd's version diff per host, and any failed build's log),
 looks up the changelogs and advisories that matter, and rates the bump:
 
   routine     nothing to know beyond "things moved"
   promising   a feature, speed or stability gain worth knowing about
   critical    a security fix
-  held        a likely or suspected breaking change, a build that failed, or
-              anything it cannot judge
+  held        a likely or suspected breaking change, a host that was not
+              built, or anything it cannot judge
+
+A host is not built where its build fails, where the machine that builds it is
+out of reach, or where that machine's disk would be left with less than 15 GiB
+free. The report names each with the reason, and the run goes on with the rest.
 
 The report goes to ~/.local/share/update-review/<date>/report.html, and the
 rating and the report's path to ~/.local/state/update-review/state.json, which
@@ -48,6 +54,7 @@ state_dir="$HOME/.local/state/update-review"
 state="$state_dir/state.json"
 reports="$HOME/.local/share/update-review"
 old_reports="$HOME/logs/update-review"
+self="$(hostname)"
 prompt_file="$dotfiles/.claude/commands/update-review.md"
 here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 
@@ -91,7 +98,102 @@ move_old_reports() {
 targets() {
     nix eval --json "$1#nixosConfigurations" --apply 'builtins.attrNames' \
         | jq -r '.[] | select(. != "installer") | "nixosConfigurations.\(.).config.system.build.toplevel"' || return
-    [ -e /etc/NIXOS ] || echo "homeConfigurations.${NIX_HOST:-$(hostname)}.activationPackage"
+    [ -e /etc/NIXOS ] || echo "homeConfigurations.${NIX_HOST:-$self}.activationPackage"
+}
+
+# Runs a command on a machine, this one or another.
+at() {
+    local place="$1"
+    shift
+    if [ "$place" = "$self" ]; then "$@"; return; fi
+    # The keepalives end a build whose machine went away, which ssh alone would wait on for hours.
+    ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 "$place" "${*@Q}"
+}
+
+# What a machine keeps free beyond what a build fetches. It covers what is built rather than fetched, whose size nix
+# does not tell, and is the min-free of nix/daemon.conf, below which nix starts collecting garbage mid-build.
+reserve=$((15 * 1024 ** 3))
+
+# The bytes a build fetches, unpacked, from what `nix build --dry-run` printed; "unknown" where that reads otherwise.
+fetched_bytes() {
+    awk '/will be fetched/ {
+            if (!match($0, /[0-9.]+ [KMGT]iB unpacked/)) { unknown = 1; next }
+            split(substr($0, RSTART, RLENGTH), size, " ")
+            bytes += size[1] * 1024 ^ index("KMGT", substr(size[2], 1, 1))
+        }
+        END { if (unknown) print "unknown"; else printf "%.0f\n", bytes }'
+}
+
+human() { numfmt --to=iec-i --suffix=B "$1"; }
+
+# Builds what the last argument names on a machine, its output held by the link given, and prints the output's path.
+# Sets `why` where the machine, and not the build, is what stopped it.
+build_at() {
+    local place="$1" link="$2" log="$3" needs free status
+    shift 3
+    at "$place" nix build --dry-run "$@" 2> "$log"
+    status=$?
+    if [ $status = 0 ]; then
+        needs="$(fetched_bytes < "$log")"
+        free="$(at "$place" df --output=avail -B1 /nix/store 2>> "$log" | tail -n 1)"
+        if [ "$needs" = unknown ] || [ -z "$free" ]; then
+            why="could not tell whether $place has room for it: $(tail -n 1 "$log")"
+            return 1
+        elif [ $((needs + reserve)) -gt "$free" ]; then
+            why="too little room on $place: $(human "$free") free, and it fetches $(human "$needs") with $(human $reserve) to stay free"
+            return 1
+        fi
+        built="$(at "$place" nix build --out-link "$link" --print-out-paths "$@" 2> "$log")"
+        status=$?
+    fi
+    lost "$place" $status "$log"
+    return $status
+}
+
+# Sets `why` where a command's exit status is ssh's own for a connection that failed.
+lost() {
+    [ "$1" != "$self" ] && [ "$2" = 255 ] && why="$1 is out of reach: $(tail -n 1 "$3")"
+}
+
+# Builds a host's system with the old lock and the new one, and writes nvd's diff of the two. Where it cannot, it fails
+# with the reason in `why`, and the log stays.
+compare() {
+    local name="$1" place="$2" target="$3" base="$4" run_dir="$5" roots old new built='' old_out='' status=1
+    local log="$run_dir/build-$name.log" old_log="$run_dir/build-$name-old.log"
+    why=''
+    # Links in it keep both builds from the garbage collector until nvd has compared them.
+    roots="$(at "$place" mktemp -d 2> "$log")" || {
+        lost "$place" $? "$log" || why="could not make a directory on $place: $(tail -n 1 "$log")"
+        return 1
+    }
+    if [ "$place" = "$self" ]; then
+        old=("git+file://$dotfiles?rev=$base#$target") new=("git+file://$checkout#$target")
+    else
+        # Only this machine has the bump's commit, and all it changes is the lock.
+        old=("github:MaxWolf-01/dotfiles/$base#$target")
+        new=(--reference-lock-file "$roots/flake.lock" "${old[@]}")
+        at "$place" tee "$roots/flake.lock" < "$checkout/flake.lock" > /dev/null 2> "$log" \
+            || { lost "$place" $? "$log" || why="could not hand $place the new lock: $(tail -n 1 "$log")"; }
+    fi
+    if [ -z "$why" ] && build_at "$place" "$roots/old" "$old_log" "${old[@]}"; then old_out="$built"; fi
+    if [ -z "$why" ] && build_at "$place" "$roots/new" "$log" "${new[@]}"; then
+        if [ -z "$old_out" ]; then
+            echo "the old lock does not build for $name; nothing to compare against" > "$run_dir/diff-$name.txt"
+            status=0
+        elif at "$place" nvd diff "$old_out" "$built" > "$run_dir/diff-$name.txt" 2>&1; then
+            status=0
+        else
+            why="built, but nvd could not compare the two: $(tail -n 1 "$run_dir/diff-$name.txt")"
+        fi
+    fi
+    [ $status = 0 ] && rm -f "$log" "$old_log"
+    [ $status = 0 ] || why="${why:-its build failed: $log}"
+    at "$place" rm -rf "$roots" 2>/dev/null
+    # Skips what anything else on this machine still uses.
+    [ "$place" = "$self" ] && [ "$name" != "$self-home-manager" ] && [ "$name" != "$self" ] && [ -n "$old_out$built" ] \
+        && { nix store delete --recursive --skip-alive ${old_out:+"$old_out"} ${built:+"$built"} > /dev/null \
+            || echo "update-review: $name's systems stay in this machine's store until nix-gc.service runs; the error is above" >&2; }
+    return $status
 }
 
 # The container hub serves a file only when a tool asked it to, so the reports
@@ -136,34 +238,29 @@ cmd_run() {
     fi
     git -C "$checkout" commit -q -m "nix: update flake inputs ($day)" -- flake.lock || fail "could not commit the bump"
 
-    local old="git+file://$dotfiles?rev=$base" new="git+file://$checkout" failed=() listed target name old_out new_out
-    listed="$(targets "$new" 2> "$run_dir/hosts.log")" || fail "could not list the hosts of the bumped flake: $run_dir/hosts.log"
+    local listed builders target name place why not_built='[]'
+    listed="$(targets "git+file://$checkout" 2> "$run_dir/hosts.log")" || fail "could not list the hosts of the bumped flake: $run_dir/hosts.log"
     rm -f "$run_dir/hosts.log"
-    local roots; roots="$(mktemp -d)"
-    while read -r target; do
+    builders="$("$here/deploy" --builders)" || fail "could not read which hosts build their own system: deploy --builders"
+    # Not through a pipe or a here-string, which the ssh in the loop would read.
+    mapfile -t listed <<<"$listed"
+    for target in "${listed[@]}"; do
         name="${target#*Configurations.}"; name="${name%%.*}"
-        [ "${target%%.*}" = homeConfigurations ] && name="$(hostname)-home-manager"
-        echo "update-review: building $name"
-        # Out-links keep both builds from the garbage collector until nvd has compared them.
-        old_out="$(nix build --out-link "$roots/$name-old" --print-out-paths "$old#$target" 2> "$run_dir/build-$name-old.log")"
-        if ! new_out="$(nix build --out-link "$roots/$name-new" --print-out-paths "$new#$target" 2> "$run_dir/build-$name.log")"; then
-            failed+=("$name")
-            continue
-        fi
-        rm -f "$run_dir/build-$name.log" "$run_dir/build-$name-old.log"
-        if [ -n "$old_out" ]; then
-            nvd diff "$old_out" "$new_out" > "$run_dir/diff-$name.txt" 2>&1
-        else
-            echo "the old lock does not build for $name; nothing to compare against" > "$run_dir/diff-$name.txt"
-        fi
-    done <<<"$listed"
-    rm -rf "$roots"
+        place="$self"
+        if [ "${target%%.*}" = homeConfigurations ]; then name="$self-home-manager"
+        elif grep -qxF -- "$name" <<<"$builders"; then place="$name"; fi
+        echo "update-review: building $name on $place"
+        compare "$name" "$place" "$target" "$base" "$run_dir" && continue
+        echo "update-review: $name was not built: $why" >&2
+        not_built="$(jq -c --arg host "$name" --arg why "$why" '. + [{$host, $why}]' <<<"$not_built")"
+    done
     git -C "$checkout" diff "$base" -- flake.lock > "$run_dir/flake-lock.diff"
 
     local verdict
     verdict="$(cd "$run_dir" && {
         awk 'NR == 1 && /^---$/ { fm = 1; next } fm && /^---$/ { fm = 0; next } !fm' "$prompt_file"
-        printf '\nThe bump is in this directory, %s. Builds that failed: %s.\n' "$run_dir" "${failed[*]:-none}"
+        printf '\nThe bump is in this directory, %s. Hosts that were not built: %s.\n' "$run_dir" \
+            "$(jq -r 'map("\(.host) (\(.why))") | join("; ") | if . == "" then "none" else . end' <<<"$not_built")"
     } | model-runs run --site update-review --kind check --because first --json --model "${CLAUDE_MODEL:-claude-opus-5-5}" --inherit nothing \
         --reads "$run_dir" --web --unsaved --schema "$(jq -c . "$dotfiles/update-review/verdict.schema.json")" 2> "$run_dir/review.log")" \
         || fail "the review run failed: $({ cat "$run_dir/review.log"; jq -r '.result // empty' <<<"$verdict" 2>/dev/null || echo "$verdict"; } | tail -c 500)"
@@ -174,8 +271,8 @@ cmd_run() {
 
     local level
     level="$(jq -r .level <<<"$verdict")"
-    [ ${#failed[@]} -gt 0 ] && level=held
-    jq --arg level "$level" '.level = $level' <<<"$verdict" > "$run_dir/verdict.json"
+    [ "$not_built" = '[]' ] || level=held
+    jq --arg level "$level" --argjson not_built "$not_built" '.level = $level | .not_built = $not_built' <<<"$verdict" > "$run_dir/verdict.json"
     "$dotfiles/update-review/render.py" "$run_dir/verdict.json" "$day" > "$run_dir/report.html" \
         || fail "could not render $run_dir/verdict.json"
     jq -n --arg level "$level" --arg headline "$(jq -r .headline <<<"$verdict")" \
@@ -184,7 +281,7 @@ cmd_run() {
         && mv "$state.partial" "$state"
     share_reports
     "$here/run-log" "$unit" ok --page "$run_dir/report.html" \
-        --stats "$(jq -n --arg level "$level" --argjson failed ${#failed[@]} '{level: $level, failed_builds: $failed}')"
+        --stats "$(jq -n --arg level "$level" --argjson not_built "$not_built" '{level: $level, not_built: ($not_built | length)}')"
     echo "update-review: $level, $run_dir/report.html"
 }
 

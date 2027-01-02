@@ -9,6 +9,8 @@ Usage: render.py VERDICT_JSON DATE > report.html
 
 The house tokens (tokens.css beside this file) are inlined, so the page stands alone; the fonts stay a link.
 
+To what the model returned, update-review adds `not_built`: the hosts it could not build, each with its reason (`why`).
+
 The verdict is written by a model that read the web, and the container hub serves the page on the origin that types
 into max's sessions. So nothing in the verdict may become markup of its own: raw HTML in it shows as text, and a link
 or image with any scheme but http(s) loses its address.
@@ -126,6 +128,8 @@ def page(v: dict, date: str) -> str:
     order = list(KINDS)
     changes = sorted(v.get("changes", []), key=lambda c: order.index(c["kind"]) if c["kind"] in KINDS else len(order))
     held = f'<section class="held k-breaking"><h2>Why it waits</h2>{md(v["held_because"])}</section>' if v.get("held_because") else ""
+    missing = "".join(f'<li><span class="host">{esc(n["host"])}</span> {esc(n["why"])}</li>' for n in v.get("not_built", []))
+    not_built = f'<section class="held k-breaking"><h2>Not built</h2><ul>{missing}</ul></section>' if missing else ""
     notes = f'<section><h2>Also worth knowing</h2><div class="prose">{md(v["notes"])}</div></section>' if v.get("notes") else ""
     return f"""<!doctype html>
 <html lang="en">
@@ -154,6 +158,7 @@ if (theme === 'day' || theme === 'night') document.documentElement.dataset.theme
   <div class="summary">{md(v["summary"])}</div>
   <div class="counts">{counts(changes)}</div>
 </header>
+{not_built}
 {held}
 <section>
 <h2>What changed</h2>

@@ -8,7 +8,9 @@ You review one bump of the dotfiles flake lock before it reaches any of max's ma
 
 - `flake-lock.diff`: which inputs moved, from which revision to which.
 - `diff-<host>.txt`: `nvd diff` of one host's system (or of the laptop's Home Manager) before and after: the packages whose version changed, were added or removed, and the closure size.
-- `build-<host>.log`: present only for a host whose new config failed to build; the build's error is at its end. `build-<host>-old.log` beside it means the old lock failed too.
+- `build-<host>.log`: present only for a host that was not built; where its new config failed to build, the build's error is at its end. `build-<host>-old.log` beside it may mean the old lock failed too.
+
+A host can also be missing because the machine that builds it was out of reach or had too little room; the end of this prompt says which, and why. That says nothing about the bump, and its packages are then unknown: say so, and do not guess them.
 
 The hosts: zephylux, the laptop max works on (GNOME, an NVIDIA dGPU, Home Manager); pc, the backup hub (ZFS, NVIDIA, Docker, SFTPGo with a public surface), which also runs jarvis in a VM (KVM, QEMU and passt are the wall around it, so an escape from any of them reaches pc); xmg19, a worker host (NVIDIA, Docker); jarvis, that VM, and yapit-prod, a Hetzner server, both running Docker, once they run NixOS.
 
@@ -26,7 +28,7 @@ Look things up on the web rather than from memory: release notes, the project's 
 
 Pick one level:
 
-- **held**: a build failed, a change is likely or suspected to break something on one of these hosts (a removed option, a driver regression reported upstream, a major version with migration steps, a reported boot or GPU problem), or you cannot judge a change that matters. Holding is cheap; max reads why and decides.
+- **held**: a host was not built, a change is likely or suspected to break something on one of these hosts (a removed option, a driver regression reported upstream, a major version with migration steps, a reported boot or GPU problem), or you cannot judge a change that matters. Holding is cheap; max reads why and decides.
 - **critical**: a security fix that reaches one of these hosts, and nothing that holds it.
 - **promising**: a feature, speed or stability gain max would want to know about, and nothing above.
 - **routine**: none of the above.
