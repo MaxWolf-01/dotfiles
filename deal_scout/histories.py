@@ -91,7 +91,7 @@ def read_products(
     for n, product in enumerate(products, 1):
         pages.clear()
         try:
-            market = scout.lookup_geizhals(product, read, True)
+            market = scout.lookup_geizhals(product, read)
         except Banned as e:
             reading.stopped = f"banned for asking too fast: {e}"
             break

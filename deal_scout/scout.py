@@ -9,6 +9,7 @@ import json
 import math
 import os
 import queue
+import re
 import shutil
 import statistics
 import subprocess
@@ -27,6 +28,7 @@ from types import MappingProxyType
 
 from deal_scout.parsers import (
     ALTERNATE_CATEGORIES,
+    GEIZHALS_BASE,
     QUOKA_CATEGORIES,
     WILLHABEN_CATEGORIES,
     Listing,
@@ -63,7 +65,10 @@ SITE_CATEGORIES: dict[str, dict[str, str] | None] = {
 """The sites a search may name, each with the categories it can be asked for; Amazon takes any."""
 AMAZON_DEFAULT_MAX_PAGES = 3
 GEIZHALS_CACHE_TTL = 24 * 3600
-GEIZHALS_OLOSTEP_UNTIL = dt.date(2027, 1, 16)
+OLOSTEP_UNTIL = dt.date(2027, 1, 16)
+"""The last day of Olostep's credits."""
+GEIZHALS_HOME_GAP = 180
+"""Seconds between two Geizhals pages from home: it banned an address after three to five pages 40 to 65 s apart."""
 MIN_PRICE_DROP_EUR = Decimal("5")
 MIN_PRICE_DROP_RATIO = Decimal("0.05")
 DEFAULT_TIME_BUDGET = 90 * 60
@@ -71,6 +76,8 @@ SECOND_ASK_SHARE = 0.1
 """Part of the time budget kept for asking again for the Geizhals pages that failed."""
 OLOSTEP_AT_ONCE = 5
 """Geizhals lookups run side by side through Olostep; from home yoink paces them, so they run one by one."""
+REFUSED_RE = re.compile(r"temporarily banned|bot check|HTTP (?:403|429)\b")
+"""How yoink names a page that turned this address away."""
 LOST_SHARE_FAILS = 1 / 3
 LOST_COUNT_FAILS = 5
 """A run fails when it lost at least this many lookups and this share of them.
@@ -86,7 +93,7 @@ USED_OFFERS_AT_LEAST = 3
 OLD_PRICE_RATIO = Decimal("0.6")
 """An Amazon seller at or below this part of the next price has probably left an old price standing."""
 PICTURES_AT_MOST = 8
-YOINK_TIMEOUT = 300
+YOINK_TIMEOUT = 360
 """Seconds one fetch may take: yoink waits for the site's turn, which the paging of searches may hold twice."""
 OFFER_PARSERS = {
     "willhaben": parse_willhaben_offer,
@@ -102,6 +109,10 @@ class BadConfig(ValueError):
 
 class FetchError(RuntimeError):
     """A page fetch through yoink failed."""
+
+
+class Refused(FetchError):
+    """The site turned the one asking away, by a ban, a challenge page or a plain no."""
 
 
 class BudgetSpent(Exception):
@@ -154,6 +165,8 @@ class MarketData:
     year_read_on: str = ""
     """The day the year's prices were read, where they come from the kept histories."""
     error: str | None = None
+    refused: bool = False
+    """Geizhals turned this host away, so asking again is no use and the offer is judged without what is missing."""
 
     def to_cache(self, fetched_at: float) -> dict:
         return {
@@ -240,6 +253,8 @@ class RunReport:
     judged: int = 0
     lookups: dict[str, str | None] = field(default_factory=dict)
     """Each Geizhals query this run asked, with why it was lost or None."""
+    refused: str | None = None
+    """What Geizhals answered when it turned this host away."""
     lost_pages: list[str] = field(default_factory=list)
     """Result pages that came back short or not at all, of searches that were otherwise read."""
     seconds: Counter[str] = field(default_factory=Counter)
@@ -288,6 +303,8 @@ class Run:
     report: RunReport
     fetch: Fetch
     read: Callable
+    at_home: bool
+    """Geizhals is read from this host's own address."""
     picture: Picture
     pickup_postcodes: tuple[str, ...]
     judge: Judge
@@ -519,15 +536,18 @@ def _yoink(bin_dir: Path, url: str, *flags: str) -> bytes:
     if r.returncode != 0:
         err = r.stderr.decode("utf-8", "replace").strip()
         tail = err.splitlines()[-1] if err else f"exited {r.returncode}"
-        raise FetchError(f"yoink fetch failed for {url}: {tail}")
+        raise (Refused if REFUSED_RE.search(tail) else FetchError)(f"yoink fetch failed for {url}: {tail}")
     return r.stdout
 
 
-def make_yoink_fetch(bin_dir: Path) -> Fetch:
-    """Return a Fetch callable backed by `yoink fetch` (and `--render` for JS pages)."""
+def make_yoink_fetch(bin_dir: Path, renderer: str) -> Fetch:
+    """Return a Fetch callable backed by `yoink fetch`, whose rendered pages come from the browser here or Olostep's."""
 
     def fetch(url: str, render: bool = False) -> str:
-        return _yoink(bin_dir, url, *(["--render"] if render else [])).decode("utf-8", "replace")
+        flags = ["--render", "--renderer", renderer] if render else []
+        if render and url.startswith(GEIZHALS_BASE):
+            flags += ["--home-interval", str(GEIZHALS_HOME_GAP)]
+        return _yoink(bin_dir, url, *flags).decode("utf-8", "replace")
 
     return fetch
 
@@ -544,12 +564,12 @@ def picture_suffix(body: bytes) -> str | None:
     return next((end for start, end in ((b"\xff\xd8", ".jpg"), (b"\x89PNG", ".png")) if body.startswith(start)), None)
 
 
-def _read_page[T](fetch: Fetch, url: str, parse: Callable[[str], T]) -> T:
-    """Read one result page, asking once more when it fails: yoink's pacing puts the second ask a minute later."""
+def _read_page[T](fetch: Fetch, url: str, parse: Callable[[str], T], *, render: bool = False) -> T:
+    """Read one page, asking once more when it fails: yoink's pacing puts the second ask a minute later."""
     try:
-        return parse(fetch(url, False))
+        return parse(fetch(url, render))
     except (FetchError, ParseError):
-        return parse(fetch(url, False))
+        return parse(fetch(url, render))
 
 
 def fetch_search_listings(search: Search, fetch: Fetch) -> tuple[list[Listing], list[str]]:
@@ -696,13 +716,25 @@ def page_memo(fetch: Fetch) -> Callable:
     return read
 
 
-def geizhals_via_olostep(now: float) -> bool:
-    """Use Olostep for Geizhals search/product pages through 2027-01-16, then switch to home automatically."""
-    return dt.datetime.fromtimestamp(now, tz=dt.UTC).date() <= GEIZHALS_OLOSTEP_UNTIL
+def until_refused(fetch: Fetch) -> Fetch:
+    """Return fetch for the pages of one site, which asks it nothing more once it has turned this host away."""
+    refusal: Refused | None = None
+
+    def ask(url: str, render: bool = False) -> str:
+        nonlocal refusal
+        if refusal:
+            raise refusal
+        try:
+            return fetch(url, render)
+        except Refused as e:
+            refusal = e
+            raise
+
+    return ask
 
 
 def lookup_geizhals(
-    query: str, read: Callable, via_olostep: bool, histories: Mapping[str, PriceHistory] = MappingProxyType({})
+    query: str, read: Callable, histories: Mapping[str, PriceHistory] = MappingProxyType({})
 ) -> MarketData:
     """Look up cheapest new in-stock price and 1-year history on Geizhals; error says which pages failed.
 
@@ -712,9 +744,9 @@ def lookup_geizhals(
     if not clean:
         return MarketData(query="")
     try:
-        candidates = read(geizhals_search_url(clean), via_olostep, parse_geizhals_search)
+        candidates = read(geizhals_search_url(clean), True, parse_geizhals_search)
     except (FetchError, ParseError) as e:
-        return MarketData(query=clean, error=f"search: {e}")
+        return MarketData(query=clean, error=f"search: {e}", refused=isinstance(e, Refused))
     if not candidates:
         return MarketData(query=clean)
 
@@ -723,15 +755,17 @@ def lookup_geizhals(
     cheapest_shop: str | None = None
     in_stock = False
     errors: list[str] = []
+    refused = False
 
     try:
-        offer = read(cand.url, via_olostep, parse_geizhals_product)
+        offer = read(cand.url, True, parse_geizhals_product)
         if offer is not None:
             cheapest_new = offer.price
             cheapest_shop = offer.shop
             in_stock = True
     except (FetchError, ParseError) as e:
         errors.append(f"product page: {e}")
+        refused = isinstance(e, Refused)
 
     kept = histories.get(cand.product_id)
     hist = kept or PriceHistory()
@@ -741,6 +775,7 @@ def lookup_geizhals(
         except (FetchError, ParseError) as e:
             if kept is None:
                 errors.append(f"price history: {e}")
+                refused = refused or isinstance(e, Refused)
     if cheapest_new is None:
         cheapest_new = hist.current
 
@@ -757,6 +792,7 @@ def lookup_geizhals(
         year_high=hist.high,
         year_read_on=hist.read_on,
         error="; ".join(errors) if errors else None,
+        refused=refused,
     )
 
 
@@ -831,6 +867,7 @@ Rules:
 - Resale deals count too: a listing far under what the part actually sells for is a deal even if its price is above the buyer's personal budget.
 - Keep false alarms low: ordinary used prices (e.g. 10-20% off new) are NOT deals. Mark deal=true only when the price is clearly compelling versus the market and note.
 - Check whether the Geizhals match actually matches the listing's part (same capacity/VRAM/tier); if Geizhals matched a wrong variant or found nothing, say so and judge carefully from known market prices.
+- Where geizhals.error is set, the prices left null could not be read. Name them as missing in the reason, and judge carefully without them.
 - Write reason in one or two concise sentences citing the listing price and the market prices it was judged against.
 
 Return a verdict for every input listing ID."""
@@ -1032,16 +1069,16 @@ def format_deal_email(ev: Evaluation) -> tuple[str, str]:
         lines.append(f"- Its parts together: {format_eur(parts_sum(ev.parts))}")
     m = ev.market
     if m and m.error:
-        lines.append(f"- Geizhals lookup error: {m.error}")
-    elif m and m.product_name:
+        lines.append(f"- Missing, since Geizhals could not be read: {m.error}")
+    if m and m.product_name:
         lines.append(f"- Geizhals match: {m.product_name} ({m.product_url})")
         if m.cheapest_new is not None:
             stock = f"at {m.cheapest_shop} (in stock)" if m.in_stock and m.cheapest_shop else (
-                "in stock" if m.in_stock else "listed, not currently in stock"
+                "in stock" if m.in_stock else "by its search" if m.error else "listed, not currently in stock"
             )
             lines.append(f"- Cheapest new today: {format_eur(m.cheapest_new)} {stock}")
         else:
-            lines.append("- Cheapest new today: none in stock")
+            lines.append(f"- Cheapest new today: {'unknown' if m.error else 'none in stock'}")
         if any(v is not None for v in (m.year_low, m.year_median, m.year_high)):
             read_on = f" up to {m.year_read_on}" if m.year_read_on else ""
             lines.append(
@@ -1050,7 +1087,7 @@ def format_deal_email(ev: Evaluation) -> tuple[str, str]:
             )
         else:
             lines.append("- Geizhals 1-year history: unavailable")
-    else:
+    elif not (m and m.error):
         lines.append("- Geizhals match: none found")
     if ev.msrp is not None:
         lines.append(f"- Launch price (MSRP): {format_eur(ev.msrp)}")
@@ -1093,6 +1130,7 @@ def run_scout(
     dry_run: bool = False,
     budget_seconds: float | None = DEFAULT_TIME_BUDGET,
     histories: Mapping[str, PriceHistory] = MappingProxyType({}),
+    at_home: bool = False,
 ) -> RunReport:
     """Run all configured searches, judge unseen listings against Geizhals + notes, and mail deals once."""
     seen_path = state_dir / "seen.jsonl"
@@ -1105,7 +1143,8 @@ def run_scout(
         histories=histories,
         report=RunReport(searches=len(searches)),
         fetch=fetch,
-        read=page_memo(fetch),
+        read=page_memo(until_refused(fetch) if at_home else fetch),
+        at_home=at_home,
         picture=picture,
         pickup_postcodes=pickup_postcodes,
         judge=judge,
@@ -1149,7 +1188,8 @@ def _take_search(
     for triage_batch in _batched(to_eval, TRIAGE_BATCH_SIZE):
         if run.past(deadline):
             return
-        for judge_batch in _batched(_triage_batch(run, search, triage_batch), JUDGE_BATCH_SIZE):
+        # From home one offer's lookups take up to half an hour, and the time is checked between batches.
+        for judge_batch in _batched(_triage_batch(run, search, triage_batch), 1 if run.at_home else JUDGE_BATCH_SIZE):
             if run.past(deadline):
                 return
             _lookup_and_judge_batch(run, search, judge_batch, asks=1)
@@ -1161,7 +1201,7 @@ def _ask_again(run: Run, deadline: float | None) -> None:
     for search, candidate in run.held:
         by_search.setdefault(search, []).append(candidate)
     for search, candidates in by_search.items():
-        for batch in _batched(candidates, JUDGE_BATCH_SIZE):
+        for batch in _batched(candidates, 1 if run.at_home else JUDGE_BATCH_SIZE):
             if run.past(deadline):
                 return
             _lookup_and_judge_batch(run, search, batch, asks=2)
@@ -1226,15 +1266,16 @@ def _look_up(run: Run, queries: list[str], asks: int) -> dict[str, MarketData]:
         elif run.asks[key] < asks:
             to_ask[key] = query
         else:
-            markets[key] = MarketData(query=query, error=run.report.lookups[key])
+            markets[key] = MarketData(query=query, error=run.report.lookups[key], refused=run.report.refused is not None)
 
-    via_olostep = geizhals_via_olostep(run.now())
-    with run.timed("lookups"), ThreadPoolExecutor(OLOSTEP_AT_ONCE if via_olostep else 1) as pool:
-        answers = pool.map(lambda query: lookup_geizhals(query, run.read, via_olostep, run.histories), to_ask.values())
+    with run.timed("lookups"), ThreadPoolExecutor(1 if run.at_home else OLOSTEP_AT_ONCE) as pool:
+        answers = pool.map(lambda query: lookup_geizhals(query, run.read, run.histories), to_ask.values())
         for (key, query), market in zip(to_ask.items(), answers):
             run.asks[key] += 1
             run.report.lookups[key] = market.error
             markets[key] = market
+            if run.at_home and market.refused and run.report.refused is None:
+                run.report.refused = market.error
             if not market.error:
                 run.cache.put(query, market, run.now())
     return markets
@@ -1246,7 +1287,7 @@ def _lookup_and_judge_batch(run: Run, search: Search, batch: list[Candidate], *,
     enriched: list[tuple[Candidate, MarketData, UsedMarket | None, list[Part]]] = []
     for candidate in batch:
         market, *others = (markets[run.cache.key(query)] for query in (candidate.geizhals_query, *candidate.other_parts))
-        if not any(m.error for m in (market, *others)):
+        if all(m.error is None or (run.at_home and m.refused) for m in (market, *others)):
             used = None
             if search.category in ("gpu", "pc"):
                 used = used_market(
@@ -1335,7 +1376,7 @@ def _second_look(run: Run, ev: Evaluation) -> None:
     listing, market = ev.listing, ev.market
     with tempfile.TemporaryDirectory(prefix="deal-scout-") as tmp:
         with run.timed("offers"):
-            page = _read_page(run.fetch, listing.url, OFFER_PARSERS[listing.site])
+            page = _read_page(run.fetch, listing.url, OFFER_PARSERS[listing.site], render=listing.site == "amazon")
             pictures = Path(tmp)
             shown = _save_pictures(run.picture, page.pictures[:PICTURES_AT_MOST], pictures)
         prompt = json.dumps({
@@ -1471,9 +1512,10 @@ def outcome(report: RunReport) -> tuple[str, str | None, dict]:
         stats["alert"] = "delivered" if all(mails) else f"{mails.count(False)} not delivered"
     problems = list(report.errors)
     lost = len(report.lost_lookups)
-    if lost >= LOST_COUNT_FAILS and lost >= len(report.lookups) * LOST_SHARE_FAILS:
+    if report.refused is None and lost >= LOST_COUNT_FAILS and lost >= len(report.lookups) * LOST_SHARE_FAILS:
         problems.append(f"{lost} of {len(report.lookups)} Geizhals lookups lost, such as {report.lost_lookups[0]}")
-    return ("fail" if problems else "ok"), "; ".join(problems)[:400] or None, stats
+    notes = [f"offers judged without what Geizhals refused this host: {report.refused}"] if report.refused else []
+    return ("fail" if problems else "ok"), "; ".join(problems + notes)[:400] or None, stats
 
 
 def _whole_seconds(report: RunReport) -> dict[str, int]:
