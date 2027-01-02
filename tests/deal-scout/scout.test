@@ -23,6 +23,7 @@ sys.path.insert(0, str(REPO / "tests"))
 
 from check import bin_module, check, finish  # noqa: E402
 from deal_scout import scout  # noqa: E402
+from yoink import chain  # noqa: E402
 
 cli = bin_module("deal-scout", "deal_scout_cli")
 
@@ -606,46 +607,67 @@ check("a result page that fails once is asked for once more and nothing is lost"
 
 # --- 4c. Geizhals read from this host: one refusal ends the asking, and the offers are judged without what it kept
 
-REFUSALS = ("HTTP 429, a page titled 'Too Fast'", "HTTP 403, a page titled 'Just a moment...'", "temporarily banned", "bot check: cloudflare")
+BAN_PAGE = b"<html><head><title>429 Too Fast, you are temporarily banned</title></head><body>Too Fast. You are temporarily banned.</body></html>"
+CHALLENGE = b"<html><head><title>Just a moment...</title></head><body>Checking</body></html>"
 
 
-def turned_away(part: str, why: str):
-    """A Geizhals that answers every page but those whose link holds part, and the links it was asked for."""
+def geizhals_says(part: str, why: str | None):
+    """A Geizhals that fails in yoink's words on every page whose link holds part, and the links it was asked for."""
     asked: list[str] = []
 
     def fetch(url: str, render: bool = False) -> str:
         if "geizhals.at" in url:
             asked.append(url)
             if part in url:
-                raise scout.FetchError(f"yoink fetch failed for {url}: could not fetch {url} (browser: {why})")
+                raise scout.FetchError(f"yoink fetch failed for {url}: yoink: could not fetch {url} (browser: {why})")
         return ads_page(7) if "willhaben.at" in url else fake_fetch(url, render)
 
     return fetch, asked
 
 
-for part, prices_known in [("?fs=", "Cheapest new today: unknown"), ("?phist=", "Cheapest new today: €351.92 at ")]:
-    fetch, asked = turned_away(part, REFUSALS[0])
-    mails_lacking: list[str] = []
+def run_against(part: str, why: str | None, *, at_home: bool) -> tuple[scout.RunReport, list[str], list[str], list[dict]]:
+    fetch, asked = geizhals_says(part, why)
+    mails: list[str] = []
+    told: list[dict] = []
+
+    def judge(system: str, prompt: str, schema: dict) -> tuple[dict, float]:
+        if schema["title"] == "DealScoutVerdicts":
+            told.extend(x["geizhals"] for x in json.loads(prompt)["listings"])
+        return distinct_triage_judge(system, prompt, schema)
+
     with tempfile.TemporaryDirectory() as tmp:
-        r_lacking = run_scout([wh_search], Path(tmp), fetch=fetch, judge=distinct_triage_judge, at_home=True,
-                              send=lambda s, b: mails_lacking.append(b) or True, now=FakeClock())
-    status, reason, stats = scout.outcome(r_lacking)
-    check(f"once Geizhals refuses a {part} page from home it is asked nothing more, and every offer is judged in a run that is ok",
-          (1, 7, "ok", True, 7), (sum(part in u for u in asked), r_lacking.judged, status, "Too Fast" in (reason or ""), stats["lost_lookups"]))
-    check(f"a mail without the {part} page names what is missing and keeps what is known", (True, True),
-          ("Missing, since Geizhals could not be read: " in mails_lacking[0], prices_known in mails_lacking[0]
-           if part == "?phist=" else "Geizhals match" not in mails_lacking[0]))
+        report = run_scout([wh_search], Path(tmp), fetch=fetch, judge=judge, at_home=at_home,
+                           send=lambda s, b: mails.append(b) or True, now=FakeClock())
+    return report, asked, mails, told
 
-fetch, asked = turned_away("?fs=", REFUSALS[0])
-with tempfile.TemporaryDirectory() as tmp:
-    r_olostep = run_scout([wh_search], Path(tmp), fetch=fetch, judge=distinct_triage_judge, send=None, now=FakeClock())
-check("a refusal of one of Olostep's addresses ends nothing: each part is asked for twice and its offer waits for the next run",
-      (14, 0), (len(asked), r_olostep.judged))
 
-check("what turns a host away is told from a page that merely failed",
-      ([True] * 4, [False] * 3),
-      ([bool(scout.REFUSED_RE.search(why)) for why in REFUSALS],
-       [bool(scout.REFUSED_RE.search(why)) for why in ("the page did not finish loading in time", "HTTP 503", "net::ERR_TIMED_OUT")]))
+for name, why in [
+    ("its ban page", chain.inspect_response(200, "text/html", BAN_PAGE)),
+    ("HTTP 429", chain.inspect_response(429, "text/html", BAN_PAGE)),
+    ("HTTP 403", chain.inspect_response(403, "text/html", CHALLENGE)),
+    ("a challenge page", chain.inspect_response(200, "text/html", CHALLENGE)),
+]:
+    report, asked, _, _ = run_against("?fs=", why, at_home=True)
+    status, reason, stats = scout.outcome(report)
+    check(f"once Geizhals answers this host with {name} it is asked nothing more, every offer is judged, and the run is ok and says why",
+          (1, 7, "ok", True, 7), (len(asked), report.judged, status, why in (reason or ""), stats["lost_lookups"]))
+
+for name, why, at_home in [("a page that did not load at home", "the page did not finish loading in time", True),
+                           ("a refusal of one of Olostep's addresses", "HTTP 429", False)]:
+    report, asked, _, _ = run_against("?fs=", why, at_home=at_home)
+    check(f"{name} ends nothing: each part is asked for twice and its offer waits for the next run",
+          (14, 0), (len(asked), report.judged))
+
+for part, lacks, price_line in [
+    ("?fs=", "search: ", None),
+    ("-a3316843.html", "product page: ", "- Cheapest new today: €367.97 by its search"),
+    ("?phist=", "price history: ", "- Cheapest new today: €351.92 at "),
+]:
+    _, _, mails, told = run_against(part, "HTTP 429", at_home=True)
+    check(f"a mail without the {lacks.strip(': ')} names it as missing and keeps the price that is known",
+          (True, price_line is not None),
+          (f"- Missing, since Geizhals could not be read: {lacks}" in mails[0], (price_line or "Cheapest new today") in mails[0]))
+    check(f"the model is told that the {lacks.strip(': ')} is missing", True, lacks in told[0]["error"])
 
 
 # --- 4d. The waits run side by side: one site's pages beside another's, and lookups through Olostep
